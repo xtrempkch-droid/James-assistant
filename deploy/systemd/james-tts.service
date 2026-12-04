@@ -1,7 +1,6 @@
 [Unit]
-Description=James Assistant Kokoro-82M TTS (CPU-pinned)
-Wants=network-online.target
-After=network-online.target local-fs.target
+Description=James Assistant Kokoro-82M local TTS service
+After=local-fs.target
 RequiresMountsFor=/tmp/assistant_audio
 
 [Service]

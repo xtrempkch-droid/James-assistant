@@ -4,12 +4,12 @@ The audio helpers intentionally avoid recording microphone streams to persistent
 
 ## Local wake-word model contract
 
-`wakeword.py` scores a rolling waveform, not isolated 80 ms chunks. The model configured by `assistant.wake_word.model_path` must be a local, phrase-specific ONNX classifier whose input is mono float32 waveform normalized to `[-1, 1]`, with a fixed input length equal to `assistant.wake_word.window_samples` (default: 16000 samples / one second at 16 kHz). Its first output must contain a detection score. The YAML `text` is the event label; it does not change or retrain the model. Select the matching threshold/model offline and validate it against real samples before deployment.
+`wakeword.py` scores a rolling waveform, not isolated 80 ms chunks. The configured local ONNX model must accept mono float32 waveform normalized to `[-1, 1]`, with fixed input length equal to `assistant.wake_word.window_samples` (default 16000 samples / one second at 16 kHz). Its first output must contain a detection score. The YAML `text` is only an event label: the model itself must be trained for the chosen wake phrase. Validate threshold/model against samples offline.
 
-Example wake config values live in `config/assistant.yaml`; `frame_samples` controls the 16 kHz PCM step (default 1280 samples), while `window_samples` must match the ONNX model's fixed waveform input.
+## Kokoro service
 
-## Kokoro
+Install Kokoro's model and voice data locally at the configured paths (`models/tts/kokoro-v1.0.onnx`, `models/tts/voices-v1.0.bin`). No downloader is invoked at runtime. `python -m audio.kokoro` starts a loopback-only `POST /synthesize` JSON endpoint (`{"text":"..."}`), returning a WAV body with `X-Audio-Sample-Rate`. Generated WAV files are created only within verified `/tmp/assistant_audio` tmpfs and removed after reading the response.
 
-Install Kokoro's model and voice data locally at the configured paths (`models/tts/kokoro-v1.0.onnx` and `models/tts/voices-v1.0.bin`). No model downloader is invoked at runtime. `python -m audio.kokoro` currently accepts text via stdin and plays through `pw-play`; it is not yet a Hub-facing TTS API.
+Install runtime dependencies with `.venv/bin/pip install -r audio/requirements.txt`. Run audio processes in a PipeWire user session with valid `XDG_RUNTIME_DIR` for capture/playback helpers; Kokoro synthesis itself does not need PipeWire. Mount `/tmp/assistant_audio` using `deploy/fstab.example` before use.
 
-Install runtime dependencies with `.venv/bin/pip install -r audio/requirements.txt`. Run audio processes in a PipeWire user session with valid `XDG_RUNTIME_DIR`, and mount `/tmp/assistant_audio` using `deploy/fstab.example` before use.
+The current Hub does not call the TTS endpoint or return audio; the service is available for a future integration and can be tested locally with curl.

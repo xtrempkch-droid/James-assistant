@@ -19,6 +19,8 @@ audio:
   sample_rate: 16000
   channels: 1
   tts:
+    host: "127.0.0.1"
+    port: 8090
     model_path: "models/tts/kokoro-v1.0.onnx"
     voices_path: "models/tts/voices-v1.0.bin"
     voice: "af_heart"
@@ -60,8 +62,8 @@ gpus:
     model_size_mib: 2800
   - id: 1
     backend: "cuda"
-    role: "stt"
-    model_path: "models/stt/model.gguf"
+    role: "llm_secondary"
+    model_path: "models/llm/secondary.gguf"
     port: 8082
     vram_total_mib: 6144
     model_size_mib: 4000
