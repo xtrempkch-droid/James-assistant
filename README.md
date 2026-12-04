@@ -22,7 +22,7 @@ O **James Assistant** separa rigorosamente o processamento matemático de IA da 
 | **CPU** | **6 núcleos físicos (6c/6t)** | 6c/12t ou superior | 2 núcleos físicos isolados para o Kokoro-82M + 4 núcleos para Linux, drivers/IRQs e Hub. Threads lógicas (SMT) não substituem núcleos físicos. |
 | **GPU** | **1x GPU com 4 GB VRAM** | Múltiplas GPUs (4 GB a 8 GB+) | Suporta placas NVIDIA (CUDA) e AMD/Intel (Vulkan) na mesma máquina. |
 | **Memória RAM** | **8 GB DDR3/DDR4** | **16 GB+** (para 3+ GPUs) | Usada pelo sistema, buffers `tmpfs` de áudio e cache de disco. |
-| **Armazenamento** | **1x HD Mecânico 512 GB** | **1x SSD SATA 512 GB(ou NVME)** | Ideal: discos separados para SO e repositório de modelos `.gguf`. |
+| **Armazenamento** | **1x HD Mecânico 512 GB** | **1x SSD SATA 512 GB (ou NVME)** | Ideal: discos separados para SO e repositório de modelos `.gguf`. |
 
 ### Regra de Ouro para Modelos (`.gguf`)
 O arquivo do modelo quantizado deve ocupar **no máximo 70% da VRAM total** da placa designada, reservando 30% para o *KV Cache* e buffers do backend:
@@ -56,7 +56,7 @@ james-assistant/
 ### 1. Clonar o Repositório
 
 ```bash
-git clone [https://github.com/seu-usuario/james-assistant.git](https://github.com/seu-usuario/james-assistant.git)
+git clone [https://github.com/xtrempkch-droid/james-assistant.git](https://github.com/xtrempkch-droid/james-assistant.git)
 cd james-assistant
 
 ```
