@@ -1,0 +1,26 @@
+[Unit]
+Description=James Assistant wake-word detector
+Wants=pipewire.service
+After=local-fs.target pipewire.service james-tts.service
+RequiresMountsFor=/tmp/assistant_audio
+
+[Service]
+Type=simple
+User=james
+Group=james
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONUNBUFFERED=1
+Environment=JAMES_CONFIG=/opt/james-assistant/config/assistant.yaml
+ExecStart=/opt/james-assistant/.venv/bin/python -m audio.wakeword
+Restart=on-failure
+RestartSec=3
+CPUAffinity=2 3 4 5
+CPUWeight=100
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/tmp/assistant_audio
+
+[Install]
+WantedBy=multi-user.target

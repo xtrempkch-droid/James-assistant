@@ -1,0 +1,22 @@
+[Unit]
+Description=James Assistant GPU inference instance %i
+After=local-fs.target
+RequiresMountsFor=/opt/james-assistant/models
+
+[Service]
+Type=simple
+User=james
+Group=james
+WorkingDirectory=/opt/james-assistant
+EnvironmentFile=/etc/james-assistant/gpu-%i.env
+ExecStart=/opt/james-assistant/deploy/james-gpu-launcher.sh %i
+Restart=on-failure
+RestartSec=5
+CPUAffinity=2 3 4 5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/james-assistant/models
+
+[Install]
+WantedBy=multi-user.target

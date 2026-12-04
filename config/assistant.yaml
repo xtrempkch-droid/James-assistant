@@ -1,0 +1,53 @@
+# Configuração central do James Assistant.
+# Substitua valores de exemplo e não comite chaves reais.
+assistant:
+  name: "James"
+  wake_word:
+    text: "james"
+    model_path: "models/wakeword/wakeword.onnx"
+    threshold: 0.5
+  audio_tmp_dir: "/tmp/assistant_audio"
+
+cpu_isolation:
+  # CPUs físicas; não conte threads SMT como núcleos físicos.
+  tts_cores: "0,1"
+  system_cores: "2-5"
+
+hub:
+  host: "0.0.0.0"
+  port: 8000
+  api_key_header: "X-API-Key"
+  terminals:
+    - device_id: "sala_esp32"
+      api_key: "REPLACE_WITH_RANDOM_SECRET_1"
+      output_profile: "sala_esp32"
+      io_type: "websocket"
+    - device_id: "bancada_dac_usb"
+      api_key: "REPLACE_WITH_RANDOM_SECRET_2"
+      output_profile: "bancada_dac_usb"
+      io_type: "pipewire"
+    - device_id: "quarto_bt"
+      api_key: "REPLACE_WITH_RANDOM_SECRET_3"
+      output_profile: "quarto_bt"
+      io_type: "pipewire"
+    - device_id: "ponte_alexa"
+      api_key: "REPLACE_WITH_RANDOM_SECRET_4"
+      output_profile: "ponte_alexa"
+      io_type: "http"
+
+# Cada GPU hospeda uma instância independente. O modelo deve ocupar <=70% da VRAM.
+gpus:
+  - id: 0
+    backend: "vulkan"
+    role: "llm_main"
+    model_path: "models/llm/model.gguf"
+    port: 8081
+    vram_total_mib: 4096
+    model_size_mib: 2800
+  - id: 1
+    backend: "cuda"
+    role: "stt"
+    model_path: "models/stt/model.gguf"
+    port: 8082
+    vram_total_mib: 6144
+    model_size_mib: 4000
