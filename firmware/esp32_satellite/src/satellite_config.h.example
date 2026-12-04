@@ -1,0 +1,15 @@
+#pragma once
+
+// Copy to satellite_config.h and keep real credentials out of version control.
+#define WIFI_SSID "your-local-wifi"
+#define WIFI_PASSWORD "replace-me"
+
+// Must point to the Hub's audio-capable LAN endpoint (see README).
+#define HUB_AUDIO_URL "http://192.168.1.10:8000/v1/audio/interact"
+#define HUB_API_KEY "replace-with-a-unique-device-secret"
+
+// Example generic I2S codec pins; adjust for the ESP32-S3 board/codec.
+#define I2S_BCLK_PIN  5
+#define I2S_WS_PIN    6
+#define I2S_DOUT_PIN  7
+#define I2S_DIN_PIN   4
