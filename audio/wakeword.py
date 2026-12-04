@@ -6,8 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import signal
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -33,14 +31,14 @@ def load_config() -> tuple[dict[str, Any], Path]:
 
 
 class WakeWordDetector:
-    """Runs a configured ONNX model against fixed-size normalized PCM frames.
+    """Score a complete rolling waveform window with a phrase-specific ONNX model.
 
-    The ONNX model must accept a single waveform tensor and return a probability
-    or score as its first output. For custom model signatures, wrap/export the
-    model to that simple contract before deployment.
+    Model contract: mono normalized float32 waveform input of `window_samples`
+    and a detection score/probability as the first output. The model—not the
+    display label in YAML—must be trained for the configured wake phrase.
     """
 
-    def __init__(self, model_path: Path, threshold: float, frame_samples: int):
+    def __init__(self, model_path: Path, threshold: float, window_samples: int):
         if not model_path.is_file():
             raise RuntimeError(f"Wake-word ONNX model not found: {model_path}")
         options = ort.SessionOptions()
@@ -52,12 +50,12 @@ class WakeWordDetector:
         )
         self.input = self.session.get_inputs()[0]
         self.threshold = threshold
-        self.frame_samples = frame_samples
+        self.window_samples = window_samples
 
     def score(self, pcm: bytes) -> float:
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        if len(samples) != self.frame_samples:
-            raise ValueError(f"Expected {self.frame_samples} samples, got {len(samples)}")
+        if len(samples) != self.window_samples:
+            raise ValueError(f"Expected {self.window_samples} samples, got {len(samples)}")
         rank = len(self.input.shape)
         if rank == 1:
             tensor = samples
@@ -71,7 +69,6 @@ class WakeWordDetector:
         values = np.asarray(output[0], dtype=np.float32).reshape(-1)
         if values.size == 0 or not np.isfinite(values).all():
             return 0.0
-        # Models may return logits; map a single unbounded score to probability.
         score = float(np.max(values))
         if score < 0.0 or score > 1.0:
             score = 1.0 / (1.0 + np.exp(-np.clip(score, -60.0, 60.0)))
@@ -83,27 +80,28 @@ async def listen(config: dict[str, Any], root: Path) -> None:
     wake = assistant.get("wake_word", {})
     audio = config.get("audio", {})
     model_value = wake.get("model_path")
-    if not model_value:
-        raise RuntimeError("assistant.wake_word.model_path must point to a local ONNX model")
+    keyword = str(wake.get("text", "")).strip()
+    if not model_value or not keyword:
+        raise RuntimeError("assistant.wake_word.model_path and text must be configured")
     model_path = Path(model_value)
     if not model_path.is_absolute():
         model_path = root / model_path
     rate = int(audio.get("sample_rate", 16000))
     frame_samples = int(wake.get("frame_samples", 1280))
+    window_samples = int(wake.get("window_samples", rate))
     if rate != 16000:
         raise RuntimeError("Wake-word listener currently requires 16 kHz PCM")
-    if frame_samples < 160 or frame_samples > 16000:
-        raise RuntimeError("wake_word.frame_samples must be between 160 and 16000")
+    if frame_samples < 160 or frame_samples > rate or window_samples < frame_samples:
+        raise RuntimeError("Configure valid frame_samples and window_samples for the ONNX model")
     threshold = float(wake.get("threshold", 0.5))
     if not 0.0 < threshold <= 1.0:
         raise RuntimeError("assistant.wake_word.threshold must be >0 and <=1")
-    detector = WakeWordDetector(model_path, threshold, frame_samples)
-    keyword = str(wake.get("text", "")).strip()
-    if not keyword:
-        raise RuntimeError("assistant.wake_word.text must be configured")
     cooldown = max(0.0, float(wake.get("cooldown_seconds", 2.0)))
+    detector = WakeWordDetector(model_path, threshold, window_samples)
     frame_bytes = frame_samples * 2
+    window_bytes = window_samples * 2
     pending = bytearray()
+    rolling = bytearray()
     last_wake = 0.0
     LOG.info("Listening for configured wake word %r on PipeWire", keyword)
     while True:
@@ -112,11 +110,15 @@ async def listen(config: dict[str, Any], root: Path) -> None:
             while len(pending) >= frame_bytes:
                 frame = bytes(pending[:frame_bytes])
                 del pending[:frame_bytes]
-                score = detector.score(frame)
+                rolling.extend(frame)
+                if len(rolling) > window_bytes:
+                    del rolling[:len(rolling) - window_bytes]
+                if len(rolling) < window_bytes:
+                    continue
+                score = detector.score(bytes(rolling))
                 now = time.monotonic()
                 if score >= threshold and now - last_wake >= cooldown:
                     last_wake = now
-                    # Structured event is journaled; never persist microphone audio.
                     print(json.dumps({
                         "event": "wake_word_detected",
                         "wake_word": keyword,
