@@ -7,6 +7,7 @@ assistant:
     model_path: "models/wakeword/wakeword.onnx"
     threshold: 0.5
     frame_samples: 1280
+    window_samples: 16000
     cooldown_seconds: 2.0
   audio_tmp_dir: "/tmp/assistant_audio"
 
@@ -45,6 +46,9 @@ hub:
       api_key: "REPLACE_WITH_RANDOM_SECRET_4"
       output_profile: "ponte_alexa"
       io_type: "http"
+  queue_size_per_device: 8
+  gpu_timeout_seconds: 120
+  default_gpu_role: "llm_main"
 
 gpus:
   - id: 0
