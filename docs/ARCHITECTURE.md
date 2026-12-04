@@ -69,3 +69,46 @@ Para viabilizar o uso de **HDs mecânicos de 512 GB** sem comprometer a responsi
                           │ (Isolada)    │ │ (Isolada)    │ │ (2 Cores)    │
                           │ LLM Principal│ │ STT / Visão  │ │ Kokoro TTS   │
                           └──────────────┘ └──────────────┘ └──────────────┘
+
+```
+
+### Divisão de Processos no Linux
+
+* **GPUs (Via `systemd` + Variáveis de Ambiente):** Cada instância do servidor de inferência (`llama-server`) é travada em uma única placa (`--split-mode none` e `-ngl 99`), isolada via `CUDA_VISIBLE_DEVICES` (NVIDIA) ou `--device VulkanX` (AMD/Intel).
+* **CPU — Partição de Áudio (2 Núcleos Físicos):** O serviço **Kokoro-82M** é fixado via `CPUAffinity` em 2 núcleos dedicados, recebendo texto do Hub e devolvendo pacotes de áudio em *streaming* para a RAM.
+* **CPU — Partição de Sistema e Hub (4 Núcleos Físicos):** Gerencia o kernel, o servidor de áudio **PipeWire** (para interfaces locais USB/Bluetooth) e o **Hub Orquestrador**.
+
+---
+
+## 6. Hub de Comunicação, Terminais e Segurança Local
+
+O **Hub Orquestrador** atua como a única porta de entrada e saída entre o mundo físico e os motores de IA, garantindo que múltiplas requisições simultâneas de cômodos diferentes não se misturem.
+
+### Autenticação e Endereçamento por `API Key`
+
+Para facilitar a programação de microcontroladores (como ESP32-S3) sem exigir bibliotecas pesadas de criptografia ou configurações complexas de rede:
+
+* **Chave por Dispositivo (`X-API-Key`):** Cada terminal recebe uma chave de API estática configurada localmente no servidor.
+* **Vínculo de Contexto (`device_id`):** A chave de API identifica automaticamente a origem da requisição (ex: `chave_sala` $\rightarrow$ `device_id: sala_esp32`).
+* **Roteamento de Retorno:** Quando a GPU conclui o raciocínio e os 2 núcleos do Kokoro geram a voz, o Hub consulta a tabela de sessão e envia o *stream* de áudio exclusivamente para o canal de saída vinculado àquela chave (socket TCP/UDP do ESP32, *sink* específico do PipeWire para DAC/Bluetooth, ou resposta HTTP).
+
+### Protocolos Suportados pelo Hub
+
+* **Hardware Local (DACs USB, P2, Bluetooth):** Roteamento direto via nós virtuais do **PipeWire**.
+* **Microcontroladores (Wi-Fi / Cabo Ethernet):** Endpoints REST/HTTP leves, WebSockets ou protocolo **Wyoming** com envio de áudio PCM bruto.
+* **Sistemas Externos / Pontes (ex: Alexa):** Recebimento de payload JSON autenticado via webhook local, retornando a URL do áudio gerado em `tmpfs` ou texto sintetizado.
+
+
+## 7. Detecção de Palavra-Gatilho (*Wake Word*) Configurável
+
+Para evitar o processamento contínuo de ruído ambiente nas GPUs e garantir privacidade dentro da residência, o fluxo de áudio permanece bloqueado até o reconhecimento de uma palavra-gatilho (*Wake Word*) definida pelo usuário.
+
+### Características e Execução
+* **Processamento Fora das GPUs:** Em microfones locais (USB, P2, Bluetooth), o detector opera continuamente nos **4 núcleos de sistema da CPU** (via `Sherpa-ONNX` / `OpenWakeWord` ou `Vosk` leve), mantendo as GPUs em estado de repouso (*idle*) e consumindo menos de **150 MB de RAM**.
+* **Processamento na Borda (*Edge*):** Em satélites baseados em microcontroladores (ESP32-S3), a detecção ocorre localmente no dispositivo, enviando áudio ao Hub autenticado por `X-API-Key` somente após o disparo do gatilho.
+* **Alteração Dinâmica pelo Usuário:** A palavra-gatilho não é fixa no código. Ela é definida em arquivo de configuração central (`config.yaml` / `.env`), permitindo troca imediata por texto/fonema (ex: alteração do nome do assistente) ou substituição direta do arquivo de modelo acústico leve sem afetar os serviços das GPUs.
+
+### Fluxo de Ativação
+1. **Escuta Passiva:** O daemon de *Wake Word* monitora o fluxo de entrada em `tmpfs` (RAM) sem gravação em disco.
+2. **Disparo (`Wake Event`):** Ao detectar a palavra configurada, o daemon emite um sinal sonoro de confirmação (*chime*) no terminal de origem (`device_id`) e abre a janela de captura de comando.
+3. **Encaminhamento:** Somente o áudio capturado **após** o gatilho é enviado ao Hub Orquestrador para transcrição (STT) e raciocínio (LLM) nas GPUs.
