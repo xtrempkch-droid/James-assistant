@@ -1,0 +1,4 @@
+# Per-terminal queue depth. Each terminal is serialized independently.
+  queue_size_per_device: 8
+  gpu_timeout_seconds: 120
+  default_gpu_role: "llm_main"
