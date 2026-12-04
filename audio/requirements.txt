@@ -1,0 +1,5 @@
+numpy>=1.26,<3
+onnxruntime>=1.17,<2
+PyYAML>=6,<7
+aiohttp>=3.9,<4
+kokoro-onnx>=0.4,<1

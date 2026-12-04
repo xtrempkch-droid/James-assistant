@@ -1,7 +1,7 @@
 [Unit]
 Description=James Assistant Kokoro-82M TTS (CPU-pinned)
 Wants=network-online.target
-After=network-online.target local-fs.target
+After=network-online.target local-fs.target pipewire.service
 RequiresMountsFor=/tmp/assistant_audio
 
 [Service]
@@ -17,7 +17,6 @@ RestartSec=3
 CPUAffinity=0 1
 CPUWeight=10000
 NoNewPrivileges=true
-PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/tmp/assistant_audio

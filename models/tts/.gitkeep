@@ -1,0 +1,2 @@
+# Install the Kokoro-82M ONNX model and voices file from approved local media.
+# Runtime requires models/tts/kokoro-v1.0.onnx and models/tts/voices-v1.0.bin.

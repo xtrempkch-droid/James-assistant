@@ -6,12 +6,23 @@ assistant:
     text: "james"
     model_path: "models/wakeword/wakeword.onnx"
     threshold: 0.5
+    frame_samples: 1280
+    cooldown_seconds: 2.0
   audio_tmp_dir: "/tmp/assistant_audio"
 
 cpu_isolation:
-  # CPUs físicas; não conte threads SMT como núcleos físicos.
   tts_cores: "0,1"
   system_cores: "2-5"
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  tts:
+    model_path: "models/tts/kokoro-v1.0.onnx"
+    voices_path: "models/tts/voices-v1.0.bin"
+    voice: "af_heart"
+    language: "en-us"
+    speed: 1.0
 
 hub:
   host: "0.0.0.0"
@@ -35,7 +46,6 @@ hub:
       output_profile: "ponte_alexa"
       io_type: "http"
 
-# Cada GPU hospeda uma instância independente. O modelo deve ocupar <=70% da VRAM.
 gpus:
   - id: 0
     backend: "vulkan"
