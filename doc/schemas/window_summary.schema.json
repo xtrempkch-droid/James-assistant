@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://james-assistant.local/schemas/window_summary.schema.json",
+  "title": "Window Summary",
+  "description": "Resumo de uma janela de conversa (frente 1). Lossy, intencional.",
+  "type": "object",
+  "required": ["schema_version", "window_id", "device_id", "user_id",
+               "started_ts", "ended_ts", "turn_count", "truncated_turns",
+               "end_reason", "model_name", "gpu_index",
+               "summary", "summary_tokens", "raw_refs"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version":  { "type": "integer", "const": 1 },
+    "window_id":       { "type": "string" },
+    "device_id":       { "type": "string" },
+    "user_id":         { "type": "string", "default": "__anon__" },
+    "started_ts":      { "type": "string", "format": "date-time" },
+    "ended_ts":        { "type": "string", "format": "date-time" },
+    "turn_count":      { "type": "integer", "minimum": 0 },
+    "truncated_turns": { "type": "integer", "minimum": 0 },
+    "end_reason":      { "type": "string", "enum": ["silence", "goodbye", "timeout", "error"] },
+    "model_name":      { "type": "string" },
+    "gpu_index":       { "type": "integer", "minimum": 0 },
+    "summary":         { "type": "string", "maxLength": 8000 },
+    "summary_tokens":  { "type": "integer", "minimum": 0 },
+    "raw_refs": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^raw/\\d{4}/\\d{2}/\\d{2}/device_[a-z0-9_]+\\.jsonl#L\\d+$" },
+      "minItems": 0
+    },
+    "facts_hint": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["entity", "attribute", "value"],
+        "additionalProperties": false,
+        "properties": {
+          "entity":    { "type": "string" },
+          "attribute": { "type": "string" },
+          "value":     { "type": "string" }
+        }
+      }
+    }
+  }
+}

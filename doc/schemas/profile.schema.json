@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://james-assistant.local/schemas/profile.schema.json",
+  "title": "Profile",
+  "description": "Perfil de hardware (P0-P4). Define topologia; isolamento é consequência.",
+  "type": "object",
+  "required": ["name", "cpu", "gpus", "wake_word", "storage", "reject_on_gpu_unavailable"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string",
+      "enum": ["cpu-only", "gpu-simples", "multi-gpu", "gpu-fallback", "experimental-offload"]
+    },
+    "cpu": {
+      "type": "object",
+      "required": ["system_cores", "hub_cores", "tts_cores", "llm_cpu_cores"],
+      "additionalProperties": false,
+      "properties": {
+        "system_cores": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+        "hub_cores":    { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+        "tts_cores":    { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+        "llm_cpu_cores":{ "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "gpus": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["index", "role"],
+        "additionalProperties": false,
+        "properties": {
+          "index": { "type": "integer", "minimum": 0 },
+          "role":  { "type": "string", "enum": ["inference"] }
+        }
+      }
+    },
+    "wake_word": {
+      "type": "object",
+      "required": ["mode", "engine"],
+      "additionalProperties": false,
+      "properties": {
+        "mode":   { "type": "string", "enum": ["hybrid", "cpu-only", "edge-only"] },
+        "engine": { "type": "string", "enum": ["sherpa-onnx", "openwakeword"] },
+        "cpu_cores": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "required": ["image_type", "tmpfs_mb", "memoria_device", "encrypt_memoria"],
+      "additionalProperties": false,
+      "properties": {
+        "image_type":       { "type": "string", "enum": ["squashfs-overlay", "ext4-simple"] },
+        "tmpfs_mb":         { "type": "integer", "minimum": 512 },
+        "memoria_device":   { "type": "string", "pattern": "^/dev/" },
+        "encrypt_memoria":  { "type": "boolean" }
+      }
+    },
+    "reject_on_gpu_unavailable": { "type": "boolean" }
+  }
+}

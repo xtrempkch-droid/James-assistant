@@ -1,0 +1,128 @@
+  # Saudações pré-renderizadas — curadoria aprovada
+# ~30 variações em 7 categorias. Cada id vira um WAV cacheado por hash(texto+voz+velocidade).
+
+version: 1
+
+categories:
+  morning:
+    window: "05:00-12:00"
+    items:
+      - id: bom_dia_1
+        text: "Bom dia! Em que posso ajudar?"
+      - id: bom_dia_2
+        text: "Bom dia! Tudo certo por aqui. O que manda?"
+      - id: bom_dia_3
+        text: "Bom dia! Estou ouvindo."
+      - id: bom_dia_4
+        text: "Bom dia! O que você precisa?"
+      - id: bom_dia_5
+        text: "Bom dia! Pronto para ajudar."
+
+  afternoon:
+    window: "12:00-18:00"
+    items:
+      - id: boa_tarde_1
+        text: "Boa tarde! Em que posso ajudar?"
+      - id: boa_tarde_2
+        text: "Boa tarde! Tudo certo por aqui. O que você precisa?"
+      - id: boa_tarde_3
+        text: "Boa tarde! Estou ouvindo."
+      - id: boa_tarde_4
+        text: "Boa tarde! O que manda?"
+      - id: boa_tarde_5
+        text: "Boa tarde! Fala."
+
+  evening:
+    window: "18:00-05:00"
+    items:
+      - id: boa_noite_1
+        text: "Boa noite! Em que posso ajudar?"
+      - id: boa_noite_2
+        text: "Boa noite! Tudo certo por aqui. O que você precisa?"
+      - id: boa_noite_3
+        text: "Boa noite! Estou ouvindo."
+      - id: boa_noite_4
+        text: "Boa noite! O que manda?"
+
+  generic:
+    window: "any"
+    items:
+      - id: oi_1
+        text: "Oi! Em que posso ajudar?"
+      - id: oi_2
+        text: "Oi! Estou ouvindo."
+      - id: opa_1
+        text: "Opa, tudo certo? O que manda?"
+      - id: ola_1
+        text: "Olá! Tudo em paz. Como posso ajudar?"
+      - id: fala_1
+        text: "Fala! Qual é a boa?"
+
+  return:
+    window: "any"
+    trigger: "same_device_within_5min"
+    items:
+      - id: mais_alguma
+        text: "Mais alguma coisa?"
+      - id: pois_nao
+        text: "Pois não?"
+      - id: estou_ouvindo
+        text: "Estou ouvindo."
+      - id: pode_falar
+        text: "Pode falar."
+
+  first_today:
+    window: "any"
+    trigger: "first_turn_of_day_on_device"
+    items:
+      - id: bom_te_ver
+        text: "Bom te ver. Em que posso ajudar?"
+      - id: primeira_do_dia
+        text: "Primeira do dia. O que você precisa?"
+      - id: tudo_certo
+        text: "Tudo certo por aqui. Em que posso ajudar?"
+
+  playful:
+    window: "any"
+    trigger: "device_playful_enabled_and_not_two_failures_in_a_row"
+    items:
+      - id: sobrevivendo
+        text: "Opa! Sobrevivendo a mais um dia?"
+      - id: sobreviveu_semana
+        text: "Oi! Sobreviveu à semana?"
+      - id: fala_boa
+        text: "Fala! Qual é a boa de hoje?"
+      - id: so_de_boa
+        text: "E aí! Só de boa ou na correria?"
+
+# Configuração padrão de seleção
+selection:
+  # Se device teve atividade < X min → categoria "return"
+  return_threshold_min: 5
+  # Se playful ativo, probabilidade de usar "playful" (o resto vai para a do horário)
+  playful_probability: 0.5
+  # Anti-repetição: últimas N saudações usadas por device
+  anti_repetition_history: 3
+
+# Configuração de cache
+cache:
+  # Localização primária (volátil)
+  tmpfs_dir: "/tmp/greetings"
+  # Localização persistente (sobrevive a reboot)
+  persistent_dir: "/var/cache/greetings"
+  # Voz Kokoro (id definido no config do Kokoro)
+  voice: "pt-br-female-1"
+  # Velocidade
+  speed: 1.0
+
+# Configuração de chime (obrigatório)
+chime:
+  enabled: true
+  text: null          # chime é sintetizado de um som, não de texto
+  file: "/var/cache/chime/confirm.wav"
+  duration_ms: 100
+
+# Configuração por device (defaults globais; override em /config/devices.json)
+per_device_defaults:
+  greeting_enabled: true
+  playful_enabled: false

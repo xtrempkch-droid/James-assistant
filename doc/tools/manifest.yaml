@@ -1,0 +1,209 @@
+# Manifest do pipeline de geração.
+# 1 entrada por arquivo. Seções do GDS são inlined no prompt.
+# Se você editar o GDS nas seções referenciadas, o hash muda e o arquivo é regenerado.
+
+# ============================================================
+# Perfis (derivação pura — review rápido)
+# ============================================================
+
+- output: profiles/P0-cpu-only.json
+  type: profile_json
+  gds_sections: [2]
+  schemas: [doc/schemas/profile.schema.json]
+  values:
+    name: "cpu-only"
+    cpu:
+      system_cores: [0, 1]
+      hub_cores: [2, 3]
+      tts_cores: [4, 5]
+      llm_cpu_cores: [0, 1]
+    gpus: []
+    wake_word:
+      mode: "hybrid"
+      engine: "sherpa-onnx"
+      cpu_cores: [2, 3]
+    storage:
+      image_type: "squashfs-overlay"
+      tmpfs_mb: 2048
+      memoria_device: "/dev/sda2"
+      encrypt_memoria: false
+    reject_on_gpu_unavailable: false
+  review_required: false
+
+- output: profiles/P1-gpu-simples.json
+  type: profile_json
+  gds_sections: [2]
+  schemas: [doc/schemas/profile.schema.json]
+  values:
+    name: "gpu-simples"
+    cpu:
+      system_cores: [0, 1]
+      hub_cores: [2, 3]
+      tts_cores: [4, 5]
+      llm_cpu_cores: []
+    gpus:
+      - {index: 0, role: "inference"}
+    wake_word:
+      mode: "hybrid"
+      engine: "sherpa-onnx"
+      cpu_cores: [2, 3]
+    storage:
+      image_type: "squashfs-overlay"
+      tmpfs_mb: 2048
+      memoria_device: "/dev/sda2"
+      encrypt_memoria: false
+    reject_on_gpu_unavailable: true
+  review_required: false
+
+- output: profiles/P2-multi-gpu.json
+  type: profile_json
+  gds_sections: [2]
+  schemas: [doc/schemas/profile.schema.json]
+  values:
+    name: "multi-gpu"
+    cpu:
+      system_cores: [0, 1]
+      hub_cores: [2, 3]
+      tts_cores: [4, 5]
+      llm_cpu_cores: []
+    gpus:
+      - {index: 0, role: "inference"}
+      - {index: 1, role: "inference"}
+    wake_word:
+      mode: "hybrid"
+      engine: "sherpa-onnx"
+      cpu_cores: [2, 3]
+    storage:
+      image_type: "squashfs-overlay"
+      tmpfs_mb: 4096
+      memoria_device: "/dev/sda2"
+      encrypt_memoria: false
+    reject_on_gpu_unavailable: true
+  review_required: false
+
+- output: profiles/P3-gpu-fallback.json
+  type: profile_json
+  gds_sections: [2]
+  schemas: [doc/schemas/profile.schema.json]
+  values:
+    name: "gpu-fallback"
+    cpu:
+      system_cores: [0, 1]
+      hub_cores: [2, 3]
+      tts_cores: [4, 5]
+      llm_cpu_cores: [6, 7]
+    gpus:
+      - {index: 0, role: "inference"}
+    wake_word:
+      mode: "hybrid"
+      engine: "sherpa-onnx"
+      cpu_cores: [2, 3]
+    storage:
+      image_type: "squashfs-overlay"
+      tmpfs_mb: 2048
+      memoria_device: "/dev/sda2"
+      encrypt_memoria: false
+    reject_on_gpu_unavailable: false
+  review_required: false
+
+- output: profiles/P4-experimental-offload.json
+  type: profile_json
+  gds_sections: [2]
+  schemas: [doc/schemas/profile.schema.json]
+  values:
+    name: "experimental-offload"
+    cpu:
+      system_cores: [0, 1]
+      hub_cores: [2, 3]
+      tts_cores: [4, 5]
+      llm_cpu_cores: [6, 7]
+    gpus:
+      - {index: 0, role: "inference"}
+    wake_word:
+      mode: "hybrid"
+      engine: "sherpa-onnx"
+      cpu_cores: [2, 3]
+    storage:
+      image_type: "squashfs-overlay"
+      tmpfs_mb: 2048
+      memoria_device: "/dev/sda2"
+      encrypt_memoria: false
+    reject_on_gpu_unavailable: false
+  review_required: false
+
+# ============================================================
+# Módulos do Hub (stubs — review médio)
+# ============================================================
+
+- output: hub/budget.py
+  type: hub_module
+  gds_sections: [6]
+  contracts:
+    - "def compute_budget(vram_total_bytes: int, model_size_bytes: int, bytes_per_token: int, n_ctx_train: int) -> int"
+    - "def detect_gpus() -> list[dict]  # [{'index': int, 'vram_total_bytes': int, 'vendor': str}]"
+    - "def read_gguf_header(path: str) -> dict  # {'n_layer', 'n_head_kv', 'n_embd_head_k', 'n_embd_head_v', 'n_ctx_train'}"
+    - "def compute_bytes_per_token(header: dict, cache_type: str) -> int"
+  review_required: true
+  max_tokens: 6000
+
+- output: hub/routing.py
+  type: hub_module
+  gds_sections: [4, 7]
+  schemas: [doc/schemas/models.schema.json]
+  contracts:
+    - "class ModelRegistry: def __init__(self, path: str)"
+    - "class ModelRegistry: def get(self, name: str) -> dict | None"
+    - "class ModelRegistry: def find_by_capability(self, cap: str) -> list[dict]"
+    - "class ModelRegistry: def validate(self) -> list[str]"
+    - "class Queue: def __init__(self, max_queue: int, ttl_s: int, reserved_low_slots: int = 1)"
+    - "class Queue: def push(self, request: dict) -> bool  # False se rejeitado (transbordo)"
+    - "class Queue: def pop(self) -> dict | None  # aplica aging + slot reservado"
+    - "class Queue: def size(self) -> int"
+  review_required: true
+  max_tokens: 6000
+
+- output: hub/window.py
+  type: hub_module
+  gds_sections: [8]
+  contracts:
+    - "class WindowState: FECHADA = 'FECHADA'; ABERTA = 'ABERTA'; ENCERRANDO = 'ENCERRANDO'; SUMARIZANDO = 'SUMARIZANDO'"
+    - "class Window: def __init__(self, window_id: str, device_id: str, user_id: str, context_budget_tokens: int)"
+    - "class Window: def add_turn(self, text_in: str, text_out: str) -> None"
+    - "class Window: def should_close(self, silence_s: float) -> bool"
+    - "class Window: def should_summarize(self) -> bool  # ≥ 85% do budget"
+    - "class WindowManager: def get_or_create(self, device_id: str, user_id: str) -> Window"
+    - "class WindowManager: def close(self, window_id: str, reason: str) -> None"
+  review_required: true
+  max_tokens: 6000
+
+# ============================================================
+# Testes (scaffolds — review rápido)
+# ============================================================
+
+- output: tests/test_budget.py
+  type: test_scaffold
+  gds_sections: [6]
+  contracts:
+    - "from hub.budget import compute_budget, compute_bytes_per_token"
+  extra: |
+    Testar:
+    - compute_budget com VRAM 4 GB / modelo 2.8 GB / bytes_per_token 0.1MB → budget razoável
+    - compute_budget respeita n_ctx_train como teto
+    - compute_bytes_per_token com cache_type fp16 e q8_0 (q8_0 deve ser ~metade)
+    - detect_gpus retorna [] sem GPU (não deve crashar)
+  review_required: false
+
+- output: tests/test_routing.py
+  type: test_scaffold
+  gds_sections: [4, 7]
+  contracts:
+    - "from hub.routing import ModelRegistry, Queue"
+  extra: |
+    Testar:
+    - ModelRegistry carrega models.schema.json válido
+    - ModelRegistry.validate() detecta port duplicada
+    - Queue respeita max_queue (rejeita o (max+1)º)
+    - Queue respeita TTL (descarta pedido velho)
+    - Aging: pedido de prioridade baixa sobe com tempo
+    - Slot reservado: high não ocupa o slot de low
+  review_required: false

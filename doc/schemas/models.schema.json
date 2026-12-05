@@ -1,0 +1,54 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://james-assistant.local/schemas/models.schema.json",
+  "title": "Model Registry",
+  "description": "Lista de modelos, GPUs, portas, capacidades e políticas. Editável pela interface web.",
+  "type": "object",
+  "required": ["models"],
+  "additionalProperties": false,
+  "properties": {
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "role", "port", "model_file", "capabilities", "context_budget_tokens",
+                     "cache_type", "max_queue", "queue_ttl_s", "overflow_policy",
+                     "strict_context", "max_windows_per_gpu", "priority"],
+        "additionalProperties": false,
+        "properties": {
+          "name":            { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "role":            { "type": "string", "enum": ["llm", "stt", "tts", "vision"] },
+          "gpu":             { "type": "integer", "minimum": 0 },
+          "port":            { "type": "integer", "minimum": 1024, "maximum": 65535 },
+          "model_file":      { "type": "string", "pattern": "^/models/" },
+          "capabilities":    { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "context_budget_tokens": {
+            "oneOf": [
+              { "const": "AUTO" },
+              { "type": "integer", "minimum": 512 }
+            ]
+          },
+          "cache_type":      { "type": "string", "enum": ["fp16", "q8_0", "q4_0"] },
+          "max_queue":       { "type": "integer", "minimum": 1, "maximum": 64 },
+          "queue_ttl_s":     { "type": "integer", "minimum": 1, "maximum": 600 },
+          "overflow_policy": { "type": "string", "enum": ["reject", "fallback", "wait"] },
+          "fallback_model":  { "type": ["string", "null"] },
+          "strict_context":  { "type": "boolean" },
+          "max_windows_per_gpu": {
+            "oneOf": [
+              { "const": "AUTO" },
+              { "type": "integer", "minimum": 1 }
+            ]
+          },
+          "priority":        { "type": "string", "enum": ["low", "normal", "high"] }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "overflow_policy": { "const": "fallback" } } },
+            "then": { "required": ["fallback_model"] }
+          }
+        ]
+      }
+    }
+  }
+}
