@@ -1,12 +1,14 @@
 [Unit]
-Description=James Assistant Kokoro-82M local TTS service
-After=local-fs.target
+Description=James Assistant Kokoro-82M TTS (CPU-pinned)
+Wants=network-online.target
+After=network-online.target local-fs.target pipewire.service
 RequiresMountsFor=/tmp/assistant_audio
 
 [Service]
 Type=simple
 User=james
 Group=james
+Slice=james-tts.slice
 WorkingDirectory=/opt/james-assistant
 Environment=PYTHONUNBUFFERED=1
 Environment=JAMES_CONFIG=/opt/james-assistant/config/assistant.yaml

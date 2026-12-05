@@ -8,6 +8,7 @@ RequiresMountsFor=/tmp/assistant_audio
 Type=simple
 User=james
 Group=james
+Slice=james-system.slice
 WorkingDirectory=/opt/james-assistant
 Environment=PYTHONUNBUFFERED=1
 Environment=JAMES_CONFIG=/opt/james-assistant/config/assistant.yaml

@@ -1,13 +1,14 @@
 [Unit]
 Description=James Assistant orchestration hub
-Wants=network-online.target
-After=network-online.target local-fs.target james-tts.service james-wakeword.service james-gpu@0.service
-Requires=james-tts.service james-wakeword.service james-gpu@0.service
+Wants=network-online.target james-gpu@0.service
+After=network-online.target local-fs.target james-gpu@0.service james-tts.service james-wakeword.service
+# GPU 0 is intentionally not Requires=; the Hub starts degraded if it is absent.
 
 [Service]
 Type=simple
 User=james
 Group=james
+Slice=james-system.slice
 WorkingDirectory=/opt/james-assistant
 Environment=PYTHONUNBUFFERED=1
 Environment=JAMES_CONFIG=/opt/james-assistant/config/assistant.yaml
