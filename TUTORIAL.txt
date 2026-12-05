@@ -1,0 +1,358 @@
+TUTORIAL DO JAMES ASSISTANT
+===========================
+
+Este guia explica, passo a passo e sem pressupor experiência com Linux, como preparar, configurar e testar o James Assistant.
+
+IMPORTANTE: LEIA ANTES DE COMEÇAR
+---------------------------------
+Este repositório ainda é um projeto em desenvolvimento. Algumas partes são exemplos e não formam um assistente completo pronto para produção:
+
+- O Hub de texto recebe JSON e encaminha prompts para um servidor local compatível com a API do llama.cpp.
+- O serviço Kokoro tem uma API local separada para converter texto em WAV.
+- O exemplo do ESP32-S3 depende de um endpoint de áudio do Hub. Embora haja código para esse endpoint, a configuração de exemplo não define uma GPU `stt`, e os contratos dos serviços STT variam. Portanto, **não considere a conversa por áudio ponta a ponta pronta** sem configurar e testar um serviço STT local compatível.
+- As chaves `REPLACE_WITH_RANDOM_SECRET_*`, endereços, modelo e pinos são exemplos. Você precisa substituí-los pelos valores do seu computador.
+- Os comandos abaixo podem exigir adaptações conforme sua distribuição Linux, placa de vídeo e instalação de PipeWire.
+
+Não há serviço de nuvem obrigatório. Instale e disponibilize os programas, bibliotecas e pesos dos modelos por meios confiáveis. Para manter a operação sem internet, faça qualquer obtenção inicial de dependências em uma etapa separada e depois execute o assistente localmente.
+
+1. O QUE O PROJETO FAZ
+----------------------
+
+O projeto separa funções em módulos:
+
+- `hub/`: API HTTP local, autenticação por `X-API-Key`, filas independentes por terminal e encaminhamento para inferência.
+- `audio/`: detector wake word ONNX, ferramentas de áudio PipeWire e serviço de síntese Kokoro.
+- `firmware/esp32_satellite/`: exemplo, ainda dependente da configuração do ESP-SR e do endpoint PCM no Hub.
+- `deploy/`: exemplos de unidades systemd, cache de HDD, montagem tmpfs e ordenação dos serviços GPU.
+- `config/assistant.yaml`: configuração central.
+- `models/`: diretórios para os modelos locais. Os arquivos de pesos não estão incluídos no repositório.
+
+2. REQUISITOS
+-------------
+
+Antes de instalar, confirme que seu computador tem:
+
+- Linux com systemd (para usar os serviços de exemplo).
+- Pelo menos 6 núcleos físicos: 2 para Kokoro e 4 para sistema/Hub/áudio. A contagem física não é a mesma que a contagem de threads SMT/Hyper-Threading.
+- Pelo menos 8 GiB de RAM; mais RAM é recomendada para cache de disco e modelos.
+- Uma GPU suportada pelo build local do `llama-server`, ou um plano para adaptar o projeto. O exemplo de GPU 0 usa Vulkan e o de GPU 1 usa CUDA.
+- PipeWire e dispositivos de áudio se for usar captura ou reprodução local.
+- Espaço em disco para modelos e, idealmente, SSD. HDD funciona, mas o carregamento será mais lento.
+- Acesso administrativo (`sudo`) para configurar `/opt`, systemd, sysctl e fstab.
+
+A regra do projeto é manter o arquivo do modelo em até 70% da VRAM total da GPU; reserve o restante para KV cache e buffers. Confirme a memória da placa e o tamanho real dos pesos antes de configurar `model_size_mib`.
+
+3. PREPARAR O LINUX
+-------------------
+
+Os nomes de pacotes mudam entre distribuições. Em Debian/Ubuntu, ferramentas básicas podem ser instaladas assim:
+
+    sudo apt update
+    sudo apt install git python3 python3-venv python3-pip systemd util-linux
+
+Para áudio, instale também os pacotes PipeWire da sua distribuição (incluindo os utilitários `pw-record` e `pw-play`). Os nomes variam entre versões. Não instale um pacote de outra distribuição sem verificar compatibilidade.
+
+Crie o usuário de serviço se ele ainda não existir:
+
+    id james || sudo useradd --system --create-home --shell /usr/sbin/nologin james
+
+Se seu sistema já possui usuário/grupo `james`, não crie outro. Os exemplos systemd assumem usuário e grupo `james`.
+
+4. OBTER O CÓDIGO E CRIAR O AMBIENTE PYTHON
+-------------------------------------------
+
+Escolha o diretório de instalação. As unidades fornecidas assumem `/opt/james-assistant`.
+
+    sudo git clone https://github.com/xtrempkch-droid/James-assistant.git /opt/james-assistant
+    sudo chown -R "$USER":"$USER" /opt/james-assistant
+    cd /opt/james-assistant
+
+Crie um ambiente virtual Python e instale as dependências declaradas:
+
+    python3 -m venv .venv
+    .venv/bin/python -m pip install --upgrade pip
+    .venv/bin/pip install -r hub/requirements.txt -r audio/requirements.txt
+
+Para instalação totalmente offline, as dependências precisam estar disponíveis em um repositório/cache local de pacotes Python; `pip` não encontrará pacotes ausentes sem uma fonte.
+
+5. PREPARAR PESOS E EXECUTÁVEIS LOCAIS
+--------------------------------------
+
+O Git não contém pesos grandes de LLM, STT, Kokoro nem wake word. Coloque manualmente os arquivos obtidos e verificados nos caminhos configurados. Não invente extensões: o formato precisa ser compatível com o runtime usado.
+
+Arquivos esperados pelo exemplo:
+
+- LLM: `models/llm/model.gguf` (a configuração atual chama esse modelo de `llm_main`).
+- LLM secundário opcional: `models/llm/secondary.gguf`.
+- Kokoro ONNX e vozes: `models/tts/kokoro-v1.0.onnx` e `models/tts/voices-v1.0.bin`.
+- Wake word: `models/wakeword/wakeword.onnx` compatível com o contrato descrito em `audio/README.md`.
+- STT: somente se você instalar e configurar um serviço de transcrição local compatível com o pipeline PCM; a configuração de exemplo ainda não o define.
+
+Instale um binário `llama-server` compatível em `/usr/local/bin/llama-server`, ou ajuste `deploy/james-gpu-launcher.sh` ao caminho real. O launcher espera uma compilação com as opções e backend Vulkan/CUDA configurados. Cada GPU usa uma instância separada; não divida um modelo entre GPUs.
+
+6. CONFIGURAR O ASSISTENTE E AS CHAVES
+--------------------------------------
+
+Abra `config/assistant.yaml` no editor de texto que preferir:
+
+    nano config/assistant.yaml
+
+No nano, salve com Ctrl+O, Enter, e saia com Ctrl+X.
+
+Faça estas alterações:
+
+1. Em `assistant.wake_word`, escolha a etiqueta textual e o caminho do modelo ONNX instalado. A etiqueta `text` não treina nem altera o modelo: o modelo precisa reconhecer a frase desejada.
+2. Verifique `assistant.audio_tmp_dir`. O valor padrão é `/tmp/assistant_audio`.
+3. Confira `cpu_isolation.tts_cores` e `system_cores` em função dos IDs de CPU reais (`lscpu -e`). Os exemplos `0,1` e `2-5` são ilustrativos.
+4. Troque **todas** as chaves `REPLACE_WITH_RANDOM_SECRET_*` por segredos aleatórios únicos, com pelo menos 24 caracteres. Não publique nem reutilize chaves de exemplo.
+5. Garanta que cada `device_id` e chave sejam únicos.
+6. Configure modelos, portas, backend e VRAM de acordo com o hardware.
+7. O Hub exige uma função `llm_main`. O papel `llm_secondary` é opcional. Para o fluxo PCM, é necessário adicionar um papel `stt` e instalar um serviço local cujo endpoint corresponda ao contrato `/transcribe` esperado pelo Hub; confirme a implementação antes de usar.
+
+Não coloque senhas reais no firmware versionado. Para o ESP32, use uma cópia privada do arquivo de configuração de exemplo e não faça commit dela.
+
+7. MONTAR TMPFS PARA ÁUDIO
+--------------------------
+
+O projeto exige áudio temporário em RAM (`tmpfs`), não em disco físico. O exemplo configura 512 MiB. Se a máquina tiver pouca RAM, reduza com cuidado; uma montagem grande pode pressionar o sistema.
+
+Crie o ponto de montagem:
+
+    sudo mkdir -p /tmp/assistant_audio
+
+Revise a linha em `deploy/fstab.example`. Se o tamanho estiver adequado, instale a configuração permanente:
+
+    sudo cp deploy/fstab.example /etc/fstab.d/james-assistant 2>/dev/null || true
+
+Atenção: nem toda distribuição lê `/etc/fstab.d`. O método mais compatível é abrir `/etc/fstab` e copiar manualmente esta linha, evitando duplicatas:
+
+    tmpfs  /tmp/assistant_audio  tmpfs  rw,nosuid,nodev,noexec,relatime,size=512M,mode=1777  0  0
+
+Monte e confirme que o tipo real é `tmpfs`:
+
+    sudo mount /tmp/assistant_audio
+    findmnt -T /tmp/assistant_audio
+
+Na saída, confira `FSTYPE` igual a `tmpfs`. Se não aparecer, pare: não inicie serviços que escrevem buffers de áudio.
+
+Dê ao usuário do serviço acesso ao diretório. A montagem usa modo 1777 no exemplo:
+
+    sudo chmod 1777 /tmp/assistant_audio
+
+Tudo nessa montagem é temporário e desaparece ao desmontar ou reiniciar. Não use esse diretório para guardar gravações que deseja preservar.
+
+8. AJUSTAR CACHE DE DISCO PARA HDD
+----------------------------------
+
+`deploy/sysctl-james-cache.conf` fornece valores de exemplo conservadores. Aplique-os assim:
+
+    sudo cp deploy/sysctl-james-cache.conf /etc/sysctl.d/99-james-assistant-cache.conf
+    sudo sysctl --system
+
+Confira os valores ativos:
+
+    sysctl vm.dirty_background_ratio vm.dirty_ratio vm.vfs_cache_pressure
+
+Essas opções ajustam cache e writeback do kernel; elas não transformam um HDD em SSD nem substituem backup. Observe o uso de memória e adapte os valores ao host.
+
+9. CONFIGURAR GPUs E CARREGAMENTO SEQUENCIAL
+--------------------------------------------
+
+Para cada instância GPU, crie o arquivo de ambiente indicado pelo exemplo correspondente. Exemplo para GPU 0:
+
+    sudo install -d -m 0750 -o root -g james /etc/james-assistant
+    sudo cp deploy/gpu-0.env.example /etc/james-assistant/gpu-0.env
+    sudo chown root:james /etc/james-assistant/gpu-0.env
+    sudo chmod 0640 /etc/james-assistant/gpu-0.env
+
+Repita para GPU 1 com `deploy/gpu-1.env.example` e para outras GPUs com um arquivo `gpu-N.env` ajustado. Os arquivos devem conter `BACKEND`, `MODEL_PATH`, `PORT`, `VRAM_TOTAL_MIB`, `MODEL_SIZE_MIB` e o ID do dispositivo correto. O launcher recusa modelos que ultrapassem 70% da VRAM declarada.
+
+O template systemd espera a prontidão da instância em `http://127.0.0.1:PORT/health`. Confirme que seu `llama-server` oferece esse endpoint e que a porta combina com o arquivo `.env`.
+
+Para criar dependências sequenciais para N GPUs (IDs de 0 até N-1), execute:
+
+    sudo deploy/generate-gpu-sequence.sh N
+    sudo systemctl daemon-reload
+
+Por exemplo, `N=4` gera dependências de GPU 1 após 0, GPU 2 após 1 e GPU 3 após 2. Inicie os serviços explicitamente:
+
+    sudo systemctl enable --now james-gpu@0.service
+    sudo systemctl enable --now james-gpu@1.service
+
+Adicione instâncias adicionais somente se os arquivos de ambiente e os drop-ins tiverem sido preparados. A sequência evita leituras simultâneas dos modelos no HDD. O script apenas cria dependências; ele não detecta nem configura automaticamente as placas.
+
+10. INSTALAR E INICIAR SERVIÇOS SYSTEMD
+---------------------------------------
+
+Os exemplos em `deploy/systemd/` precisam ser instalados em `/etc/systemd/system`. Revise primeiro usuário, caminhos, CPUs, PipeWire e variáveis:
+
+    sudo cp deploy/systemd/*.service /etc/systemd/system/
+    sudo cp deploy/systemd/*.slice /etc/systemd/system/
+    sudo systemctl daemon-reload
+
+As slices `james-tts.slice` e `james-system.slice` demonstram particionamento de CPUs usando recursos do systemd. `CPUAffinity` restringe os CPUs permitidos a um processo, mas **não reserva globalmente** esses CPUs: outros processos do sistema ainda podem usá-los. Isolamento global real exige configurar cpuset/cgroup e a topologia do host. Consulte `deploy/cpuset.example.conf`; não copie configurações cegamente, pois CPUs `0-5` podem não representar seus núcleos físicos nem a topologia SMT. Faça alterações de kernel/cpuset somente se souber recuperar o sistema caso ele não inicialize.
+
+Inicie os serviços necessários:
+
+    sudo systemctl enable --now james-tts.service
+    sudo systemctl enable --now james-wakeword.service
+    sudo systemctl enable --now james-gpu@0.service
+    sudo systemctl enable --now james-hub.service
+
+A unidade do Hub usa `Wants=` para GPU 0, para que o processo do Hub possa subir mesmo sem a GPU. Isso não significa que inferência funcione sem GPU; verifique o estado degradado na API e nos logs.
+
+Veja status e logs:
+
+    systemctl status james-hub.service
+    systemctl status james-gpu@0.service
+    journalctl -u james-hub.service -f
+
+Para parar serviços:
+
+    sudo systemctl stop james-hub.service james-wakeword.service james-tts.service
+
+11. TESTAR O HUB DE TEXTO
+-------------------------
+
+O Hub exige chave válida até para `/healthz`. Use a chave do terminal definida em `config/assistant.yaml`:
+
+    curl -i http://127.0.0.1:8000/healthz -H 'X-API-Key: SUA_CHAVE'
+
+Se a resposta mostrar `degraded`, uma ou mais GPUs não responderam ao teste de saúde. Confira `systemctl status`, portas, configuração e logs.
+
+Teste texto:
+
+    curl -i -X POST http://127.0.0.1:8000/v1/interact \
+      -H 'X-API-Key: SUA_CHAVE' \
+      -H 'Content-Type: application/json' \
+      -d '{"text":"Olá, James","gpu_role":"llm_main"}'
+
+A resposta é JSON com `device_id`, perfil e texto. Não envie um `device_id` no corpo esperando escolher outro terminal: o Hub deriva essa identidade da chave autenticada.
+
+Respostas comuns:
+
+- `401`: chave ausente/inválida ou ainda contém valor `REPLACE_`.
+- `400`: JSON inválido, texto vazio ou função GPU não configurada.
+- `429`: fila independente desse terminal está cheia.
+- `502`: o serviço GPU ou um backend usado pela requisição está indisponível.
+
+12. TESTAR O SERVIÇO KOKORO SEPARADAMENTE
+-----------------------------------------
+
+O TTS local é um serviço separado do Hub. Ele requer arquivos Kokoro locais, dependências Python e tmpfs montado:
+
+    curl -i -X POST http://127.0.0.1:8090/synthesize \
+      -H 'Content-Type: application/json' \
+      -d '{"text":"Olá. O serviço de voz está funcionando."}' \
+      --output /tmp/assistant_audio/test.wav
+
+Confirme que o arquivo está dentro de tmpfs e toque-o com um reprodutor WAV disponível. Apague-o depois:
+
+    file /tmp/assistant_audio/test.wav
+    rm -f /tmp/assistant_audio/test.wav
+
+O Hub e o TTS ainda são serviços separados; este teste não prova que o Hub irá sintetizar uma resposta.
+
+13. WAKE WORD E ÁUDIO LOCAL
+---------------------------
+
+O daemon Linux de wake word requer `models/wakeword/wakeword.onnx` compatível com entrada waveform mono float32 normalizada e tamanho de janela configurado. O texto em YAML é apenas o rótulo do evento; não altera o modelo ONNX. Valide o modelo e o limiar antes de deixar o microfone ativo.
+
+O capture PipeWire depende de `pw-record`, `XDG_RUNTIME_DIR` e uma sessão PipeWire acessível. Consulte `audio/README.md`. O código atual gera um evento de detecção nos logs; não confunda esse evento com uma conversa completa ou transcrição automática.
+
+Para acompanhar logs:
+
+    journalctl -u james-wakeword.service -f
+
+14. ESP32-S3: O QUE É NECESSÁRIO
+--------------------------------
+
+O firmware fica em `firmware/esp32_satellite/`. Leia o README de lá antes de compilar. Em resumo, você precisa de:
+
+- ESP32-S3, microfone I2S e DAC/amplificador I2S.
+- ESP-SR/WakeNet e os arquivos do modelo provisionados localmente para a versão do framework escolhido.
+- PlatformIO/ESP-IDF e uma toolchain apropriada.
+- Copiar `src/satellite_config.h.example` para `src/satellite_config.h`, preencher Wi-Fi, endereço do Hub, chave exclusiva e pinos.
+
+O exemplo de firmware usa `X-API-Key` e espera `POST /v1/audio/interact` aceitando PCM e retornando WAV. **Confirme o contrato e teste o endpoint no Hub instalado antes de gravar o firmware.** A configuração de exemplo não define um serviço STT, e as interfaces entre STT, LLM e TTS podem exigir adaptação. Não envie a chave em Wi-Fi não confiável sem TLS com validação de certificado.
+
+15. SEGURANÇA BÁSICA
+--------------------
+
+- Nunca publique API keys, senha Wi-Fi, certificados privados ou arquivos de ambiente reais.
+- Gere uma chave longa e diferente para cada terminal.
+- O exemplo Hub escuta em `0.0.0.0`; isso expõe a porta na rede. Restrinja com firewall à LAN confiável.
+- O exemplo ESP32 usa HTTP simples; cabeçalhos não criptografam segredos. Em rede não confiável, configure TLS corretamente ou não conecte o dispositivo.
+- Os endpoints de GPU e TTS devem permanecer em loopback/local conforme configurado.
+- Não grave PCM/WAV em diretórios normais. Use o tmpfs verificado.
+
+16. RESOLUÇÃO DE PROBLEMAS
+--------------------------
+
+**O Hub não inicia**
+
+    journalctl -u james-hub.service -n 100 --no-pager
+
+Verifique chaves de exemplo, YAML, dependências Python, portas ocupadas e o caminho `JAMES_CONFIG`.
+
+**A GPU não fica pronta**
+
+    systemctl status james-gpu@0.service
+    journalctl -u james-gpu@0.service -n 100 --no-pager
+    curl -i http://127.0.0.1:8081/health
+
+Confirme o arquivo `/etc/james-assistant/gpu-0.env`, o binário `/usr/local/bin/llama-server`, modelo legível, VRAM e porta. Não inicie GPU seguinte se a anterior ainda não carregou.
+
+**O áudio não funciona**
+
+    findmnt -T /tmp/assistant_audio
+    command -v pw-record
+    command -v pw-play
+    echo "$XDG_RUNTIME_DIR"
+
+Confirme tmpfs, sessão PipeWire e dispositivos/pinos. Consulte os logs do serviço.
+
+**O PCM retorna erro**
+
+Confirme Content-Type, formato PCM, tamanho de entrada, chave e disponibilidade de STT/LLM/TTS. O STT deve fornecer `/transcribe` conforme a interface descrita em `hub/README.md`; sem esse serviço, não haverá transcrição. O TTS usa `POST /synthesize` local.
+
+17. COMANDOS RÁPIDOS DE MANUTENÇÃO
+----------------------------------
+
+Ver todos os serviços James:
+
+    systemctl list-units 'james-*'
+
+Recarregar arquivos systemd depois de alterá-los:
+
+    sudo systemctl daemon-reload
+
+Reiniciar Hub:
+
+    sudo systemctl restart james-hub.service
+
+Ver logs recentes:
+
+    journalctl -u james-hub.service -n 100 --no-pager
+
+Atualizar o clone (faça backup das configurações antes):
+
+    cd /opt/james-assistant
+    git status
+    git pull --ff-only
+
+Não sobrescreva configurações locais sem backup. Depois de atualizar, revise diffs, YAML e unidades antes de reiniciar.
+
+18. ONDE ENCONTRAR MAIS INFORMAÇÕES
+-----------------------------------
+
+- `README.md`: visão geral do projeto.
+- `AGENTS.md`: regras arquiteturais para contribuidores.
+- `docs/ARCHITECTURE.md`: especificação detalhada.
+- `docs/SYSTEM_DESIGN.md`: resumo e compatibilidade das regras.
+- `hub/README.md`: rotas HTTP e contratos internos.
+- `audio/README.md`: modelos, PipeWire e Kokoro.
+- `firmware/esp32_satellite/README.md`: firmware e limitações do ESP32.
+- `deploy/`: exemplos de instalação; revise cada arquivo para seu hardware antes de aplicar.
+
+Este tutorial não substitui testes no hardware real. Comece com um único serviço GPU, confirme saúde e logs, depois acrescente áudio e satélites aos poucos.
