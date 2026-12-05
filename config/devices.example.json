@@ -1,0 +1,34 @@
+{
+  "devices": [
+    {
+      "device_id": "sala",
+      "display_name": "Sala de Estar",
+      "api_key": "CHANGE_ME_sala_a1b2c3d4e5f6",
+      "enabled": true,
+      "greeting_enabled": true,
+      "playful_enabled": false,
+      "output_type": "pipewire_sink",
+      "output_target": "alsa_output.usb-dac-sala"
+    },
+    {
+      "device_id": "quarto",
+      "display_name": "Quarto Principal",
+      "api_key": "CHANGE_ME_quarto_f7e8d9c0b1a2",
+      "enabled": true,
+      "greeting_enabled": true,
+      "playful_enabled": true,
+      "output_type": "pipewire_sink",
+      "output_target": "bluez_sink.00_11_22_33_44_55.a2dp_sink"
+    },
+    {
+      "device_id": "cozinha_esp32",
+      "display_name": "Cozinha (ESP32-S3)",
+      "api_key": "CHANGE_ME_cozinha_1234567890ab",
+      "enabled": true,
+      "greeting_enabled": false,
+      "playful_enabled": false,
+      "output_type": "tcp_socket",
+      "output_target": "192.168.1.42:5001"
+    }
+  ]
+}
