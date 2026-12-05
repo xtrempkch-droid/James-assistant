@@ -1,0 +1,25 @@
+{
+  "name": "multi-gpu",
+  "cpu": {
+    "system_cores": [0, 1],
+    "hub_cores": [2, 3],
+    "tts_cores": [4, 5],
+    "llm_cpu_cores": []
+  },
+  "gpus": [
+    { "index": 0, "role": "inference" },
+    { "index": 1, "role": "inference" }
+  ],
+  "wake_word": {
+    "mode": "hybrid",
+    "engine": "sherpa-onnx",
+    "cpu_cores": [2, 3]
+  },
+  "storage": {
+    "image_type": "squashfs-overlay",
+    "tmpfs_mb": 4096,
+    "memoria_device": "/dev/sda2",
+    "encrypt_memoria": false
+  },
+  "reject_on_gpu_unavailable": true
+}
