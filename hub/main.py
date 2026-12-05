@@ -181,9 +181,12 @@ def _load_models(config_dir: str) -> tuple[list[dict], int]:
 def _evaluate_models(
     models: list[dict],
     profile: dict,
+    gpus: list[dict],
 ) -> tuple[list[dict], list[dict]]:
     """Calcula o budget de cada modelo e separa disponiveis de indisponiveis.
 
+    A lista de GPUs ja detectada no boot e repassada a ``compute_for_model``
+    para que a deteccao aconteca uma unica vez (e nao uma por modelo).
     Modelo infactivel nao derruba o Hub: apenas fica de fora do roteamento
     (``unavailable``), que e o comportamento descrito no GDS.
     """
@@ -200,7 +203,12 @@ def _evaluate_models(
             unavailable.append({"name": name, "budget": 0, "reason": "sem gpu declarada"})
             continue
 
-        result = compute_for_model(int(gpu_index), str(model.get("model_file", "")))
+        result = compute_for_model(
+            int(gpu_index),
+            str(model.get("model_file", "")),
+            str(model.get("cache_type", "fp16")),
+            gpus=gpus,
+        )
         entry = {
             "name": name,
             "gpu_index": gpu_index,
@@ -313,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     if exit_code != EXIT_OK:
         return exit_code
 
-    available, unavailable = _evaluate_models(models, profile)
+    available, unavailable = _evaluate_models(models, profile, gpus)
 
     _print_summary(profile, gpus, available, unavailable, args.check_only)
 

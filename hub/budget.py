@@ -150,17 +150,24 @@ def read_gguf_header(path: str) -> dict:
 
     Le apenas metadata (tensores sao ignorados). Chaves ausentes sao derivadas
     quando possivel: ``n_embd_head_k``/``n_embd_head_v`` caem para
-    ``n_embd // n_head`` e, na falta disso, para 128. Lanca ``ValueError`` se o
-    magic nao for ``GGUF``, se a versao nao for 2/3 ou se o header truncar.
+    ``n_embd // n_head`` e, na falta disso, para 128. Lanca ``FileNotFoundError``
+    quando o arquivo nao existe e ``ValueError`` se o magic nao for ``GGUF``, se
+    a versao nao for 2/3 ou se o header truncar.
     """
     file_path = Path(path)
-    file_size = file_path.stat().st_size
-    if file_size < _HEADER_MIN_BYTES:
-        raise ValueError(f"arquivo pequeno demais para GGUF: {file_size} byte(s)")
-
     metadata: dict[str, object] = {}
 
-    with file_path.open("rb") as handle:
+    try:
+        file_size = file_path.stat().st_size
+        handle = file_path.open("rb")
+    except FileNotFoundError:
+        # Mensagem curta e sem encadeamento: o caller loga uma linha so.
+        raise FileNotFoundError(f"modelo nao encontrado: {path}") from None
+
+    with handle:
+        if file_size < _HEADER_MIN_BYTES:
+            raise ValueError(f"arquivo pequeno demais para GGUF: {file_size} byte(s)")
+
         magic = handle.read(4)
         if magic != _GGUF_MAGIC:
             raise ValueError(f"magic GGUF invalido: {magic!r}")
@@ -302,19 +309,27 @@ def compute_for_model(
     gpu_index: int,
     model_file: str,
     cache_type: str = "fp16",
+    gpus: list[dict] | None = None,
 ) -> dict:
     """Calcula o budget de um modelo na GPU ``gpu_index``.
 
     Orquestra ``detect_gpus`` → ``read_gguf_header`` → ``compute_bytes_per_token``
     → ``compute_budget``. Nunca lanca: qualquer falha (GPU ausente, APU, header
-    ilegivel) vira um dict com ``feasible: False`` e um ``WARNING`` no log.
-    ``feasible`` tambem e False se o budget final ficar abaixo de 512 tokens.
+    ilegivel) vira um dict com ``feasible: False`` e um ``WARNING`` de uma linha
+    no log (o traceback fica em ``DEBUG``).
+
+    ``gpus`` permite reaproveitar uma deteccao ja feita: no boot o Hub detecta
+    uma vez e passa a lista para todos os modelos, em vez de pagar ~250 ms por
+    ``rocm-smi``/``nvidia-smi`` a cada um. ``feasible`` e False se o budget final
+    ficar abaixo de 512 tokens ou se a placa for APU/iGPU.
     """
-    try:
-        gpus = detect_gpus()
-    except Exception:
-        logger.warning("deteccao de GPU falhou ao calcular budget", exc_info=True)
-        return _infeasible_result(gpu_index)
+    if gpus is None:
+        try:
+            gpus = detect_gpus()
+        except Exception:
+            logger.warning("deteccao de GPU falhou ao calcular budget")
+            logger.debug("detalhe da falha de deteccao", exc_info=True)
+            return _infeasible_result(gpu_index)
 
     gpu = next((item for item in gpus if item.get("index") == gpu_index), None)
     if gpu is None:
@@ -337,8 +352,13 @@ def compute_for_model(
             bytes_per_token,
             header["n_ctx_train"],
         )
-    except (OSError, ValueError, struct.error):
-        logger.warning("falha ao ler o header GGUF de %s", model_file, exc_info=True)
+    except (OSError, ValueError, struct.error) as exc:
+        # Uma linha no journal: o traceback completo so em DEBUG.
+        if isinstance(exc, FileNotFoundError):
+            logger.warning("%s", exc)
+        else:
+            logger.warning("modelo %s indisponivel: %s", model_file, exc)
+        logger.debug("detalhe da falha ao ler o header GGUF", exc_info=True)
         result = _infeasible_result(gpu_index)
         result["vram_total_bytes"] = vram_total_bytes
         return result

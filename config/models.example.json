@@ -20,7 +20,7 @@
     {
       "name": "assistente-secundario",
       "role": "llm",
-      "gpu": 1,
+      "gpu": 0,
       "port": 8082,
       "model_file": "/models/qwen2.5-3b-instruct-q4_k_m.gguf",
       "capabilities": ["chat"],
@@ -37,7 +37,7 @@
     {
       "name": "whisper-stt",
       "role": "stt",
-      "gpu": 1,
+      "gpu": 0,
       "port": 8083,
       "model_file": "/models/whisper-base-int8.gguf",
       "capabilities": ["transcribe"],

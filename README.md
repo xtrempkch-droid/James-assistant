@@ -11,6 +11,16 @@ porta de entrada (o Hub) e perfis de hardware que vão de CPU-only a múltiplas 
 - Perfis `P0`–`P2` são o alvo estável; `P3` e `P4` são experimentais.
 - Nenhuma dependência de `pip` ou `venv` no Hub: Python stdlib puro.
 
+## Requisitos de software
+
+- **Python 3.9 ou superior**, somente biblioteca padrão (`pip` e `venv` não são usados).
+- O código é verificado em 3.9 e depende de `from __future__ import annotations`.
+- **Proibido** usar recursos exclusivos de 3.10+ no Hub: `match`/`case`,
+  `dataclass(slots=True)`, uniões `X | Y` fora de anotação de tipo, `zip(strict=...)`,
+  `itertools.pairwise`. Uniões `X | Y` só valem em anotações.
+- Perfis de produção têm como referência Python 3.10+; se o piso subir, atualizar
+  este item e `doc/GDS.md` §18 no mesmo commit.
+
 ## Pré-requisitos de hardware
 
 | Perfil | CPU | RAM | GPU | Uso |
@@ -36,7 +46,11 @@ Regras que valem para todos os perfis:
    `profiles/` é copiado para `/config/profiles/` e validado contra o hardware.
 3. **Binários externos** — instale `llama-server`, `sherpa-onnx` e `kokoro` fora do
    Hub, e coloque os modelos `.gguf` em `/models`. Nada disso é importado pelo Python.
-4. **Inicialização** — rode `scripts/init_db.py`, gere as saudações com
+4. **Model registry** — copie `config/models.example.json` para `/config/models.json`
+   (tudo na GPU 0; serve para `P0`/`P1` e para `P2` com um modelo por placa).
+   Em `P2` com modelos distintos por GPU, use `config/models.multi-gpu.example.json`
+   como base — ele distribui os modelos entre as GPUs 0 e 1.
+5. **Inicialização** — rode `scripts/init_db.py`, gere as saudações com
    `scripts/prerender_greetings.py` e habilite as units em `systemd/`.
 
 Procedimento completo, incluindo layout de disco e LUKS opcional: [`doc/GDS.md`](doc/GDS.md) §14.

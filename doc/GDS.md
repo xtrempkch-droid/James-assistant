@@ -523,6 +523,18 @@ Itens marcados `AUTO` ou com valores iniciais **sugeridos** (não definitivos):
 - **Fact:** tupla `(entity, attribute, value)` com `valid_from/valid_to` e `confidence`, extraída na consolidação diária.
 - **`superseded_by`:** encadeamento entre fatos; quando um fato novo substitui um antigo, o antigo aponta para o novo.
 
+### Compatibilidade de Python
+
+O alvo declarado é Python 3.10+. A implementação da v1.0.0 roda em **Python 3.9+**
+com `from __future__ import annotations`, porque o ambiente de referência
+(Debian estável) ainda entrega 3.9.
+
+- **Permitido em 3.9:** anotações com `X | Y`, generics de builtin (`dict[str, int]`),
+  `str.removeprefix`/`str.removesuffix`.
+- **Proibido (exclusivo de 3.10+):** `match`/`case`, `dataclass(slots=True)`,
+  uniões `X | Y` fora de anotação, `zip(strict=...)`, `itertools.pairwise`.
+- Subir o piso para 3.10 exige atualizar este item e o `README.md` no mesmo commit.
+
 ---
 
 ## 19. Estrutura do Repositório
