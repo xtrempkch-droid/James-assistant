@@ -24,6 +24,8 @@ venv/
 # Config de runtime (só os exemplos entram no repo)
 /config/*.json
 !/config/*.example.json
+/config/*.yaml
+!/config/*.example.yaml
 
 # Pesos de modelo
 models/*.gguf
