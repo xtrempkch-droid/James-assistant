@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://james-assistant.local/schemas/weekly_summary.schema.json",
+  "title": "Weekly Summary",
+  "description": "Rollup semanal derivado dos resumos diários. Lossy, intencional. Fatos não vivem aqui: ficam em sessions.db.",
+  "type": "object",
+  "required": ["schema_version", "week", "device_id", "user_id", "generated_ts",
+               "days_covered", "summary", "summary_tokens", "daily_refs"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version":  { "type": "integer", "const": 1 },
+    "week":            { "type": "string", "pattern": "^\\d{4}-W\\d{2}$" },
+    "device_id":       { "type": "string" },
+    "user_id":         { "type": "string", "default": "__anon__" },
+    "generated_ts":    { "type": "string", "format": "date-time" },
+    "days_covered":    { "type": "integer", "minimum": 0 },
+    "summary":         { "type": "string", "maxLength": 8000 },
+    "summary_tokens":  { "type": "integer", "minimum": 0 },
+    "daily_refs": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+      "minItems": 0
+    }
+  }
+}
