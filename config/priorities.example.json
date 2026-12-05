@@ -1,0 +1,22 @@
+{
+  "by_model": {
+    "assistente-principal": "normal",
+    "whisper-stt": "high",
+    "resumidor": "low"
+  },
+  "by_device": {
+    "sala": "high",
+    "quarto": "normal",
+    "cozinha_esp32": "normal"
+  },
+  "aging": {
+    "factor_seconds": 10,
+    "reserved_low_slots_per_queue": 1
+  },
+  "retention": {
+    "raw_days": 90,
+    "windows_days": 0,
+    "daily_days": 0,
+    "weekly_days": 0
+  }
+}
