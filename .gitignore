@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Logs e artefatos do pipeline de geração
+*.log
+*.failed
+*.tmp
+
+# Ambientes virtuais e segredos
+.env
+.venv/
+venv/
+
+# Editores (.vscode/settings.json é versionado)
+.idea/
+.vscode/*
+!.vscode/settings.json
+
+# Runtime: partição de memória (montada em /memoria)
+/memoria/
+
+# Config de runtime (só os exemplos entram no repo)
+/config/*.json
+!/config/*.example.json
+
+# Pesos de modelo
+models/*.gguf
+
+# macOS
+.DS_Store
+
+# Exceções explícitas (contratos versionados)
+!doc/config/*.yaml
+!doc/schemas/*.sql
+!doc/schemas/*.json
+!profiles/*.json
