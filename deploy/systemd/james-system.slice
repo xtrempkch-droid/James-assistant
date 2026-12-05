@@ -1,7 +1,0 @@
-[Unit]
-Description=James Assistant system, Hub and WakeWord CPU partition
-Before=james-hub.service james-wakeword.service
-
-[Slice]
-AllowedCPUs=2-5
-CPUShares=1024

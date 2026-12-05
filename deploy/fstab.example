@@ -1,3 +1,0 @@
-# Exemplo: adicione ao /etc/fstab; crie o diretório antes de montar.
-# Áudio temporário e buffers ficam somente em RAM (tmpfs), nunca no HDD.
-tmpfs  /tmp/assistant_audio  tmpfs  rw,nosuid,nodev,noexec,relatime,size=512M,mode=1777  0  0

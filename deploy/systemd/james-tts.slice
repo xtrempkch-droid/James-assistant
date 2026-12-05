@@ -1,7 +1,0 @@
-[Unit]
-Description=James Assistant Kokoro-82M TTS CPU partition
-Before=james-tts.service
-
-[Slice]
-AllowedCPUs=0-1
-CPUShares=4096
