@@ -1,0 +1,25 @@
+# Wake word — exemplo. Copiar para /config/wake_word.yaml no instalador.
+word: "assistente"
+model_file: "/models/wakeword_pt.onnx"
+sensitivity: 0.6
+mode: "hybrid"        # "hybrid" | "cpu-only" | "edge-only"
+chime_enabled: true
+greeting_enabled: true
+
+# Caminho do chime (WAV 100ms pre-renderizado)
+chime_file: "/var/cache/chime/confirm.wav"
+
+# Silencio para encerrar a janela de conversa (segundos)
+silence_timeout_s: 60
+
+# Palavras que encerram a janela imediatamente (sem esperar silencio)
+goodbye_words:
+  - "tchau"
+  - "pode parar"
+  - "obrigado, era isso"
+
+# Sensibilidade por device (override do global)
+per_device_sensitivity:
+  sala: 0.6
+  quarto: 0.7
+  cozinha_esp32: 0.5
