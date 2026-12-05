@@ -48,7 +48,7 @@ Regras que valem para todos os perfis:
    Hub, e coloque os modelos `.gguf` em `/models`. Nada disso é importado pelo Python.
 4. **Model registry** — copie `config/models.example.json` para `/config/models.json`
    (tudo na GPU 0; serve para `P0`/`P1` e para `P2` com um modelo por placa).
-   Em `P2` com modelos distintos por GPU, use `config/models.multi-gpu.example.json`
+   Em `P2` com modelos distintos por GPU, use `config/models.example-multi.json`
    como base — ele distribui os modelos entre as GPUs 0 e 1.
 5. **Inicialização** — rode `scripts/init_db.py`, gere as saudações com
    `scripts/prerender_greetings.py` e habilite as units em `systemd/`.
