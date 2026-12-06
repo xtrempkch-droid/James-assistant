@@ -1,0 +1,55 @@
+# Roda 30 min depois do consolidate.
+#
+# Trunca raw com idade > retention_days_raw, preservando raw_refs por numero de
+# linha. windows/, daily/ e weekly/ sao permanentes por padrao.
+#
+# Config via priorities.json:
+#   retention.raw_days      (ou retention_days_raw no topo)   default 90
+#   retention.windows_days  (ou retention_windows_days)        default 0 = eterno
+#   retention.daily_days    (ou retention_daily_days)          default 0 = eterno
+#   retention.weekly_days   (ou retention_weekly_days)         default 0 = eterno
+#
+# O criterio de idade do raw e' o diretorio YYYY/MM/DD, nunca o mtime: copiar
+# um arquivo antigo com mtime novo nao pode salvar dado vencido.
+
+[Unit]
+Description=James-assistant retention (oneshot, politica de memoria)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+# Depois da consolidacao do dia: truncar antes apagaria o texto que o
+# consolidate ainda precisa ler.
+After=consolidate.service
+Wants=consolidate.service
+
+[Service]
+Type=oneshot
+User=hub
+Group=hub
+
+# AJUSTAR: CPUAffinity depende do perfil instalado (hub_cores).
+CPUAffinity=2 3
+
+ExecStart=/usr/bin/python3 -m scripts.retention
+TimeoutStartSec=600
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Apaga/reescreve raw e grava em maintenance_log.
+ReadWritePaths=/memoria /var/lib/hub
+ReadOnlyPaths=/config /models /usr/share/james-assistant/schemas
+
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant

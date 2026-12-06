@@ -1,0 +1,24 @@
+# James-assistant -- timer da consolidacao diaria (frente 2 da memoria).
+#
+# Fecha o dia anterior: le o raw, chama o LLM para resumir e extrair fatos, e
+# grava daily_summary + fatos. 03:00 e' hora morta: nenhum device esta' em uso,
+# entao a consolidacao pode ocupar a fila normal do LLM sem competir.
+#
+# Persistent=true cobre maquina desligada: se o horario passou com o host
+# offline, o systemd dispara assim que ele voltar. Como o script consolida
+# "ontem" por default, um boot no meio do dia ainda processa o dia perdido.
+
+[Unit]
+Description=James-assistant consolidate (frente 2 da memoria, diario 03:00)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+# Ate' 10 min de atraso aleatorio: espalha o pico de I/O se outros timers
+# (backup, updatedb, fstrim) cairem na mesma janela.
+RandomizedDelaySec=600
+Unit=consolidate.service
+
+[Install]
+WantedBy=timers.target

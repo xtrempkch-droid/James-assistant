@@ -1,0 +1,55 @@
+# Oneshot disparado por consolidate.timer.
+#
+# Le o raw do dia, chama o LLM, grava daily_summary + facts. Prioridade normal
+# na fila do LLM (nao compete com uso diurno, que e' 03:00).
+#
+# Se o LLM estiver indisponivel, o script sai 3 e o timer NAO re-tenta ate'
+# amanha: no dia seguinte ele consolida o dia anterior a esse. O dia perdido
+# continua no raw e pode ser consolidado a mao:
+#   python3 -m scripts.consolidate --day 2026-12-03
+
+[Unit]
+Description=James-assistant consolidate (oneshot, LLM diario)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target hub-models.target
+Wants=network-online.target
+# Precisa do llama-server de pe'. Wants= e nao Requires=: se um modelo cair,
+# o timer ainda roda e o script decide (health check -> exit 3).
+Wants=hub-models.target
+
+[Service]
+Type=oneshot
+User=hub
+Group=hub
+
+# AJUSTAR: CPUAffinity depende do perfil instalado (hub_cores).
+# gpu-simples: hub_cores = [2, 3].
+CPUAffinity=2 3
+
+ExecStart=/usr/bin/python3 -m scripts.consolidate
+# 30 min: LLM lento em GPU antiga (RX 580) resumindo um dia inteiro.
+TimeoutStartSec=1800
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Grava daily/ e sessions.db; /var/lib/hub para estado auxiliar.
+ReadWritePaths=/memoria /var/lib/hub
+ReadOnlyPaths=/config /models /usr/share/james-assistant/schemas
+
+# `python3 -m scripts.consolidate` exige o repo no sys.path.
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant

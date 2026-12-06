@@ -1,0 +1,21 @@
+# James-assistant -- timer da retencao de /memoria.
+#
+# 03:30, meia hora depois do consolidate: nao compete por I/O nem pelo LLM, e
+# garante que o resumo do dia ja foi gravado antes de qualquer raw ser cortado
+# (o consolidate precisa do texto original para resumir).
+#
+# Persistent=true: se o host estava desligado, roda no proximo boot.
+
+[Unit]
+Description=James-assistant retention (politica de /memoria/raw, diario 03:30)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+# Menos jitter que o consolidate: a janela entre os dois e' curta de proposito.
+RandomizedDelaySec=120
+Unit=retention.service
+
+[Install]
+WantedBy=timers.target
