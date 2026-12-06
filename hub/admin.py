@@ -142,11 +142,17 @@ class AdminState:
     """
 
     def __init__(self, config_dir: str, memoria_dir: str, schema_dir: str,
-                 hub_state=None) -> None:
-        """Carrega ``admin.json`` e a chave HMAC; ``ValueError``/``RuntimeError``."""
+                 hub_state=None, secret_path: str | None = None) -> None:
+        """Carrega ``admin.json`` e a chave HMAC; ``ValueError``/``RuntimeError``.
+
+        ``secret_path`` e injetavel para testes, como ``cache_dir`` em
+        ``greetings.GreetingSelector``: ``None`` usa o default de producao,
+        ``/etc/hub/secret`` (GDS secao 13), mas o caller decide o caminho.
+        """
         self._config_dir = Path(config_dir)
         self._memoria_dir = Path(memoria_dir)
         self._schema_dir = Path(schema_dir)
+        self._secret_path = SECRET_PATH if secret_path is None else Path(secret_path)
         self.hub_state = hub_state
         self._config = self._load_config()
         self._secret = self._load_secret()
@@ -191,17 +197,18 @@ class AdminState:
                 "session_ttl_s": float(ttl), "listen_host": host, "listen_port": port}
 
     def _load_secret(self) -> bytes:
-        """Le (ou gera) a chave HMAC do cookie."""
-        if SECRET_PATH.is_file():
+        """Le (ou gera) a chave HMAC do cookie em ``self._secret_path``."""
+        path = self._secret_path
+        if path.is_file():
             try:
-                secret = bytes.fromhex(SECRET_PATH.read_text(encoding="utf-8").strip())
+                secret = bytes.fromhex(path.read_text(encoding="utf-8").strip())
             except (OSError, ValueError) as exc:
-                raise RuntimeError(f"{SECRET_PATH}: segredo ilegivel ({exc})") from None
+                raise RuntimeError(f"{path}: segredo ilegivel ({exc})") from None
             if not secret:
-                raise RuntimeError(f"{SECRET_PATH}: segredo vazio")
+                raise RuntimeError(f"{path}: segredo vazio")
             return secret
 
-        parent = SECRET_PATH.parent
+        parent = path.parent
         if not parent.is_dir():
             raise RuntimeError(
                 f"{parent} nao existe; crie o diretorio e o segredo antes de subir o admin")
@@ -209,13 +216,13 @@ class AdminState:
             raise RuntimeError(f"{parent} sem permissao de escrita para gerar o segredo")
         secret = secrets.token_bytes(64)
         try:
-            with os.fdopen(os.open(str(SECRET_PATH),
+            with os.fdopen(os.open(str(path),
                                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
                            "w", encoding="utf-8") as handle:
                 handle.write(secret.hex() + "\n")
         except OSError as exc:
-            raise RuntimeError(f"nao foi possivel gravar {SECRET_PATH}: {exc}") from None
-        logger.warning("segredo novo gerado em %s", SECRET_PATH)
+            raise RuntimeError(f"nao foi possivel gravar {path}: {exc}") from None
+        logger.warning("segredo novo gerado em %s", path)
         return secret
 
     def _load_models_schema(self) -> dict:
