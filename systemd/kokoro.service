@@ -16,15 +16,23 @@ Wants=network-online.target
 # Se o operador parar o Hub inteiro, o TTS vai junto.
 PartOf=james-hub.target
 
+# A afinidade de CPU e' escrita por james-affinity.service com os
+# nucleos que existem NESTA maquina (nao os do perfil bruto). Sem este
+# ordering o drop-in pode nao existir ainda no primeiro boot.
+Wants=james-affinity.service
+After=james-affinity.service
+
 [Service]
 Type=simple
 User=hub
 Group=hub
 
-# AJUSTAR: CPUAffinity depende do perfil instalado (tts_cores).
-# gpu-simples: tts_cores = [4, 5]. cpu-only: tts_cores = [2, 3].
-# Confira /config/profiles/<perfil>.json antes de instalar.
-CPUAffinity=4 5
+# CPUAffinity NAO e' fixado aqui de proposito. O valor depende do perfil E
+# do hardware: um perfil que pede mais nucleos do que a maquina tem faz o
+# systemd recusar o start com status=215/CPUAFFINITY ("Failed to set up
+# CPU affinity: Invalid argument"). Quem escreve o drop-in e'
+# scripts/apply_affinity.py, via james-affinity.service, rodando no
+# hardware real -- nunca no host de build, que tem outra contagem de CPUs.
 
 # Loopback apenas: nada fora da maquina fala com o TTS direto. O Hub e' a
 # unica porta de entrada (GDS secao 5).

@@ -21,14 +21,23 @@ Wants=kokoro.service
 Before=hub.service
 PartOf=james-hub.target
 
+# A afinidade de CPU e' escrita por james-affinity.service com os
+# nucleos que existem NESTA maquina (nao os do perfil bruto). Sem este
+# ordering o drop-in pode nao existir ainda no primeiro boot.
+Wants=james-affinity.service
+After=james-affinity.service
+
 [Service]
 Type=oneshot
 User=hub
 Group=hub
 
-# AJUSTAR: CPUAffinity depende do perfil instalado (hub_cores).
-# Sintese de WAV e' barata; roda nos nucleos do Hub para nao competir com o TTS.
-CPUAffinity=2 3
+# CPUAffinity NAO e' fixado aqui de proposito. O valor depende do perfil E
+# do hardware: um perfil que pede mais nucleos do que a maquina tem faz o
+# systemd recusar o start com status=215/CPUAFFINITY ("Failed to set up
+# CPU affinity: Invalid argument"). Quem escreve o drop-in e'
+# scripts/apply_affinity.py, via james-affinity.service, rodando no
+# hardware real -- nunca no host de build, que tem outra contagem de CPUs.
 
 # Caminhos default do contrato:
 #   --config doc/config/greetings.yaml
@@ -54,7 +63,14 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
 # Cache definitivo, copia em tmpfs e o chime (que pode ser sintetizado aqui).
-ReadWritePaths=/var/cache/greetings /tmp/greetings /var/cache/chime
+# O prefixo "-" e' obrigatorio em /tmp/greetings: com PrivateTmp=yes o /tmp
+# do servico e' um tmpfs novo e vazio a cada start, entao o diretorio nao
+# existe quando o systemd monta o namespace. Um ReadWritePaths= apontando
+# para caminho inexistente faz a unit falhar ANTES do ExecStart, com
+# "Failed to set up mount namespacing" -- e o servico aparece como failed
+# mesmo tendo logica correta. O script cria o diretorio na primeira execucao.
+ReadWritePaths=/var/cache/greetings /var/cache/chime
+ReadWritePaths=-/tmp/greetings
 # greetings.yaml e' read-only; o script nunca escreve nele.
 ReadOnlyPaths=/config /opt/james-assistant
 

@@ -6,10 +6,11 @@
 #       --output out/james-assistant-debian-gpu-simples.img \
 #       [--include-model /caminho/model.gguf]
 #
-# Contrato exigido do install.sh (ainda NAO existe neste repositorio):
+# Contrato exigido do install.sh (existe na raiz do repositorio):
 #   install.sh --non-interactive --profile <perfil>
 #   install.sh --non-interactive --profile <perfil> --base alpine
-# O script aborta com mensagem clara se install.sh nao estiver presente.
+# O script aborta com mensagem clara se install.sh nao estiver presente: uma
+# imagem sem o James-assistant instalado e' pior que nenhuma imagem.
 #
 # ---------------------------------------------------------------------------
 # ESTRATEGIA POR BASE (e por que diferem)
@@ -67,6 +68,7 @@ readonly ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
 BASE=""
 PROFILE="gpu-simples"
 INCLUDE_MODEL=""
+INCLUDE_MODEL_SHA256=""
 OUTPUT=""
 WORKSPACE="$DEFAULT_WORKSPACE"
 WORK_DIR=""
@@ -92,6 +94,12 @@ warn() { printf '%s [WARN]  %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 err()  { printf '%s [ERROR] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
+# Falha de build (nao de uso): sai 3, conforme a tabela do cabecalho. Usado
+# quando o comando estava correto mas o build nao pode continuar (hash errado,
+# download falhou, kernel ausente). O operador investiga de forma diferente de
+# um erro de digitacao em --base/--profile.
+fail_build() { err "$*"; exit 3; }
+
 usage() {
     cat <<'USAGE'
 scripts/build-image.sh --base <debian|alpine|ubuntu> [opcoes]
@@ -104,6 +112,8 @@ Opcoes:
                          gpu-fallback | experimental-offload
                          (default: gpu-simples)
   --include-model <gguf> copia o .gguf para /models/ dentro da imagem
+  --include-model-sha256 <hex>
+                         confere o sha256 do .gguf antes de embutir
   --output <arquivo>     caminho final da imagem
                          (default: james-assistant-<base>-<profile>.img)
   --workspace <dir>      raiz do repositorio (default: pai deste script)
@@ -256,6 +266,10 @@ parse_args() {
                 INCLUDE_MODEL="${2:-}"; shift 2 ;;
             --include-model=*)
                 INCLUDE_MODEL="${1#*=}"; shift ;;
+            --include-model-sha256)
+                INCLUDE_MODEL_SHA256="${2:-}"; shift 2 ;;
+            --include-model-sha256=*)
+                INCLUDE_MODEL_SHA256="${1#*=}"; shift ;;
             --output)
                 OUTPUT="${2:-}"; shift 2 ;;
             --output=*)
@@ -316,6 +330,15 @@ validate_args() {
 
     if [ -n "$INCLUDE_MODEL" ] && [ ! -f "$INCLUDE_MODEL" ]; then
         die "--include-model: arquivo nao existe: $INCLUDE_MODEL"
+    fi
+    if [ -n "$INCLUDE_MODEL_SHA256" ]; then
+        [ -n "$INCLUDE_MODEL" ] \
+            || die "--include-model-sha256 exige --include-model"
+        case "$INCLUDE_MODEL_SHA256" in
+            *[!0-9a-f]*) die "--include-model-sha256 deve ser hexadecimal minusculo" ;;
+        esac
+        [ "${#INCLUDE_MODEL_SHA256}" -eq 64 ] \
+            || die "--include-model-sha256 deve ter 64 caracteres"
     fi
 
     [ -d "$WORKSPACE" ] || die "--workspace nao e' diretorio: $WORKSPACE"
@@ -465,6 +488,19 @@ stage_model() {
     [ -n "$INCLUDE_MODEL" ] || return 0
     local name
     name=$(basename "$INCLUDE_MODEL")
+
+    # Verificar o hash DEPOIS do download e' o unico ponto em que da' para
+    # garantir que o .gguf e' o que o manifesto declara. Um arquivo truncado
+    # por queda de conexao so' apareceria como erro do llama-server no boot,
+    # ja' na maquina do usuario final.
+    if [ -n "$INCLUDE_MODEL_SHA256" ] && [ "$DRY_RUN" -eq 0 ]; then
+        local actual
+        actual=$(sha256sum "$INCLUDE_MODEL" | cut -d' ' -f1)
+        [ "$actual" = "$INCLUDE_MODEL_SHA256" ] \
+            || fail_build "sha256 do modelo nao confere: esperado $INCLUDE_MODEL_SHA256, obtido $actual"
+        log "sha256 do modelo ok"
+    fi
+
     log "embutindo modelo $name em /models/"
     run mkdir -p "$chroot_root/models"
     run cp "$INCLUDE_MODEL" "$chroot_root/models/$name"
@@ -734,7 +770,7 @@ d-i finish-install/reboot_in_progress note
 #
 # Uma unica linha de proposito: o debconf trata "\" no fim da linha como
 # continuacao e os espacos da indentacao entrariam no valor do campo.
-d-i preseed/late_command string in-target bash -c "cd /opt/james-assistant && bash ./install.sh --non-interactive --profile ${PROFILE}" ; in-target systemctl enable model-watcher.service ; in-target systemctl enable hub.service ; in-target passwd -l root ; in-target bash -c "printf 'hub ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-hub" ; in-target chmod 0440 /etc/sudoers.d/90-hub
+d-i preseed/late_command string in-target bash -c "cd /opt/james-assistant && bash ./install.sh --non-interactive --profile ${PROFILE}" ; in-target passwd -l root ; in-target bash -c "printf 'hub ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-hub" ; in-target chmod 0440 /etc/sudoers.d/90-hub
 PRESEED
     chmod 0644 "$file"
     log "preseed escrito: $file"
@@ -754,6 +790,62 @@ build_debian() {
     # instalado. E' assim que o install.sh chega ao alvo sem rede.
     stage_repo "$lbdir/config/includes.chroot/opt/james-assistant"
     stage_model "$lbdir/config/includes.chroot"
+
+    # O caminho LIVE e o caminho INSTALADOR usam o mesmo rootfs, mas so' o
+    # instalador roda o postinst do preseed. Sem este hook, quem der boot no
+    # "Live system" acha o repositorio em /opt/james-assistant e nada mais:
+    # sem /config, sem /memoria, sem servicos habilitados, sem Hub escutando.
+    #
+    # config/hooks/normal/*.hook.chroot roda dentro do chroot do live-build,
+    # antes de gerar o squashfs. Ordem alfabetica importa: este hook roda
+    # depois de o apt ter instalado os pacotes da lista.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        run mkdir -p "$lbdir/config/hooks/normal" "$lbdir/config/package-lists"
+        local hook
+        hook=$(mktemp)
+        cat > "$hook" <<'HOOK'
+#!/bin/sh
+# Gerado por scripts/build-image.sh - roda dentro do chroot do live-build.
+# Instala o James-assistant no sistema LIVE (o preseed cobre o instalado).
+if [ -x /opt/james-assistant/install.sh ]; then
+    cd /opt/james-assistant
+    # `bash`, NAO `sh`: install.sh usa `set -Eeuo pipefail`, e o dash (sh no
+    # Debian) nao conhece `pipefail` -- aborta na linha 30 com "Illegal
+    # option -o pipefail". O erro era engolido pelo hook e a ISO saia sem o
+    # Hub, com o log dizendo apenas "Executing hook".
+    #
+    # Sem `set -e`: uma falha do install.sh nao deve abortar a ISO inteira,
+    # mas o motivo precisa aparecer no log do lb build.
+    bash -x ./install.sh --non-interactive --profile __PROFILE__ \
+        || echo "AVISO: install.sh falhou (rc=$?); a imagem live seguira' sem o Hub" >&2
+    # O drop-in de afinidade foi calculado no host de build. Remover deixa o
+    # james-affinity.service resolver no hardware real do primeiro boot.
+    find /etc/systemd/system -maxdepth 2 -name '10-affinity.conf' -delete 2>/dev/null || true
+    find /etc/systemd/system -maxdepth 1 -type d -name '*.service.d' -empty -delete 2>/dev/null || true
+else
+    echo "install.sh ausente em /opt/james-assistant" >&2
+fi
+HOOK
+        # O perfil vem da invocacao, nao do texto do hook.
+        sed -i "s/__PROFILE__/${PROFILE}/g" "$hook"
+        run cp "$hook" "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
+        run chmod 0755 "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
+        rm -f "$hook"
+
+        # install.sh instala python3 pelo apt se faltar, mas o chroot do
+        # live-build pode estar sem rede no momento do hook. Declarar os
+        # pacotes aqui e' o que garante que eles existam.
+        local plist
+        plist=$(mktemp)
+        cat > "$plist" <<'PKGS'
+python3
+sqlite3
+sudo
+PKGS
+        run cp "$plist" "$lbdir/config/package-lists/james.list.chroot"
+        rm -f "$plist"
+        log "hook de instalacao do live e lista de pacotes prontos"
+    fi
 
     run mkdir -p "$lbdir/config/preseed"
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -778,13 +870,44 @@ build_debian() {
         lb config --help 2>/dev/null | grep -q -- "$1"
     }
 
+    # O live-build gera isolinux.cfg com `timeout 0`, que no syslinux significa
+    # ESPERAR PARA SEMPRE por uma tecla. Num pendrive de instalacao em massa
+    # isso trava a maquina no menu ate alguem apertar Enter -- e num servidor
+    # headless nao ha' teclado nem tela.
+    #
+    # Tambem falta o console serial: sem `SERIAL`/`console`, o menu so' existe
+    # na VGA e o operador que acessa por IPMI/serial nao ve' nada.
+    #
+    # config/bootloaders/isolinux/ tem precedencia sobre o que o live-build
+    # gera, entao basta escrever o arquivo antes do lb build.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        run mkdir -p "$lbdir/config/bootloaders/isolinux"
+        local isocfg
+        isocfg=$(mktemp)
+        cat > "$isocfg" <<'ISOLINUX'
+# Gerado por scripts/build-image.sh.
+# console 0 + SERIAL: espelha o menu na serial para maquinas sem video.
+serial 0 115200
+console 0
+prompt 0
+# 50 = 5 s. O suficiente para escolher o instalador, curto o bastante para
+# nao travar um servidor headless esperando uma tecla que ninguem vai apertar.
+timeout 50
+default vesamenu.c32
+include menu.cfg
+ISOLINUX
+        run cp "$isocfg" "$lbdir/config/bootloaders/isolinux/isolinux.cfg"
+        rm -f "$isocfg"
+        log "isolinux.cfg: timeout 5 s + console serial"
+    fi
+
     local config_args=(
         --distribution "$DEBIAN_SUITE"
         --architecture amd64
         --binary-image iso-hybrid
         --debian-installer live
         --archive-areas "main contrib non-free-firmware"
-        --bootappend-live "boot=live components quiet splash console=tty0 console=ttyS0,115200n8"
+        --bootappend-live "boot=live components noswap splash console=tty0 console=ttyS0,115200n8"
         --apt-indices false
         --apt-recommends false
         --memtest none
@@ -817,7 +940,7 @@ finalize_iso() {
     if [ "$DRY_RUN" -eq 0 ]; then
         iso=$(find "$search_dir" -maxdepth 3 -type f \
                 \( -name '*.iso' -o -name '*.hybrid.iso' \) 2>/dev/null | head -1)
-        [ -n "$iso" ] || die "nenhuma ISO encontrada em $search_dir"
+        [ -n "$iso" ] || fail_build "nenhuma ISO encontrada em $search_dir"
 
         log "imagem: $iso ($(du -h "$iso" | cut -f1))"
         run cp "$iso" "$OUTPUT"
@@ -858,13 +981,27 @@ build_ubuntu() {
     fi
 
     chroot_exec "$rootfs" "apt-get update -qq"
+    # casper, NAO live-boot: live-boot e live-boot-initramfs-tools sao pacotes
+    # do Debian e nao existem no Ubuntu (o apt falha com "Unable to locate
+    # package live-boot"). O equivalente no Ubuntu e' casper, que tambem
+    # instala os hooks de initramfs. python3-venv foi removido: o Hub e'
+    # Python stdlib puro e nao cria venv.
+    #
+    # linux-image-generic e' o kernel: o debootstrap minbase nao traz nenhum,
+    # e sem vmlinuz a ISO nao tem o que iniciar (o script aborta logo depois
+    # com "kernel nao encontrado em .../boot").
     chroot_exec "$rootfs" "apt-get install -y --no-install-recommends \
-        ca-certificates curl dbus initramfs-tools live-boot live-boot-initramfs-tools \
-        locales openssh-server python3 python3-venv rsync sqlite3 sudo systemd systemd-sysv tzdata"
+        ca-certificates casper curl dbus initramfs-tools \
+        linux-image-generic locales openssh-server python3 rsync sqlite3 \
+        sudo systemd systemd-sysv tzdata"
 
     stage_repo "$rootfs/opt/james-assistant"
     stage_model "$rootfs"
     run_install_in_chroot "$rootfs"
+    purge_affinity_dropins "$rootfs"
+    # Depois do install.sh: ele nao mexe em systemd-networkd, mas o rootfs
+    # precisa existir primeiro.
+    write_live_network "$rootfs"
 
     # O initramfs precisa dos hooks do live-boot, senao a ISO nao acha o
     # squashfs. Rodar DEPOIS do install.sh: ele pode instalar kernel proprio.
@@ -879,9 +1016,9 @@ build_ubuntu() {
     if [ "$DRY_RUN" -eq 0 ]; then
         local kver
         kver=$(ls "$rootfs/boot" | sed -n 's/^vmlinuz-\(.*\)$/\1/p' | sort -V | tail -1)
-        [ -n "$kver" ] || die "kernel nao encontrado em $rootfs/boot"
+        [ -n "$kver" ] || fail_build "kernel nao encontrado em $rootfs/boot"
         [ -f "$rootfs/boot/initrd.img-$kver" ] \
-            || die "initramfs nao encontrado para $kver (falta live-boot?)"
+            || fail_build "initramfs nao encontrado para $kver (falta live-boot?)"
         log "kernel $kver"
     fi
 
@@ -894,6 +1031,112 @@ build_ubuntu() {
     make_live_iso "$work" "$rootfs" "$outdir" "$password"
 }
 
+# Remove os drop-ins de CPUAffinity que o install.sh escreveu DENTRO do
+# chroot.
+#
+# No build, o install.sh roda num host cuja contagem de CPUs nao tem relacao
+# com a maquina de destino. Se o perfil pedir nucleos 2 e 3 e o alvo tiver 2
+# CPUs, o systemd recusa TODOS os servicos com:
+#
+#   Failed to set up CPU affinity: Invalid argument
+#   status=215/CPUAFFINITY
+#
+# e o sistema inicia com a rede funcionando, `login:` na tela, e nenhum
+# servico do James-assistant de pe. Tirar o drop-in da imagem faz o systemd
+# iniciar sem pinning (funcional) e deixa james-affinity.service escrever o
+# valor correto no primeiro boot, no hardware real.
+purge_affinity_dropins() {
+    local rootfs="$1"
+    local dir="$rootfs/etc/systemd/system"
+    [ -d "$dir" ] || return 0
+
+    local removed=0
+    local conf
+    while IFS= read -r conf; do
+        [ -n "$conf" ] || continue
+        run rm -f "$conf"
+        removed=$((removed + 1))
+    done <<< "$(find "$dir" -maxdepth 2 -name '10-affinity.conf' 2>/dev/null)"
+
+    # Diretorios .service.d vazios tambem saem: um drop-in dir vazio e'
+    # inofensivo, mas polui o /etc da imagem.
+    local d
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        rmdir "$d" 2>/dev/null || true
+    done <<< "$(find "$dir" -maxdepth 1 -type d -name '*.service.d' 2>/dev/null)"
+
+    if [ "$removed" -gt 0 ]; then
+        log "$removed drop-in(s) de afinidade removidos (james-affinity resolve no boot)"
+    fi
+}
+
+# Configure a rede do sistema LIVE (Debian e Ubuntu).
+#
+# Um rootfs montado com debootstrap nao traz nenhuma configuracao de rede:
+# nem ifupdown, nem netplan, nem NetworkManager. Sem isto a interface nunca
+# recebe IP, e a imagem inicia corretamente mas fica inutil -- sem SSH e sem
+# Hub acessivel na rede. O sintoma no QEMU/console e' o mais enganoso
+# possivel: boot completo, "login:" na tela, e a porta 8080 muda.
+#
+# systemd-networkd e' o caminho porque ja' vem com o systemd nas duas bases,
+# ao contrario de ifupdown (Ubuntu nao instala) e netplan (nao serve em live).
+write_live_network() {
+    local rootfs="$1"
+
+    run mkdir -p "$rootfs/etc/systemd/network"
+
+    # Escreve num temporario e copia com `run`: um `cat >` direto no rootfs
+    # ignora --dry-run (o diretorio nao existe e o script morre com
+    # "No such file or directory" no meio do modo de simulacao).
+    local tmpnet
+    tmpnet=$(mktemp)
+    # "20-" para rodar antes de qualquer 99-default. DHCP na placa cabeada:
+    # IP fixo nao generaliza entre maquinas e redes.
+    # Type=ether, nao Name=en*/eth*: o systemd renomeia a placa para nomes
+    # previsiveis (ens3, enp0s3, eno1) e nenhum deles casa com "eth*". O
+    # resultado era a interface aparecer no log e ainda assim ficar sem IP.
+    # Type=ether casa qualquer placa cabeada, qualquer que seja o nome.
+    cat > "$tmpnet" <<'NETWORK'
+[Match]
+Type=ether
+
+[Network]
+DHCP=yes
+NETWORK
+    run cp "$tmpnet" "$rootfs/etc/systemd/network/20-wired.network"
+    run chmod 0644 "$rootfs/etc/systemd/network/20-wired.network"
+    rm -f "$tmpnet"
+
+    # enable sem systemctl: em chroot nao ha' D-Bus. Os symlinks sao o que o
+    # `systemctl enable` cria, e funcionam no boot.
+    local wants="$rootfs/etc/systemd/system/multi-user.target.wants"
+    run mkdir -p "$wants"
+    local unit
+    for unit in systemd-networkd.service systemd-networkd.socket systemd-resolved.service; do
+        [ -f "$rootfs/usr/lib/systemd/system/$unit" ] \
+            || [ -f "$rootfs/lib/systemd/system/$unit" ] || continue
+        run ln -sf "/usr/lib/systemd/system/$unit" "$wants/$unit"
+    done
+
+    # resolved: sem /etc/resolv.conf a resolucao de nomes falha dentro da
+    # imagem, e o primeiro `apt update` do usuario quebra sem explicacao.
+    #
+    # Arquivo real, NAO symlink para /run/systemd/resolve/stub-resolv.conf:
+    # em chroot (e no mksquashfs) o alvo ainda nao existe, e o symlink fica
+    # pendurado. Qualquer `cp` posterior sobre ele falha com "not writing
+    # through dangling symlink" e o build morre longe da causa.
+    local tmpres
+    tmpres=$(mktemp)
+    printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > "$tmpres"
+    run rm -f "$rootfs/etc/resolv.conf"
+    run cp "$tmpres" "$rootfs/etc/resolv.conf"
+    run chmod 0644 "$rootfs/etc/resolv.conf"
+    rm -f "$tmpres"
+
+    log "rede do sistema live configurada (systemd-networkd, DHCP)"
+}
+
 # Monta a arvore e chama grub-mkrescue. Usado por Ubuntu (e poderia ser
 # usado por Debian se o instalador nao fosse necessario).
 make_live_iso() {
@@ -902,7 +1145,18 @@ make_live_iso() {
     local volid
     volid="JAMES_${BASE^^}_$(date -u +%Y%m%d%H%M)"
 
-    run mkdir -p "$isodir/live" "$isodir/boot/grub" "$isodir/.disk"
+    # Layout de boot por base. O caminho NAO e' cosmetico: cada hook de
+    # initramfs procura o squashfs num diretorio fixo.
+    #   Debian  (live-boot -> boot=live)   : /live/vmlinuz, /live/initrd.img,
+    #                                        /live/filesystem.squashfs
+    #   Ubuntu  (casper   -> boot=casper)  : /casper/vmlinuz, /casper/initrd,
+    #                                        /casper/filesystem.squashfs
+    # Com o layout errado o boot para em "Unable to find a medium containing
+    # a live file system" e cai no prompt do netboot, sem mencionar squashfs.
+    local livedir="live"
+    [ "$BASE" = "ubuntu" ] && livedir="casper"
+
+    run mkdir -p "$isodir/$livedir" "$isodir/boot/grub" "$isodir/.disk"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] montaria %s, rodaria grub-mkrescue -o %s\n' "$isodir" "$OUTPUT"
@@ -917,12 +1171,42 @@ make_live_iso() {
     initrd="$rootfs/boot/initrd.img-$kver"
     [ -f "$initrd" ] || die "initramfs ausente para $kver"
 
-    run cp "$vmlinuz" "$isodir/live/vmlinuz"
-    run cp "$initrd" "$isodir/live/initrd.img"
-    run cp "$work/filesystem.squashfs" "$isodir/live/filesystem.squashfs"
+    # O initrd e' initrd.img no Debian e initrd no Ubuntu (nome do arquivo
+    # que o casper espera encontrar).
+    local initrd_name="initrd.img"
+    [ "$BASE" = "ubuntu" ] && initrd_name="initrd"
+
+    run cp "$vmlinuz" "$isodir/$livedir/vmlinuz"
+    run cp "$initrd" "$isodir/$livedir/$initrd_name"
+    run cp "$work/filesystem.squashfs" "$isodir/$livedir/filesystem.squashfs"
 
     printf 'James-assistant %s %s %s\n' "$BASE" "$PROFILE" "$(date -u +%Y-%m-%d)" \
         > "$isodir/.disk/info"
+
+    # casper-md5check (Ubuntu) confere os hashes da midia no boot. O caminho
+    # exato importa: a unit roda
+    #   /usr/lib/casper/casper-md5check /cdrom /cdrom/md5sum.txt
+    # ou seja, espera `md5sum.txt` na RAIZ da ISO. Debian nao usa casper, mas
+    # o arquivo e' inofensivo e a ISO oficial tambem o traz.
+    #
+    # Sem ele o servico falha no boot com "Failed to start
+    # casper-md5check.service", que aparece como erro no log de uma imagem
+    # que esta' correta -- e pior, o operador perde a unica checagem de midia
+    # corrompida que o sistema live faz.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        ( cd "$isodir" && find . -path ./.disk/md5sum.txt -prune -o \
+            -path ./md5sum.txt -prune -o \
+            -type f -print0 | sort -z | xargs -0 -r md5sum \
+            > md5sum.txt ) || warn "nao consegui gerar md5sum.txt"
+        run cp "$isodir/md5sum.txt" "$isodir/.disk/md5sum.txt"
+    fi
+
+    # O parametro de boot tem que casar com o pacote instalado no rootfs:
+    # boot=live e' do live-boot (Debian), boot=casper e' do casper (Ubuntu).
+    # Trocar os dois produz um initramfs que nao acha o squashfs e cai no
+    # shell de emergencia, sem mensagem que aponte a causa.
+    local live_mode="live"
+    [ "$BASE" = "ubuntu" ] && live_mode="casper"
 
     cat > "$isodir/boot/grub/grub.cfg" <<EOF
 set default=0
@@ -930,8 +1214,8 @@ set timeout=3
 set gfxpayload=text
 
 menuentry "James-assistant (${PROFILE})" {
-    linux  /live/vmlinuz boot=live components quiet noswap console=tty0 console=ttyS0,115200n8
-    initrd /live/initrd.img
+    linux  /${livedir}/vmlinuz boot=${live_mode} components noswap console=tty0 console=ttyS0,115200n8
+    initrd /${livedir}/${initrd_name}
 }
 
 menuentry "James-assistant - diagnostico" {
@@ -984,11 +1268,20 @@ build_alpine() {
         # latest se o pin falhar (evita quebrar o build a cada release).
         if ! curl -fsSL --retry 3 -o "$work/minirootfs.tgz" "$url"; then
             warn "pin $url falhou; usando o diretorio de releases"
-            latest=$(curl -fsSL "$ALPINE_MIRROR/$ALPINE_BRANCH/releases/$minirootfs/latest-releases.yaml" \
-                     | sed -n 's/.*file: *\(alpine-minirootfs-[^ ]*\.tar\.gz\)/\1/p' | head -1)
-            [ -n "$latest" ] || die "nao consegui resolver o minirootfs do Alpine"
+            # Cada download e' verificado separadamente: com `set -e` +
+            # pipefail, um curl que falha dentro de `var=$(curl | sed | head)`
+            # aborta o build com a mensagem do ERR ("falhou na linha N"),
+            # que nao diz que o problema foi rede ou certificado.
+            if ! curl -fsSL --retry 3 -o "$work/latest-releases.yaml" \
+                "$ALPINE_MIRROR/$ALPINE_BRANCH/releases/$minirootfs/latest-releases.yaml"; then
+                fail_build "nao consegui baixar o indice de releases do Alpine (rede ou certificados CA?)"
+            fi
+            latest=$(sed -n 's/.*file: *\(alpine-minirootfs-[^ ]*\.tar\.gz\)/\1/p' \
+                     "$work/latest-releases.yaml" | head -1)
+            [ -n "$latest" ] || fail_build "o indice do Alpine nao lista nenhum minirootfs"
             curl -fsSL --retry 3 -o "$work/minirootfs.tgz" \
-                "$ALPINE_MIRROR/$ALPINE_BRANCH/releases/$minirootfs/$latest"
+                "$ALPINE_MIRROR/$ALPINE_BRANCH/releases/$minirootfs/$latest" \
+                || fail_build "download do minirootfs falhou ($latest)"
         fi
         as_root tar -xzf "$work/minirootfs.tgz" -C "$rootfs"
     fi
@@ -1088,7 +1381,7 @@ build_alpine() {
             --exclude '/tmp/*' --exclude '/run/*' \
             "$rootfs/" "$root/"; then
             diagnose_image_disks "$loop" "$esp" "$root"
-            die "copia do rootfs falhou (rsync); veja o diagnostico acima"
+            fail_build "copia do rootfs falhou (rsync); veja o diagnostico acima"
         fi
 
         write_alpine_boot "$root" "$esp" "$loop"

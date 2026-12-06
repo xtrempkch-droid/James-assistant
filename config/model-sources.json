@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "recommended": "assistente-principal",
+  "notes": [
+    "Manifesto dos .gguf que o repositorio sabe instalar.",
+    "O workflow .github/workflows/build-image.yml usa este arquivo quando",
+    "include_model=true, para que o operador nao precise descobrir a URL na mao.",
+    "save_as precisa casar com o basename de model_file em config/models.json:",
+    "o llama-server procura o arquivo exato declarado no registry."
+  ],
+  "sources": {
+    "assistente-principal": {
+      "description": "LLM de chat do Hub (Qwen2.5 7B Instruct, quantizacao Q4_K_M).",
+      "used_by": "assistente-principal",
+      "url": "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+      "save_as": "qwen2.5-7b-instruct-q4_k_m.gguf",
+      "sha256": "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423",
+      "size_bytes": 4683074240,
+      "license": "Apache-2.0",
+      "quantization": "Q4_K_M",
+      "vram_gb": 6.5,
+      "source_repo": "bartowski/Qwen2.5-7B-Instruct-GGUF"
+    }
+  }
+}

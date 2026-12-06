@@ -24,9 +24,16 @@ on:
         options: [cpu-only, gpu-simples, multi-gpu]
         default: gpu-simples
       include_model:
-        description: "Embutir GGUF (~2 GB) de vars.JAMES_MODEL_URL"
+        description: "Embutir o .gguf recomendado (~4.7 GB) na imagem"
         type: boolean
         default: false
+      model:
+        # "recommended" le config/model-sources.json e usa a entrada marcada
+        # como recomendada, que e' o mesmo arquivo que config/models.json
+        # espera em /models. Nada de descobrir URL na mao.
+        description: "Modelo: 'recommended' ou um nome de config/model-sources.json"
+        type: string
+        default: recommended
   push:
     tags:
       - "v*"
@@ -56,6 +63,7 @@ jobs:
       matrix: ${{ steps.compute.outputs.matrix }}
       profile: ${{ steps.compute.outputs.profile }}
       include_model: ${{ steps.compute.outputs.include_model }}
+      model: ${{ steps.compute.outputs.model }}
     steps:
       - name: Calcular bases e perfil
         id: compute
@@ -64,6 +72,7 @@ jobs:
           IN_BASE: ${{ inputs.base }}
           IN_PROFILE: ${{ inputs.profile }}
           IN_MODEL: ${{ inputs.include_model }}
+          IN_MODEL_NAME: ${{ inputs.model }}
         run: |
           set -euo pipefail
 
@@ -71,6 +80,7 @@ jobs:
             bases=$(printf '["%s"]' "$IN_BASE")
             profile="$IN_PROFILE"
             include_model="$IN_MODEL"
+            model_name="${IN_MODEL_NAME:-recommended}"
           else
             # Tag push: sempre as 3 bases, perfil padrao, sem modelo.
             # Embutir 2 GB em 3 imagens de release multiplicaria o custo
@@ -78,6 +88,7 @@ jobs:
             bases='["debian","alpine","ubuntu"]'
             profile="gpu-simples"
             include_model="false"
+            model_name="recommended"
           fi
 
           matrix=$(python3 -c '
@@ -89,6 +100,7 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
           echo "include_model=$include_model" >> "$GITHUB_OUTPUT"
+          echo "model=$model_name" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------
   # Um job por base. fail-fast=false: a falha de Alpine nao impede Debian.
@@ -167,28 +179,79 @@ jobs:
       - name: Preparar diretorio de cache
         run: mkdir -p "$RUNNER_TEMP/pkgcache"
 
-      - name: Baixar modelo (opcional)
+      # O modelo nao e' mais uma variavel de repositorio a ser preenchida a
+      # mao: config/model-sources.json declara o recomendado, e o resolvedor
+      # devolve url/nome/sha256 no formato que o GITHUB_OUTPUT entende.
+      - name: Resolver modelo
+        id: model
         if: needs.setup.outputs.include_model == 'true'
         env:
-          MODEL_URL: ${{ vars.JAMES_MODEL_URL }}
+          MODEL_NAME: ${{ needs.setup.outputs.model }}
+          # override explicito continua valendo, para quem ja' usa a variavel
+          OVERRIDE_URL: ${{ vars.JAMES_MODEL_URL }}
+          OVERRIDE_SHA: ${{ vars.JAMES_MODEL_SHA256 }}
         run: |
           set -euo pipefail
-          if [ -z "${MODEL_URL:-}" ]; then
-            echo "::error::include_model=true mas vars.JAMES_MODEL_URL nao esta definida."
-            echo "Defina a variavel do repositorio com a URL de um .gguf."
-            exit 1
+
+          if [ -n "${OVERRIDE_URL:-}" ]; then
+            echo "::notice::usando vars.JAMES_MODEL_URL (override do manifesto)"
+            save_as="$(basename "${OVERRIDE_URL%%\?*}")"
+            case "$save_as" in
+              *.gguf) ;;
+              *) echo "::error::JAMES_MODEL_URL nao termina em .gguf"; exit 1 ;;
+            esac
+            {
+              echo "model=custom"
+              echo "url=$OVERRIDE_URL"
+              echo "save_as=$save_as"
+              echo "sha256=${OVERRIDE_SHA:-}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/resolve_model.py \
+              --model "$MODEL_NAME" \
+              --github-output "$GITHUB_OUTPUT"
           fi
+
+
+      - name: Baixar modelo
+        if: needs.setup.outputs.include_model == 'true'
+        env:
+          URL: ${{ steps.model.outputs.url }}
+          SHA: ${{ steps.model.outputs.sha256 }}
+          NAME: ${{ steps.model.outputs.save_as }}
+          SIZE: ${{ steps.model.outputs.size_bytes }}
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/model"
-          # -L: releases do GitHub redirecionam. --retry para rede instavel.
-          curl -fL --retry 3 --retry-delay 5 \
-            -o "$RUNNER_TEMP/model/model.gguf" "$MODEL_URL"
-          ls -lh "$RUNNER_TEMP/model/model.gguf"
+          dest="$RUNNER_TEMP/model/$NAME"
+
+          echo "baixando $NAME (${SIZE:-?} bytes)"
+          # -L: o Hugging Face redireciona para o CDN. --retry-all-errors
+          # cobre queda de conexao no meio de um arquivo de 4.7 GB.
+          curl -fL --retry 3 --retry-delay 5 --retry-all-errors \
+            --continue-at - -o "$dest" "$URL"
+
+          actual=$(sha256sum "$dest" | cut -d' ' -f1)
+          if [ -n "${SHA:-}" ]; then
+            if [ "$actual" != "$SHA" ]; then
+              echo "::error::sha256 do .gguf nao confere"
+              echo "esperado: $SHA"
+              echo "obtido  : $actual"
+              exit 1
+            fi
+            echo "sha256 ok: $actual"
+          else
+            echo "::warning::sem sha256 no manifesto; download nao verificado"
+          fi
+          ls -lh "$dest"
 
       - name: Construir imagem
         env:
           BASE: ${{ matrix.base }}
           PROFILE: ${{ needs.setup.outputs.profile }}
           INCLUDE_MODEL: ${{ needs.setup.outputs.include_model }}
+          MODEL_FILE: ${{ steps.model.outputs.save_as }}
+          MODEL_SHA: ${{ steps.model.outputs.sha256 }}
           PKG_CACHE: ${{ runner.temp }}/pkgcache
           WORK: ${{ runner.temp }}/build
         run: |
@@ -202,7 +265,11 @@ jobs:
                 --output "out/james-assistant-${BASE}-${PROFILE}.img")
 
           if [ "$INCLUDE_MODEL" = "true" ]; then
-            args+=(--include-model "$RUNNER_TEMP/model/model.gguf")
+            [ -n "$MODEL_FILE" ] || { echo "::error::nome do modelo vazio"; exit 1; }
+            args+=(--include-model "$RUNNER_TEMP/model/$MODEL_FILE")
+            # O build revalida o hash: se o cache do runner servir um arquivo
+            # velho, a imagem nao deve sair com o modelo errado.
+            [ -n "${MODEL_SHA:-}" ] && args+=(--include-model-sha256 "$MODEL_SHA")
           fi
 
           ./"$SCRIPT" "${args[@]}"

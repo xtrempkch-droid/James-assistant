@@ -22,6 +22,11 @@ venv/
 /memoria/
 /config/*.json
 !/config/*.example.json
+# Manifesto de modelos: NAO e' config de runtime (nao tem chave nem caminho
+# de maquina), e o workflow de CI depende dele para resolver o .gguf
+# recomendado. Sem esta excecao, `git add` o ignora em silencio e o build
+# falha por "manifesto ilegivel".
+!/config/model-sources.json
 /config/*.yaml
 !/config/*.example.yaml
 /etc/hub/

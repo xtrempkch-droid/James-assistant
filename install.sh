@@ -1,0 +1,776 @@
+#!/usr/bin/env bash
+# =============================================================================
+# James-assistant - instalador offline
+# =============================================================================
+#
+# Instala o Hub no sistema onde este script esta' sendo executado. Nao baixa
+# nada: todo o conteudo vem do proprio repositorio (o diretorio deste script),
+# dos modelos ja' presentes em /models e dos pacotes do sistema operacional.
+#
+# O que faz:
+#   1. copia o repositorio para /opt/james-assistant
+#   2. cria /config, /memoria, /models e os diretorios de estado dos servicos
+#   3. copia configs de exemplo e perfis sem sobrescrever o que ja' existe
+#   4. troca as chaves de API "CHANGE_ME_*" por chaves aleatorias
+#   5. inicializa /memoria e sessions.db (scripts/init_db.py)
+#   6. gera /etc/hub/secret e /config/admin.json (senha aleatoria)
+#   7. habilita os servicos (systemd ou openrc, conforme a base)
+#
+# Contrato consumido por scripts/build-image.sh (imagens em massa):
+#   install.sh --non-interactive --profile <perfil>
+#   install.sh --non-interactive --profile <perfil> --base alpine
+#
+# Uso manual:
+#   sudo ./install.sh --profile gpu-simples
+#   sudo ./install.sh --help
+#
+# Exit codes: 0 ok | 1 uso invalido | 2 pre-requisito ausente | 3 falha
+# =============================================================================
+
+set -Eeuo pipefail
+
+SCRIPT_VERSION="1.0.0"
+
+# --- caminhos do contrato ---------------------------------------------------
+# Os mesmos defaults de hub/main.py, scripts/run_api.py e das units systemd.
+OPT_DIR="/opt/james-assistant"
+CONFIG_DIR="/config"
+MEMORIA_DIR="/memoria"
+MODELS_DIR="/models"
+SCHEMA_DIR="/usr/share/james-assistant/schemas"
+ETC_HUB_DIR="/etc/hub"
+STATE_DIR="/var/lib/hub"
+CACHE_DIRS=(
+    "/var/cache/greetings"
+    "/var/cache/chime"
+    "/var/cache/kokoro"
+    "/var/cache/llama"
+    "/var/cache/wake-word"
+)
+RUN_DIRS=(
+    "/run/llama"
+)
+CRED_FILE="/root/james-credentials.txt"
+
+# --- argumentos -------------------------------------------------------------
+PROFILE="gpu-simples"
+BASE=""
+NON_INTERACTIVE=0
+SKIP_SERVICES=0
+
+EXIT_OK=0
+EXIT_USAGE=1
+EXIT_PREREQ=2
+EXIT_FAIL=3
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# --- logging ----------------------------------------------------------------
+# stderr de proposito: stdout fica livre para quem capturar o script.
+log()  { printf '%s [INFO]  %s\n'  "$(date +%H:%M:%S)" "$*" >&2; }
+warn() { printf '%s [WARN]  %s\n'  "$(date +%H:%M:%S)" "$*" >&2; }
+err()  { printf '%s [ERROR] %s\n'  "$(date +%H:%M:%S)" "$*" >&2; }
+
+die() {
+    local code="$1"
+    shift
+    err "$*"
+    exit "$code"
+}
+
+# set -E (acima) e' o que faz este trap valer dentro de funcoes: sem errtrace,
+# o ERR so' dispara no escopo principal e um `false` dentro de funcao matava o
+# script sem mensagem nenhuma.
+on_error() {
+    local rc=$?
+    err "falhou (rc=$rc) na linha $LINENO: $BASH_COMMAND"
+    exit "$EXIT_FAIL"
+}
+trap on_error ERR
+
+usage() {
+    cat <<'USAGE'
+James-assistant - instalador offline
+
+Uso:
+  sudo ./install.sh [opcoes]
+
+Opcoes:
+  --profile <nome>    perfil de hardware (default: gpu-simples)
+                      nomes canonicos em profiles/: cpu-only, gpu-simples,
+                      multi-gpu, gpu-fallback, experimental-offload
+  --base <nome>       debian | alpine | ubuntu (default: detectado)
+  --non-interactive   nao pergunta nada (usado pelo build de imagens)
+  --skip-services     instala arquivos mas nao habilita servicos
+  --version           mostra a versao
+  --help              esta ajuda
+
+Instala em /opt/james-assistant e usa /config, /memoria, /models.
+Nao acessa a rede. Exit codes: 0 ok, 1 uso, 2 pre-requisito, 3 falha.
+USAGE
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --profile)
+                [ $# -ge 2 ] || die "$EXIT_USAGE" "--profile exige um valor"
+                PROFILE="$2"; shift 2 ;;
+            --profile=*)
+                PROFILE="${1#*=}"; shift ;;
+            --base)
+                [ $# -ge 2 ] || die "$EXIT_USAGE" "--base exige um valor"
+                BASE="$2"; shift 2 ;;
+            --base=*)
+                BASE="${1#*=}"; shift ;;
+            --non-interactive|-y)
+                NON_INTERACTIVE=1; shift ;;
+            --skip-services)
+                SKIP_SERVICES=1; shift ;;
+            --version|-V)
+                printf '%s\n' "$SCRIPT_VERSION"; exit "$EXIT_OK" ;;
+            --help|-h)
+                usage; exit "$EXIT_OK" ;;
+            *)
+                err "opcao desconhecida: $1"
+                usage
+                exit "$EXIT_USAGE" ;;
+        esac
+    done
+
+    case "$PROFILE" in
+        cpu-only|gpu-simples|multi-gpu|gpu-fallback|experimental-offload) ;;
+        # O prompt original citava "P0-cpu-only"; os arquivos em profiles/ ja'
+        # foram renomeados para o nome canonico. Mensagem util em vez de erro
+        # obscuro la' na frente.
+        P*)
+            die "$EXIT_USAGE" "perfil '$PROFILE' usa o nome antigo com prefixo. Use '${PROFILE#P?-}' (arquivos em profiles/ nao tem mais o prefixo)." ;;
+        *)
+            die "$EXIT_USAGE" "perfil desconhecido: $PROFILE (veja profiles/)" ;;
+    esac
+}
+
+detect_base() {
+    if [ -n "$BASE" ]; then
+        case "$BASE" in
+            debian|alpine|ubuntu) return 0 ;;
+            *) die "$EXIT_USAGE" "base invalida: $BASE (debian, alpine ou ubuntu)" ;;
+        esac
+    fi
+    if [ -f /etc/alpine-release ]; then
+        BASE="alpine"
+    elif [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        BASE="$( . /etc/os-release && printf '%s' "${ID:-debian}" )"
+        case "$BASE" in
+            debian|ubuntu) ;;
+            *) BASE="debian" ;;
+        esac
+    else
+        BASE="debian"
+    fi
+}
+
+require_root() {
+    [ "$(id -u)" -eq 0 ] || die "$EXIT_PREREQ" "precisa de root (use sudo)"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# python3 e' a unica dependencia realmente obrigatoria: o Hub inteiro e' Python
+# stdlib. Tenta instalar pelo gerenciador da base e, se nao der, para' com
+# instrucao clara em vez de falhar no meio.
+ensure_python() {
+    if have python3; then
+        local ver
+        ver="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+        log "python3 $ver encontrado"
+        return 0
+    fi
+
+    warn "python3 ausente; tentando instalar pelo gerenciador de pacotes"
+    case "$BASE" in
+        alpine) apk add --no-cache python3 >/dev/null 2>&1 || true ;;
+        *)      apt-get update -qq >/dev/null 2>&1 || true
+                apt-get install -y --no-install-recommends python3 >/dev/null 2>&1 || true ;;
+    esac
+
+    have python3 || die "$EXIT_PREREQ" \
+        "python3 nao encontrado. Instale-o (Debian/Ubuntu: apt install python3; Alpine: apk add python3) e rode de novo."
+}
+
+# ---------------------------------------------------------------------------
+# usuario e diretorios
+# ---------------------------------------------------------------------------
+# O grupo tem que existir separado do usuario: as units usam User=hub e
+# Group=hub, e `chown hub:hub` falha com "unknown user/group" se nao houver
+# grupo chamado hub. No Alpine, `adduser -S` cria o usuario no grupo nogroup
+# (gid 65533) - foi assim que a primeira versao quebrou ao dar chown em
+# /memoria.
+ensure_group() {
+    grep -q '^hub:' /etc/group && return 0
+    case "$BASE" in
+        alpine) addgroup -S hub \
+                    || die "$EXIT_FAIL" "nao consegui criar o grupo hub" ;;
+        *)      groupadd --system hub \
+                    || die "$EXIT_FAIL" "nao consegui criar o grupo hub" ;;
+    esac
+    log "grupo hub criado"
+}
+
+ensure_user() {
+    ensure_group
+
+    if id hub >/dev/null 2>&1; then
+        # Instalacao anterior pode ter criado o usuario sem o grupo hub.
+        if [ "$(id -gn hub 2>/dev/null || true)" != "hub" ]; then
+            warn "usuario hub existe mas o grupo primario nao e' hub; ajustando"
+            case "$BASE" in
+                alpine) addgroup hub hub >/dev/null 2>&1 || true ;;
+                *)      usermod -g hub hub >/dev/null 2>&1 || true ;;
+            esac
+        fi
+        log "usuario hub ja' existe"
+        return 0
+    fi
+
+    case "$BASE" in
+        alpine)
+            adduser -S -D -H -G hub -h "$STATE_DIR" -s /sbin/nologin hub \
+                || die "$EXIT_FAIL" "nao consegui criar o usuario hub" ;;
+        *)
+            useradd --system --gid hub --home-dir "$STATE_DIR" --no-create-home \
+                --shell /usr/sbin/nologin hub \
+                || die "$EXIT_FAIL" "nao consegui criar o usuario hub" ;;
+    esac
+    log "usuario hub criado"
+}
+
+ensure_dirs() {
+    local dirs=(
+        "$CONFIG_DIR" "$CONFIG_DIR/profiles"
+        "$MEMORIA_DIR" "$MEMORIA_DIR/raw" "$MEMORIA_DIR/windows"
+        "$MEMORIA_DIR/daily" "$MEMORIA_DIR/weekly"
+        "$MODELS_DIR" "$STATE_DIR" "$ETC_HUB_DIR" "$SCHEMA_DIR"
+        /usr/share/james-assistant
+        /usr/local/bin
+    )
+    dirs+=("${CACHE_DIRS[@]}" "${RUN_DIRS[@]}")
+
+    local d
+    for d in "${dirs[@]}"; do
+        mkdir -p "$d"
+    done
+
+    # Os servicos rodam como hub e precisam escrever em memoria, estado e
+    # caches. /models e' somente leitura (montado read-only pelas units) e
+    # fica com root para que um comprometimento do Hub nao troque o .gguf.
+    chown -R hub:hub "$MEMORIA_DIR" "$STATE_DIR" "$CONFIG_DIR" "$ETC_HUB_DIR" \
+        || die "$EXIT_FAIL" "chown hub:hub falhou (usuario/grupo hub ausente?)"
+    for d in "${CACHE_DIRS[@]}" "${RUN_DIRS[@]}"; do
+        chown hub:hub "$d" || die "$EXIT_FAIL" "chown hub:hub falhou em $d"
+    done
+    chown root:hub "$MODELS_DIR" || die "$EXIT_FAIL" "chown root:hub falhou em $MODELS_DIR"
+    chmod 0755 "$MODELS_DIR"
+    chmod 0750 "$STATE_DIR" "$ETC_HUB_DIR"
+    # /config tem chave de API dentro; 0750 fecha para "outros" e deixa o
+    # grupo hub (admin.service) escrever.
+    chmod 0750 "$CONFIG_DIR"
+
+    log "diretorios criados"
+}
+
+# /run e' tmpfs: /run/llama desaparece a cada boot e a unit do llama-server
+# falha no namespacing se o caminho nao existir. O tmpfiles.d recria no boot.
+write_tmpfiles() {
+    [ "$BASE" = "alpine" ] && return 0
+
+    local file="/etc/tmpfiles.d/james-assistant.conf"
+    mkdir -p "$(dirname "$file")"
+    {
+        printf '# Gerado por install.sh - diretorios de estado do James-assistant.\n'
+        printf '# /run e tmpfs: sem esta linha a unit do llama-server falha no\n'
+        printf '# reboot com "Failed to set up mount namespacing".\n'
+        printf 'd /var/lib/hub 0750 hub hub -\n'
+        local d
+        for d in "${CACHE_DIRS[@]}"; do
+            printf 'd %s 0750 hub hub -\n' "$d"
+        done
+        for d in "${RUN_DIRS[@]}"; do
+            printf 'd %s 0750 hub hub -\n' "$d"
+        done
+    } > "$file"
+    chmod 0644 "$file"
+
+    if have systemd-tmpfiles; then
+        systemd-tmpfiles --create "$file" >/dev/null 2>&1 || \
+            warn "systemd-tmpfiles falhou; os diretorios de /run serao criados no boot"
+    fi
+    log "tmpfiles.d escrito em $file"
+}
+
+# ---------------------------------------------------------------------------
+# arquivos do projeto
+# ---------------------------------------------------------------------------
+stage_repo() {
+    if [ "$REPO_DIR" = "$OPT_DIR" ]; then
+        log "repositorio ja' esta' em $OPT_DIR"
+        return 0
+    fi
+
+    log "copiando $REPO_DIR -> $OPT_DIR"
+    local tmp="${OPT_DIR}.new"
+    local old="${OPT_DIR}.old"
+
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    cp -a "$REPO_DIR/." "$tmp/"
+
+    # Nada disso pertence a uma instalacao: historico git, CI, firmware dos
+    # satelites (compilado em outra maquina), artefatos de build e modelos
+    # (que vivem em /models, possivelmente em outro disco).
+    rm -rf "$tmp/.git" "$tmp/out" "$tmp/build" "$tmp/models" \
+           "$tmp/.github" "$tmp/firmware" 2>/dev/null || true
+    find "$tmp" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$tmp" -type f -name '*.pyc' -delete 2>/dev/null || true
+
+    [ -f "$tmp/install.sh" ] || die "$EXIT_FAIL" "copia incompleta: $tmp/install.sh ausente"
+
+    rm -rf "$old"
+    if [ -d "$OPT_DIR" ]; then
+        mv "$OPT_DIR" "$old"
+    fi
+    mv "$tmp" "$OPT_DIR"
+    rm -rf "$old"
+
+    chmod 0755 "$OPT_DIR/install.sh"
+    find "$OPT_DIR/scripts" -name '*.sh' -exec chmod 0755 {} + 2>/dev/null || true
+    log "repositorio instalado em $OPT_DIR"
+}
+
+# Copia sem sobrescrever: /config pode ter edicao do operador.
+copy_if_absent() {
+    local src="$1" dst="$2"
+    if [ -e "$dst" ]; then
+        return 0
+    fi
+    cp "$src" "$dst"
+    log "config criada: $dst"
+}
+
+stage_config() {
+    local src="$REPO_DIR/config"
+    local f name
+
+    [ -d "$src" ] || die "$EXIT_FAIL" "diretorio config/ ausente no repositorio"
+
+    # Exemplos e configs reais: os .example ficam ao lado para o init_db
+    # completar o que faltar. Nada e' sobrescrito.
+    for f in "$src"/*.example.json "$src"/*.example.yaml "$src"/*.json "$src"/*.yaml; do
+        [ -f "$f" ] || continue
+        name="$(basename "$f")"
+        copy_if_absent "$f" "$CONFIG_DIR/$name"
+    done
+
+    # greetings.yaml mora em doc/config/ no repositorio, mas o Hub e o
+    # prerender procuram em /config/greetings.yaml. Sem esta copia o Hub
+    # desabilita saudacoes ("saudacoes desabilitadas: /config/greetings.yaml")
+    # e o prerender sai 2 (EXIT_CONFIG), deixando a unit em failed no boot.
+    if [ -f "$REPO_DIR/doc/config/greetings.yaml" ]; then
+        copy_if_absent "$REPO_DIR/doc/config/greetings.yaml" "$CONFIG_DIR/greetings.yaml"
+    fi
+
+    local p
+    for p in "$REPO_DIR"/profiles/*.json; do
+        [ -f "$p" ] || continue
+        copy_if_absent "$p" "$CONFIG_DIR/profiles/$(basename "$p")"
+    done
+
+    [ -f "$CONFIG_DIR/profiles/$PROFILE.json" ] || \
+        die "$EXIT_FAIL" "perfil $PROFILE nao encontrado em $CONFIG_DIR/profiles"
+
+    chown -R hub:hub "$CONFIG_DIR" 2>/dev/null || true
+    chmod 0640 "$CONFIG_DIR"/*.json 2>/dev/null || true
+    log "configs e perfis prontos em $CONFIG_DIR"
+}
+
+stage_schemas() {
+    local src="$REPO_DIR/doc/schemas"
+    [ -d "$src" ] || die "$EXIT_FAIL" "doc/schemas/ ausente no repositorio"
+    # Schemas acompanham a versao do codigo: sobrescrever e' correto.
+    mkdir -p "$SCHEMA_DIR"
+    cp -f "$src"/* "$SCHEMA_DIR/"
+    chmod 0644 "$SCHEMA_DIR"/*
+    log "schemas copiados para $SCHEMA_DIR"
+}
+
+# As chaves de exemplo (CHANGE_ME_*) sao publicas porque estao no repositorio.
+# Gerar uma por device na instalacao e' o que impede que a chave de todas as
+# imagens clonadas de um pendrive seja a mesma.
+rotate_api_keys() {
+    local devices="$CONFIG_DIR/devices.json"
+    [ -f "$devices" ] || { warn "$devices ausente; pulando rotacao de chaves"; return 0; }
+
+    python3 - "$devices" "$CRED_FILE" <<'PY'
+import json
+import os
+import secrets
+import sys
+
+path, cred_path = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    data = json.load(handle)
+
+rotated = []
+for device in data.get("devices") or []:
+    key = device.get("api_key") or ""
+    if key.startswith("CHANGE_ME") or not key:
+        device["api_key"] = secrets.token_hex(24)
+        rotated.append((device.get("device_id", "?"), device["api_key"]))
+
+if rotated:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o640)
+
+    with open(cred_path, "w", encoding="utf-8") as handle:
+        handle.write("# James-assistant - chaves geradas nesta instalacao\n")
+        handle.write("# O Hub espera o header X-API-Key em cada request.\n\n")
+        for device_id, key in rotated:
+            handle.write("%-12s %s\n" % (device_id, key))
+    os.chmod(cred_path, 0o600)
+    print("rotated=%d" % len(rotated))
+else:
+    print("rotated=0")
+PY
+
+    # O python acima roda como root e reescreve devices.json; sem este chown
+    # o arquivo fica root:root 0640 e o Hub (User=hub) nao consegue ler a
+    # chave que ele mesmo deveria aceitar.
+    chown hub:hub "$devices" || die "$EXIT_FAIL" "chown de $devices falhou"
+    chmod 0640 "$devices"
+}
+
+# O admin.service recusa subir sem /etc/hub/secret (chave HMAC do cookie de
+# sessao). Numa imagem em massa nao existe operador para rodar o passo do
+# README, entao o segredo e' gerado aqui.
+stage_admin_secret() {
+    local secret="$ETC_HUB_DIR/secret"
+    if [ -f "$secret" ]; then
+        log "segredo HMAC do admin ja' existe; preservando"
+        return 0
+    fi
+    python3 -c 'import secrets; print(secrets.token_bytes(64).hex())' > "$secret"
+    chown hub:hub "$secret"
+    chmod 0400 "$secret"
+    log "segredo HMAC do admin criado em $secret"
+}
+
+# /config/admin.json precisa existir para o admin subir. Sem entrada do
+# operador, a senha e' aleatoria e fica registrada em $CRED_FILE (0600).
+stage_admin_credentials() {
+    local path="$CONFIG_DIR/admin.json"
+    if [ -f "$path" ]; then
+        log "$path ja' existe; preservando"
+        return 0
+    fi
+
+    local password
+    password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+
+    python3 - "$path" "$password" <<'PY'
+import hashlib
+import json
+import secrets
+import sys
+
+path, password = sys.argv[1], sys.argv[2]
+salt = secrets.token_bytes(16)
+digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600000)
+payload = {
+    "username": "admin",
+    "password_hash": "pbkdf2_sha256$600000$%s$%s" % (salt.hex(), digest.hex()),
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, indent=2)
+    handle.write("\n")
+PY
+
+    chown hub:hub "$path"
+    chmod 0640 "$path"
+
+    if [ ! -f "$CRED_FILE" ]; then
+        printf '# James-assistant - credenciais geradas nesta instalacao\n' > "$CRED_FILE"
+        chmod 0600 "$CRED_FILE"
+    fi
+    printf 'admin        usuario admin / senha %s\n' "$password" >> "$CRED_FILE"
+
+    log "credencial do admin criada ($path); senha em $CRED_FILE"
+}
+
+# O perfil escolhido nao e' lido em runtime pelo Hub (o registry e' que manda),
+# mas e' o valor certo para os comandos de diagnostico e para conferir depois
+# com qual perfil a imagem saiu.
+write_profile_marker() {
+    printf '%s\n' "$PROFILE" > "$ETC_HUB_DIR/profile"
+    chown hub:hub "$ETC_HUB_DIR/profile"
+    chmod 0644 "$ETC_HUB_DIR/profile"
+}
+
+init_memory() {
+    log "inicializando $MEMORIA_DIR e sessions.db"
+    local rc=0
+    ( cd "$OPT_DIR" && python3 -m scripts.init_db \
+        --config-dir "$CONFIG_DIR" \
+        --memoria-dir "$MEMORIA_DIR" \
+        --schema-dir "$SCHEMA_DIR" \
+        --profile "$PROFILE" ) || rc=$?
+
+    case "$rc" in
+        0) ;;
+        4) die "$EXIT_FAIL" "sqlite3 sem FTS5; instale uma libsqlite3 com FTS5 habilitado (Alpine: apk add sqlite; Debian: libsqlite3-0)" ;;
+        5) die "$EXIT_FAIL" "integrity_check falhou em $MEMORIA_DIR/sessions.db" ;;
+        *) die "$EXIT_FAIL" "init_db falhou (rc=$rc)" ;;
+    esac
+
+    chown -R hub:hub "$MEMORIA_DIR"
+    chmod 0750 "$MEMORIA_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# servicos
+# ---------------------------------------------------------------------------
+# As units NAO declaram CPUAffinity: o valor depende do perfil e da contagem
+# de CPUs da maquina. Fixar 2 3 numa unidade e instalar num alvo de 2 nucleos
+# faz o systemd recusar o start com status=215/CPUAFFINITY, e ai nenhum
+# servico do James-assistant sobe. scripts/apply_affinity.py escreve os
+# drop-ins com os nucleos que existem aqui; james-affinity.service repete o
+# calculo a cada boot (o alvo pode ser outra maquina -- nas imagens live o
+# install.sh roda no host de build, que tem outra contagem de CPUs).
+write_affinity_dropins() {
+    [ "$BASE" = "alpine" ] && return 0
+
+    local rc=0
+    ( cd "$OPT_DIR" && python3 -m scripts.apply_affinity \
+        --config-dir "$CONFIG_DIR" \
+        --profile "$PROFILE" ) || rc=$?
+
+    case "$rc" in
+        0) ;;
+        2) warn "perfil sem nucleos utilizaveis; servicos sobem sem pinning de CPU" ;;
+        *) warn "apply_affinity saiu $rc; servicos sobem sem pinning de CPU" ;;
+    esac
+}
+
+enable_systemd() {
+    # james-affinity.service e' WantedBy=sysinit.target: sem este enable o
+    # drop-in de CPUAffinity nunca e' escrito no boot das imagens live, onde o
+    # install.sh rodou num host com outra contagem de nucleos.
+    local units=(james-affinity.service james-hub.target retention.timer consolidate.timer)
+    local u rc=0
+
+    if ! have systemctl; then
+        warn "systemctl ausente; unidades nao habilitadas (instale systemd)"
+        return 0
+    fi
+
+    for u in "${units[@]}"; do
+        systemctl enable "$u" >/dev/null 2>&1 || { warn "nao consegui habilitar $u"; rc=1; }
+    done
+
+    # Em chroot o systemd nao esta' rodando e `enable` funciona (so' cria
+    # symlinks), mas `is-enabled` pode reclamar. Nao e' erro de instalacao.
+    if [ "$rc" -eq 0 ]; then
+        log "servicos habilitados (systemd): ${units[*]}"
+    fi
+}
+
+write_openrc_scripts() {
+    local svc
+
+    for svc in james-hub james-admin; do
+        local port=8080 host="0.0.0.0" module="scripts.run_api"
+        if [ "$svc" = "james-admin" ]; then
+            port=8090
+            host="127.0.0.1"
+            module="scripts.run_admin"
+        fi
+
+        cat > "/etc/init.d/$svc" <<EOF
+#!/sbin/openrc-run
+# Gerado por install.sh - James-assistant (Alpine/openrc).
+description="James-assistant ($svc)"
+command="/usr/bin/python3"
+command_args="-m $module --host $host --port $port"
+directory="$OPT_DIR"
+command_user="hub:hub"
+# supervise-daemon (e nao command_background) para o servico ser religado se
+# cair, como Restart=on-failure no systemd. Com command_background os campos
+# respawn_* sao ignorados e o Hub ficaria fora do ar ate um humano reiniciar.
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=0
+pidfile="/run/$svc.pid"
+output_log="/var/log/$svc.log"
+error_log="/var/log/$svc.log"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    checkpath --directory --owner hub:hub --mode 0750 /var/lib/hub
+    checkpath --directory --owner hub:hub --mode 0750 /var/cache/greetings
+    touch "\$output_log"
+    chown hub:hub "\$output_log"
+}
+EOF
+        chmod 0755 "/etc/init.d/$svc"
+        log "init script escrito: /etc/init.d/$svc"
+    done
+}
+
+enable_openrc() {
+    if ! have rc-update; then
+        warn "rc-update ausente; servicos nao habilitados"
+        return 0
+    fi
+    local svc
+    for svc in james-hub james-admin; do
+        rc-update add "$svc" default >/dev/null 2>&1 || warn "nao consegui adicionar $svc ao runlevel"
+    done
+    log "servicos habilitados (openrc): james-hub james-admin"
+}
+
+install_services() {
+    if [ "$SKIP_SERVICES" -eq 1 ]; then
+        log "--skip-services: servicos nao habilitados"
+        return 0
+    fi
+
+    case "$BASE" in
+        alpine)
+            write_openrc_scripts
+            enable_openrc ;;
+        *)
+            local unit
+            for unit in "$OPT_DIR"/systemd/*.service "$OPT_DIR"/systemd/*.target "$OPT_DIR"/systemd/*.timer; do
+                [ -f "$unit" ] || continue
+                cp -f "$unit" "/etc/systemd/system/$(basename "$unit")"
+                chmod 0644 "/etc/systemd/system/$(basename "$unit")"
+            done
+            write_affinity_dropins
+            enable_systemd ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# verificacao e resumo
+# ---------------------------------------------------------------------------
+verify_install() {
+    local problems=0
+
+    python3 -c "import sys; sys.path.insert(0, '$OPT_DIR'); import hub, hub.api, hub.memory" \
+        >/dev/null 2>&1 || { err "imports do Hub falharam (PYTHONPATH=$OPT_DIR)"; problems=1; }
+
+    [ -f "$MEMORIA_DIR/sessions.db" ] || { err "sessions.db ausente em $MEMORIA_DIR"; problems=1; }
+    [ -d "$MEMORIA_DIR/raw" ] || { err "/memoria/raw ausente"; problems=1; }
+    [ -f "$CONFIG_DIR/devices.json" ] || { err "$CONFIG_DIR/devices.json ausente"; problems=1; }
+
+    if [ "$problems" -ne 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+summary() {
+    local api_key="-"
+    if [ -f "$CONFIG_DIR/devices.json" ]; then
+        api_key="$(python3 -c "
+import json
+data = json.load(open('$CONFIG_DIR/devices.json'))
+devs = data.get('devices') or []
+print('%s ... %s' % (devs[0].get('device_id'), devs[0].get('api_key', '')[:8]) if devs else '-')
+" 2>/dev/null || echo '-')"
+    fi
+
+    echo
+    echo "============================================================"
+    echo " James-assistant instalado"
+    echo "============================================================"
+    printf ' versao    : %s\n' "$SCRIPT_VERSION"
+    printf ' base      : %s\n' "$BASE"
+    printf ' perfil    : %s\n' "$PROFILE"
+    printf ' codigo    : %s\n' "$OPT_DIR"
+    printf ' config    : %s\n' "$CONFIG_DIR"
+    printf ' memoria   : %s\n' "$MEMORIA_DIR"
+    printf ' modelos   : %s\n' "$MODELS_DIR"
+    printf ' 1o device : %s\n' "$api_key"
+    [ -f "$CRED_FILE" ] && printf ' credenciais: %s (0600)\n' "$CRED_FILE"
+    echo
+    echo " iniciar agora:"
+    if [ "$BASE" = "alpine" ]; then
+        echo "   rc-service james-hub start"
+        echo "   rc-service james-admin start"
+        echo " boot automatico: rc-update add james-hub default (ja' feito)"
+    else
+        echo "   systemctl start james-hub.target"
+        echo "   systemctl status hub.service"
+    fi
+    echo
+    echo " antes de esperar resposta do LLM, confira:"
+    echo "   - binarios externos: llama-server, kokoro-server, sherpa-onnx-wake"
+    echo "   - modelos: um .gguf por entrada de $CONFIG_DIR/models.json"
+    printf '   - diagnostico: cd %s && python3 -m hub.main --check-only --profile %s\n' "$OPT_DIR" "$PROFILE"
+    echo "============================================================"
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+main() {
+    parse_args "$@"
+    detect_base
+
+    log "install.sh v$SCRIPT_VERSION | base=$BASE perfil=$PROFILE"
+    # O instalador nunca pergunta nada (as chaves de API sao geradas e ficam
+    # em $CRED_FILE). A flag existe porque o build de imagens a passa e porque
+    # um operador pode querer confirmar no log que rodou sem prompt.
+    [ "$NON_INTERACTIVE" -eq 1 ] && log "modo nao-interativo: nenhuma pergunta sera' feita"
+    case "$BASE" in
+        alpine) log "libc musl: binarios glibc dependem de gcompat" ;;
+        *)      log "libc glibc" ;;
+    esac
+
+    require_root
+    ensure_python
+
+    ensure_user
+    ensure_dirs
+    stage_repo
+    stage_config
+    stage_schemas
+
+    stage_admin_secret
+    write_profile_marker
+
+    local rotated
+    rotated="$(rotate_api_keys)" || die "$EXIT_FAIL" "falha ao gerar chaves de API"
+    log "chaves de API: ${rotated:-rotated=0}"
+    stage_admin_credentials
+
+    init_memory
+    write_tmpfiles
+    install_services
+
+    verify_install || die "$EXIT_FAIL" "verificacao pos-instalacao falhou"
+
+    summary
+    return "$EXIT_OK"
+}
+
+main "$@"

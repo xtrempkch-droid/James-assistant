@@ -4,6 +4,40 @@ Este tutorial assume que a instalação do [`README.md`](README.md) terminou:
 `james-hub.target` ativo, `/memoria` montada e os configs em `/config`.
 Todos os comandos foram executados neste repositório antes de entrar aqui.
 
+## 0. Instalar ou reinstalar
+
+Se você chegou por uma imagem de pendrive, o `install.sh` já rodou e este
+passo é só conferência. Para reinstalar a partir do repositório:
+
+```bash
+cd /opt/james-assistant        # ou o clone que você baixou
+sudo ./install.sh --profile gpu-simples
+
+# Alpine (não tem systemd; o instalador cria scripts do openrc):
+sudo ./install.sh --profile gpu-simples --base alpine
+```
+
+Rodar de novo é seguro: configs em `/config` e a memória em `/memoria` não são
+sobrescritas, e as chaves já geradas continuam valendo.
+
+O instalador escreve as credenciais em `/root/james-credentials.txt`:
+
+```
+sala         6a78107e...   <- X-API-Key do device "sala"
+admin        usuario admin / senha ...
+```
+
+No systemd, o ponto de entrada é o target; no Alpine, dois serviços:
+
+```bash
+# systemd
+sudo systemctl start james-hub.target
+
+# Alpine
+sudo rc-service james-hub start
+sudo rc-service james-admin start
+```
+
 ## 1. Mapa do que está rodando
 
 | Porta | Processo | Quem fala com ele | Auth |
@@ -243,6 +277,12 @@ job no próximo boot.
 | `403` no `/v1/ask` | `enabled: false` no device | `enabled: true` e reiniciar o hub |
 | `429` no `/v1/ask` | fila do modelo cheia | esperar ou aumentar `max_queue` em `models.json` |
 | hub em restart loop | erro de config ou segredo ausente | `journalctl -u hub.service -n 100` |
+| `rc-service james-hub start` falha no Alpine | falta `python3` ou usuário `hub` | `apk add python3` e rodar `install.sh` de novo |
+| `install.sh` parou com exit 2 | falta python3 ou root | `sudo apt install python3` / `sudo` |
+| `install.sh` parou com exit 3 | falha de cópia, `chown` ou `init_db` | a mensagem indica a linha; rode de novo para ver o erro |
+| Nenhum serviço sobe, mas a rede funciona | `CPUAffinity` aponta para núcleos que a máquina não tem | `sudo python3 -m scripts.apply_affinity --reload` e reiniciar o target |
+| `systemctl status hub` mostra `status=215/CPUAFFINITY` | drop-in de afinidade gerado noutra máquina | apagar `/etc/systemd/system/*.service.d/10-affinity.conf` e rodar `james-affinity` |
+| `casper-md5check` falha no live Ubuntu | ISO sem `md5sum.txt` na raiz | só aviso de mídia; o sistema está correto (corrigido no build atual) |
 | admin não abre | `/etc/hub/secret` ausente ou permissão | recriar conforme o passo 4 do README |
 | consolidate saiu 3 | llama-server fora do ar às 03:00 | subir o modelo e rodar `--day` manual |
 | retention saiu 3 | `sessions.db` ausente/corrompido | `python3 -m scripts.rebuild_db` |

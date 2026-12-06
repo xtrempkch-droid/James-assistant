@@ -67,8 +67,63 @@ dados são indistinguíveis, e o script se recusa a arriscar.
 
 ## Instalação
 
-Os passos abaixo assumem o repositório em `/opt/james-assistant` e são os que
-o instalador executa.
+### Instalação automática
+
+`install.sh` executa os passos abaixo de uma vez. É idempotente (rodar de novo
+não sobrescreve config nem apaga memória) e não acessa a rede.
+
+```bash
+# Debian/Ubuntu
+sudo ./install.sh --profile gpu-simples
+
+# Alpine (systemd não existe: cria scripts do openrc)
+sudo ./install.sh --profile gpu-simples --base alpine
+```
+
+O que ele deixa pronto:
+
+- repositório em `/opt/james-assistant` e schemas em
+  `/usr/share/james-assistant/schemas`
+- `/config` com perfis e configs de exemplo (sem sobrescrever o que existe)
+- `/memoria` com `sessions.db` inicializado por `scripts/init_db.py`
+- `/etc/hub/secret` (HMAC do cookie do admin) e `/config/admin.json` com senha
+  aleatória
+- `api_key` marcados como `CHANGE_ME_*` trocados por chaves aleatórias
+- serviços habilitados: `james-hub.target` + timers no systemd; `james-hub` e
+  `james-admin` no openrc
+
+As senhas e chaves geradas ficam em `/root/james-credentials.txt` (modo 0600).
+Use `--skip-services` para instalar os arquivos sem habilitar nada.
+
+### Afinidade de CPU no hardware real
+
+`CPUAffinity` não fica nos arquivos das units. O valor depende do perfil **e**
+do número de CPUs da máquina, e uma unidade com `CPUAffinity=2 3` num alvo de 2
+núcleos faz o systemd recusar o start:
+
+```
+hub.service: Failed to set up CPU affinity: Invalid argument
+hub.service: Main process exited, code=exited, status=215/CPUAFFINITY
+```
+
+Nesse estado o sistema inicia, a rede sobe e **nenhum** serviço do
+James-assistant fica de pé. Por isso `james-affinity.service` roda no `sysinit`
+e escreve os drop-ins em `/etc/systemd/system/*.service.d/10-affinity.conf` com
+os núcleos que existem na máquina — redistribuindo por módulo quando o perfil
+pede núcleos que não existem (com 2 CPUs, `hub_cores = [2, 3]` vira `[0, 1]`).
+
+```bash
+# Ver os núcleos que seriam usados, sem escrever nada
+python3 -m scripts.apply_affinity --dry-run
+
+# Recalcular depois de trocar o perfil
+sudo python3 -m scripts.apply_affinity --reload
+sudo systemctl restart james-hub.target
+```
+
+### Instalação manual (referência)
+
+São os passos que `install.sh` executa, na ordem.
 
 ```bash
 # 1. Dependências de sistema (Debian/Ubuntu; ajuste para outra distro)
@@ -132,6 +187,35 @@ sudo systemctl enable --now consolidate.timer retention.timer
 O passo 6 copia `config/*.example.json` para `config/*.json` sem sobrescrever.
 Revise `models.json`, `devices.json` (API keys) e `admin.json` antes do passo 9.
 Se a memória já estiver montada, omita `--mount`; use `--dry-run` para só ver.
+
+### Imagens prontas (GitHub Actions)
+
+`.github/workflows/build-image.yml` gera imagens de pendrive para Debian 12
+(com instalador), Alpine 3.20 e Ubuntu 24.04, já com o James-assistant
+instalado por `install.sh`. Dispare em Actions > build-image > Run workflow.
+
+Para embutir o modelo, marque `include_model`. O `model` aceita `recommended`
+(padrão) e o workflow resolve URL, nome do arquivo e sha256 sozinho a partir de
+`config/model-sources.json` — não é preciso configurar variável de repositório.
+O `.gguf` é baixado, conferido por sha256 e copiado para `/models/` com o nome
+que `config/models.json` espera.
+
+```bash
+# Ver o modelo recomendado e o que mais está no manifesto
+python3 scripts/resolve_model.py --list
+
+# Montar a imagem localmente, com o modelo embutido
+MODEL=$(python3 scripts/resolve_model.py --print save_as)
+URL=$(python3 scripts/resolve_model.py --print url)
+SHA=$(python3 scripts/resolve_model.py --print sha256)
+curl -fL -o "/tmp/$MODEL" "$URL"
+sudo scripts/build-image.sh --base alpine --profile gpu-simples \
+  --output out/james-alpine.img \
+  --include-model "/tmp/$MODEL" --include-model-sha256 "$SHA"
+```
+
+`vars.JAMES_MODEL_URL` (e opcionalmente `vars.JAMES_MODEL_SHA256`) continua
+funcionando como override para um `.gguf` que não esteja no manifesto.
 
 ## Regra de Ouro de VRAM
 

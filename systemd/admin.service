@@ -19,14 +19,23 @@ After=hub.service
 Wants=hub.service
 PartOf=james-hub.target
 
+# A afinidade de CPU e' escrita por james-affinity.service com os
+# nucleos que existem NESTA maquina (nao os do perfil bruto). Sem este
+# ordering o drop-in pode nao existir ainda no primeiro boot.
+Wants=james-affinity.service
+After=james-affinity.service
+
 [Service]
 Type=simple
 User=hub
 Group=hub
 
-# AJUSTAR: CPUAffinity depende do perfil instalado (system_cores).
-# gpu-simples: system_cores = [0, 1].
-CPUAffinity=0 1
+# CPUAffinity NAO e' fixado aqui de proposito. O valor depende do perfil E
+# do hardware: um perfil que pede mais nucleos do que a maquina tem faz o
+# systemd recusar o start com status=215/CPUAFFINITY ("Failed to set up
+# CPU affinity: Invalid argument"). Quem escreve o drop-in e'
+# scripts/apply_affinity.py, via james-affinity.service, rodando no
+# hardware real -- nunca no host de build, que tem outra contagem de CPUs.
 
 # Loopback apenas. Acesso externo e' via tunel SSH ou proxy reverso com TLS
 # (v1.1). Editar listen_host em admin.json para um IP publico faz o admin

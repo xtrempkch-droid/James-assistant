@@ -1,0 +1,72 @@
+# James-assistant -- calcula CPUAffinity no hardware real.
+#
+# Por que este servico existe: CPUAffinity nao pode ser fixado no arquivo da
+# unit. O valor correto depende do perfil E da contagem de CPUs da maquina.
+# Uma imagem gerada num host de 28 nucleos e instalada num alvo de 2 nucleos
+# faz o systemd recusar TODOS os servicos com:
+#
+#   status=215/CPUAFFINITY
+#   Failed to set up CPU affinity: Invalid argument
+#
+# O sintoma e' brutal: o sistema inicia, a rede sobe, e nenhum servico do
+# James-assistant fica de pe. Rodando este oneshot no boot, a afinidade e'
+# escrita com os nucleos que existem -- e redistribuida quando o hardware e'
+# menor que o perfil.
+
+[Unit]
+Description=James-assistant afinidade de CPU (drop-ins conforme o hardware)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+# Roda no sysinit, antes da transacao que ativa multi-user.target.
+#
+# O `--reload` NAO e' opcional: o systemd carrega os arquivos de unit no
+# boot e mantem a configuracao em cache. Um drop-in escrito depois disso e'
+# apenas detectado como "changed on disk" e NAO passa a valer -- a unit
+# continua rodando com o CPUAffinity antigo e falha com 215/CPUAFFINITY.
+#
+# O reload aqui e' seguro porque acontece no sysinit: a transacao de
+# multi-user.target (que contem as units do Hub) ainda nao foi enfileirada,
+# entao nao ha' deadlock entre o reload e o job que o pediu.
+DefaultDependencies=no
+After=local-fs.target
+# /etc precisa estar gravavel (ProtectSystem=strict torna read-only ate aqui).
+After=systemd-remount-fs.service
+Before=sysinit.target
+Requires=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+User=root
+Group=root
+
+ExecStart=/usr/bin/python3 -m scripts.apply_affinity --reload
+
+# Nao e' fatal: se o perfil estiver ilegivel, o script limpa a afinidade e
+# sai 2. O sistema deve continuar subindo sem pinning de CPU -- pinning e'
+# otimizacao, nao requisito funcional.
+SuccessExitStatus=0 2
+
+Restart=no
+TimeoutStartSec=30
+
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+# /etc/systemd/system e' onde os drop-ins sao escritos. O systemd permite
+# ReadWritePaths= para /etc/systemd/system nesta unit porque ProtectSystem=
+# strict torna /etc somente-leitura.
+ReadWritePaths=/etc/systemd/system
+ReadOnlyPaths=/config /opt/james-assistant
+
+[Install]
+WantedBy=sysinit.target
