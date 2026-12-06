@@ -1,0 +1,762 @@
+"""Servidor HTTP do Hub Orquestrador (GDS secao 5, 11 e 13).
+
+Expoe ``/v1/ask`` e ``/v1/forget`` autenticados por ``X-API-Key``, mais leitura
+publica de saude, versao, registry, saudacao e chime. Fala com os binarios
+externos (``llama-server``, STT, TTS) por ``urllib`` em ``127.0.0.1``.
+
+Nao faz streaming de audio, nao sintetiza saudacao, nao gerencia GPU e nao trata
+login web -- esses papeis vivem em ``hub/greetings.py``, ``hub/budget.py`` e
+``hub/admin.py``.
+
+Privacidade: nenhum log contem body, audio ou API key; apenas caminho, device,
+status e latencia.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import http.client
+import http.server
+import json
+import logging
+import signal
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any
+
+from hub import __version__
+from hub.auth import AuthError, DeviceStore, authenticate
+from hub.budget import compute_for_model
+from hub.greetings import GreetingSelector
+from hub.memory import MemoryStore
+from hub.routing import ModelRegistry, Queue
+from hub.window import WindowManager
+
+logger = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 10 * 1024 * 1024
+MAX_WINDOWS = 5
+WINDOW_TTL_S = 60.0
+DEFAULT_PRIORITY = "normal"
+DEFAULT_MAX_TOKENS = 512
+SYSTEM_PROMPT = "Voce e o assistente residencial. Responda em portugues."
+GIT_COMMIT = "dev"
+
+TIMEOUT_STT = 30
+TIMEOUT_LLM = 120
+TIMEOUT_TTS = 10
+TIMEOUT_HEALTH = 2
+
+class _Conflict(RuntimeError):
+    """Janela em estado inesperado (defesa contra 409)."""
+
+
+class _QueueFull(RuntimeError):
+    """Fila do modelo cheia: vira 429 com ``Retry-After``."""
+
+    def __init__(self, retry_after_s: int = 30) -> None:
+        super().__init__("fila cheia")
+        self.retry_after_s = int(retry_after_s)
+
+
+class _TooManyWindows(RuntimeError):
+    """Limite global de janelas atingido: vira 429."""
+
+    def __init__(self, retry_after_s: int = 5) -> None:
+        super().__init__("muitas janelas abertas")
+        self.retry_after_s = int(retry_after_s)
+
+
+def _utcnow() -> datetime.datetime:
+    """Agora em UTC naive."""
+    return datetime.datetime.utcnow()
+
+
+class HubState:
+    """Dependencias do Hub ja construidas e prontas para servir.
+
+    Tudo o que um handler precisa vive aqui: memoria, devices, registry,
+    janelas, saudacoes e uma fila por modelo ``llm``. ``memory.init()`` roda no
+    construtor, entao o estado so existe se o armazenamento estiver utilizavel.
+    """
+
+    def __init__(self, memoria_dir: str, config_dir: str, schema_dir: str) -> None:
+        """Monta as dependencias e inicializa o armazenamento."""
+        self.memory = MemoryStore(memoria_dir, schema_dir)
+        self.devices = DeviceStore(f"{config_dir}/devices.json")
+        self.registry = ModelRegistry(f"{config_dir}/models.json")
+        self.windows = WindowManager(max_windows=MAX_WINDOWS, window_ttl_s=WINDOW_TTL_S)
+        self.greetings: GreetingSelector | None = self._build_greetings(
+            config_dir, memoria_dir)
+        self.queues: dict[str, Queue] = {}
+        for model in self.registry.all():
+            if model.get("role") == "llm" and isinstance(model.get("max_queue"), int):
+                self.queues[str(model["name"])] = Queue(
+                    int(model["max_queue"]), int(model.get("queue_ttl_s", 30)))
+        self._lock = threading.Lock()
+        self._started_at = _utcnow()
+        self._budgets: dict[str, int] = {}
+        self.memory.init()
+        logger.info("HubState pronto: %d device(s), %d modelo(s), %d fila(s)",
+                    self.devices.count(), len(self.registry.all()), len(self.queues))
+
+    @staticmethod
+    def _build_greetings(config_dir: str, memoria_dir: str) -> GreetingSelector | None:
+        """Cria o seletor de saudacoes; config ausente degrada para ``None``.
+
+        Saudacao e cosmetica: um ``greetings.yaml`` faltando nao deve impedir o
+        Hub de atender. Os endpoints devolvem 204 nesse caso.
+        """
+        try:
+            return GreetingSelector(
+                config_path=f"{config_dir}/greetings.yaml",
+                cache_dir=f"{config_dir}/../cache/greetings",
+                state_path=f"{memoria_dir}/../greetings_state.json")
+        except ValueError as exc:
+            logger.warning("saudacoes desabilitadas: %s", exc)
+            return None
+
+    @property
+    def uptime_s(self) -> int:
+        """Segundos desde a construcao do estado."""
+        return int((_utcnow() - self._started_at).total_seconds())
+
+    def budget_tokens(self, model: dict) -> int:
+        """Tokens de contexto do modelo, calculados uma vez por processo.
+
+        ``context_budget_tokens: "AUTO"`` significa "calculado no boot". Como o
+        calculo detecta GPU e le o header GGUF, o resultado fica em cache; falha
+        vira 0, o que apenas desliga o resumo antecipado da janela.
+        """
+        declared = model.get("context_budget_tokens")
+        if isinstance(declared, int) and not isinstance(declared, bool):
+            return max(int(declared), 0)
+
+        name = str(model.get("name", ""))
+        with self._lock:
+            if name in self._budgets:
+                return self._budgets[name]
+
+        try:
+            tokens = int(compute_for_model(
+                int(model.get("gpu", 0)), str(model.get("model_file", "")),
+                str(model.get("cache_type", "fp16"))).get("budget_final", 0))
+        except Exception:
+            logger.warning("budget de %s indisponivel; janela sem resumo antecipado", name)
+            logger.debug("detalhe do budget", exc_info=True)
+            tokens = 0
+
+        with self._lock:
+            self._budgets[name] = tokens
+        return tokens
+
+
+# --------------------------- chamadas externas ----------------------------
+
+
+def _post_json(port: int, path: str, payload: dict, timeout: int) -> bytes:
+    """POST JSON em ``127.0.0.1:<port><path>`` e devolve o corpo cru.
+
+    Levanta ``RuntimeError`` com detalhe curto para connection refused, timeout
+    ou status nao-2xx. O corpo nunca entra em log.
+    """
+    url = f"http://127.0.0.1:{int(port)}{path}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"servico em {port} retornou HTTP {exc.code}") from None
+    except (socket.timeout, TimeoutError):
+        raise RuntimeError(f"timeout de {timeout}s ao falar com a porta {port}") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"servico na porta {port} indisponivel: {exc.reason}") from None
+    except (OSError, http.client.HTTPException) as exc:
+        # IncompleteRead e resposta truncada sao HTTPException, nao OSError.
+        raise RuntimeError(f"falha de rede na porta {port}: {exc}") from None
+
+
+def _port_of(model: dict) -> int:
+    """Porta local do modelo, com erro legivel se ausente."""
+    port = model.get("port")
+    if not isinstance(port, int):
+        raise RuntimeError(f"modelo {model.get('name')!r} sem porta valida")
+    return port
+
+
+def _call_stt(model: dict, audio_b64: str, timeout: int = TIMEOUT_STT) -> str:
+    """Transcreve audio base64 via servico STT e devolve o texto."""
+    started = time.monotonic()
+    raw = _post_json(_port_of(model), "/v1/audio/transcriptions",
+                     {"audio_b64": audio_b64}, timeout)
+    try:
+        text = json.loads(raw.decode("utf-8")).get("text", "")
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        raise RuntimeError("resposta invalida do servico STT") from None
+    logger.debug("stt: %d bytes -> %d chars em %.0f ms", len(audio_b64),
+                 len(text), (time.monotonic() - started) * 1000)
+    return str(text)
+
+
+def _call_llm(model: dict, messages: list, timeout: int = TIMEOUT_LLM) -> str:
+    """Consulta o ``llama-server`` no formato OpenAI e devolve a resposta."""
+    started = time.monotonic()
+    payload = {
+        "model": str(model.get("name", "assistente")),
+        "messages": messages,
+        "max_tokens": int(model.get("max_tokens") or DEFAULT_MAX_TOKENS),
+        "temperature": 0.7,
+    }
+    raw = _post_json(_port_of(model), "/v1/chat/completions", payload, timeout)
+    try:
+        choices = json.loads(raw.decode("utf-8"))["choices"]
+        text = choices[0]["message"]["content"]
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, IndexError, TypeError):
+        raise RuntimeError("resposta invalida do llama-server") from None
+    logger.debug("llm: %d chars em %.0f ms", len(str(text)),
+                 (time.monotonic() - started) * 1000)
+    return str(text)
+
+
+def _call_tts(model: dict, text: str, timeout: int = TIMEOUT_TTS) -> bytes:
+    """Sintetiza ``text`` e devolve os bytes do WAV."""
+    started = time.monotonic()
+    payload = {"text": text, "voice": str(model.get("voice", "pt-br-female-1")),
+               "speed": 1.0}
+    audio = _post_json(_port_of(model), "/v1/synthesize", payload, timeout)
+    logger.debug("tts: %d chars -> %d bytes em %.0f ms", len(text), len(audio),
+                 (time.monotonic() - started) * 1000)
+    return audio
+
+
+def _check_health(model: dict, timeout: int = TIMEOUT_HEALTH) -> bool:
+    """``True`` se ``GET /health`` do modelo responde 2xx."""
+    url = f"http://127.0.0.1:{int(model.get('port', 0))}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return 200 <= int(response.status) < 300
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+# ------------------------------ /v1/ask -----------------------------------
+
+
+def _first_with_role(registry: ModelRegistry, role: str) -> dict | None:
+    """Primeiro modelo do registry com o papel pedido."""
+    return next((m for m in registry.all() if m.get("role") == role), None)
+
+
+def _validate_ask_body(body: dict) -> dict:
+    """Normaliza e valida o body de ``/v1/ask``; ``ValueError`` quando invalido."""
+    if not isinstance(body, dict):
+        raise ValueError("corpo deve ser um objeto JSON")
+
+    mode = body.get("input_mode", "text")
+    if mode not in ("text", "audio"):
+        raise ValueError("input_mode deve ser 'text' ou 'audio'")
+
+    model = body.get("model") or ""
+    if not isinstance(model, str):
+        raise ValueError("model deve ser string")
+
+    text = body.get("input_text", "")
+    audio = body.get("input_audio_b64", "")
+    if mode == "text" and (not isinstance(text, str) or not text.strip()):
+        raise ValueError("input_text obrigatorio quando input_mode=text")
+    if mode == "audio" and (not isinstance(audio, str) or not audio):
+        raise ValueError("input_audio_b64 obrigatorio quando input_mode=audio")
+
+    include_memory = body.get("include_memory", False)
+    if not isinstance(include_memory, bool):
+        raise ValueError("include_memory deve ser booleano")
+
+    response_mode = body.get("response_mode", "text")
+    if response_mode not in ("text", "audio"):
+        raise ValueError("response_mode deve ser 'text' ou 'audio'")
+
+    ttl = body.get("window_ttl_s", 60)
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+        raise ValueError("window_ttl_s deve ser numero positivo")
+
+    return {"input_mode": mode, "model": model, "input_text": text,
+            "input_audio_b64": audio, "include_memory": include_memory,
+            "response_mode": response_mode, "window_ttl_s": float(ttl)}
+
+
+def _resolve_llm(registry: ModelRegistry, name: str) -> dict:
+    """Modelo LLM pedido (ou o primeiro) e confirma que esta de pe."""
+    if name:
+        model = registry.get(name)
+        if model is None:
+            raise ValueError(f"modelo inexistente: {name}")
+        if model.get("role") != "llm":
+            raise ValueError(f"modelo {name!r} nao e de papel 'llm'")
+    else:
+        model = _first_with_role(registry, "llm")
+        if model is None:
+            raise ValueError("nenhum modelo 'llm' no registry")
+
+    if not _check_health(model):
+        raise RuntimeError(f"modelo {model.get('name')!r} indisponivel")
+    return model
+
+
+def _acquire_window(state: HubState, device: dict, model: dict,
+                    ttl_s: float):
+    """Obtem a janela do device; ``_TooManyWindows``/``_Conflict`` em recusa."""
+    window = state.windows.get_or_create(
+        str(device["device_id"]), "__anon__", state.budget_tokens(model))
+    if window is None:
+        raise _TooManyWindows()
+    if window.state != "ABERTA":
+        raise _Conflict(f"janela {window.window_id} em estado {window.state}")
+    window.window_ttl_s = ttl_s
+    return window
+
+
+def _enqueue(state: HubState, model: dict, device: dict, request: dict) -> None:
+    """Coloca o pedido na fila do modelo e retira-o em seguida.
+
+    v1 nao espera de verdade: o push/pop existe para aplicar a politica de
+    transbordo (429) e para que a fila reflita a carga. Sob concorrencia o pop
+    pode devolver outro pedido; nesse caso apenas registramos, porque ambos os
+    pedidos seguem para o modelo.
+    """
+    queue = state.queues.get(str(model.get("name")))
+    if queue is None:
+        return
+
+    req_id = queue.push(dict(request), str(device.get("priority", DEFAULT_PRIORITY)))
+    if req_id is None:
+        raise _QueueFull(retry_after_s=int(model.get("queue_ttl_s", 30)))
+
+    taken = queue.pop()
+    if taken is not None and taken.get("request_id") != request.get("request_id"):
+        logger.warning("fila de %s devolveu %r ao inves de %r; seguindo",
+                       model.get("name"), taken.get("request_id"), req_id)
+
+
+def _build_messages(state: HubState, device: dict, input_text: str,
+                    include_memory: bool) -> list:
+    """Monta as mensagens do chat, opcionalmente com trechos da memoria."""
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    if include_memory and input_text:
+        try:
+            hits = state.memory.search(query=input_text,
+                                       device_id=str(device["device_id"]), limit=5)
+        except Exception:
+            logger.warning("busca na memoria falhou; seguindo sem contexto")
+            hits = []
+        if hits:
+            snippets = "\n".join(f"- {hit.get('snippet') or hit.get('content', '')[:200]}"
+                                 for hit in hits)
+            messages.append({"role": "system",
+                             "content": f"Contexto da memoria:\n{snippets}"})
+
+    messages.append({"role": "user", "content": input_text})
+    return messages
+
+
+def _synthesize(state: HubState, response_text: str) -> str | None:
+    """Converte a resposta em WAV base64; ``None`` quando TTS nao esta disponivel."""
+    tts_model = _first_with_role(state.registry, "tts")
+    if tts_model is None:
+        logger.warning("response_mode=audio sem modelo 'tts' no registry")
+        return None
+    try:
+        audio = _call_tts(tts_model, response_text)
+    except RuntimeError as exc:
+        logger.warning("TTS falhou (%s); respondendo sem audio", exc)
+        return None
+    return base64.b64encode(audio).decode("ascii")
+
+
+def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
+    """Logica de ``/v1/ask`` sem HTTP: valida, chama STT/LLM/TTS e grava.
+
+    ``ValueError`` vira 400, ``_QueueFull``/``_TooManyWindows`` viram 429,
+    ``_Conflict`` vira 409 e qualquer ``RuntimeError`` vira 503.
+    """
+    started = time.monotonic()
+    fields = _validate_ask_body(body)
+
+    model = _resolve_llm(state.registry, fields["model"])
+
+    input_text = fields["input_text"]
+    if fields["input_mode"] == "audio":
+        stt_model = _first_with_role(state.registry, "stt")
+        if stt_model is None:
+            raise ValueError("input_mode=audio requer modelo STT")
+        input_text = _call_stt(stt_model, fields["input_audio_b64"])
+        if not input_text.strip():
+            raise RuntimeError("STT nao produziu texto")
+
+    window = _acquire_window(state, device, model, fields["window_ttl_s"])
+
+    request_id = uuid.uuid4().hex
+    _enqueue(state, model, device, {
+        "request_id": request_id,
+        "device_id": device.get("device_id"),
+        "window_id": window.window_id,
+        "priority": device.get("priority", DEFAULT_PRIORITY),
+    })
+
+    messages = _build_messages(state, device, input_text, fields["include_memory"])
+    response_text = _call_llm(model, messages)
+
+    turn_num = len(window.turns) + 1
+    state.memory.append_raw_turn(str(device["device_id"]), {
+        "window_id": window.window_id,
+        "turn_num": turn_num,
+        "text_in": input_text,
+        "text_out": response_text,
+        "model": model.get("name"),
+    })
+    window.add_turn(input_text, response_text)
+
+    audio_b64 = None
+    if fields["response_mode"] == "audio":
+        audio_b64 = _synthesize(state, response_text)
+
+    return {
+        "ok": True,
+        "window_id": window.window_id,
+        "turn_num": turn_num,
+        "response_text": response_text,
+        "response_audio_b64": audio_b64,
+        "latency_ms": int((time.monotonic() - started) * 1000),
+        "model": model.get("name"),
+    }
+
+
+# --------------------------- HTTP plumbing --------------------------------
+
+
+class HubRequestHandler(http.server.BaseHTTPRequestHandler):
+    """Handler HTTP do Hub; ``hub_state`` e injetado por :func:`serve`."""
+
+    hub_state: HubState
+    server_version = "JamesHub/1.0"
+    sys_version = ""
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        """Desvia o log padrao (stderr) para o logger do modulo."""
+        logger.debug("%s", fmt % args)
+
+    def _send_json(self, code: int, data: dict) -> None:
+        """Envia ``data`` como JSON UTF-8."""
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error(self, code: int, error: str, detail: str = "") -> None:
+        """Envia o JSON de erro uniforme."""
+        self._send_json(code, {"ok": False, "error": error, "detail": detail})
+
+    def _send_429(self, retry_after_s: int) -> None:
+        """Envia 429 com ``Retry-After``."""
+        retry = max(int(retry_after_s), 1)
+        body = json.dumps({"ok": False, "error": "fila cheia",
+                           "detail": "estou com muitos pedidos agora",
+                           "retry_after_s": retry}, ensure_ascii=False).encode("utf-8")
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Retry-After", str(retry))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_wav(self, code: int, path: str) -> int:
+        """Envia o WAV de ``path`` e devolve o status; 404 se nao existe."""
+        try:
+            with open(path, "rb") as handle:
+                payload = handle.read()
+        except OSError as exc:
+            logger.debug("wav indisponivel em %s: %s", path, exc)
+            self._send_error(404, "arquivo nao encontrado", str(exc))
+            return 404
+
+        self.send_response(code)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        return code
+
+    def _send_no_content(self) -> None:
+        """Envia 204 sem corpo."""
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _read_json_body(self) -> dict | None:
+        """Le o corpo JSON (limite 10 MB). Em erro, ja responde e devolve None."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_error(400, "Content-Length invalido")
+            return None
+        if length > MAX_BODY_BYTES:
+            # Nao drenar o corpo: 10 MB nao devem ser lidos so para descartar.
+            self.close_connection = True
+            self._send_error(413, "corpo grande demais",
+                             f"limite de {MAX_BODY_BYTES // (1024 * 1024)} MB")
+            return None
+
+        try:
+            raw = self.rfile.read(length) if length else b""
+            parsed = json.loads(raw.decode("utf-8") or "{}")
+        except OSError as exc:
+            self._send_error(400, "falha ao ler o corpo", str(exc))
+            return None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_error(400, "corpo JSON invalido")
+            return None
+
+        if not isinstance(parsed, dict):
+            self._send_error(400, "corpo JSON deve ser um objeto")
+            return None
+        return parsed
+
+    def _authenticate(self) -> dict | None:
+        """Autentica o pedido; em falha ja responde e devolve None."""
+        try:
+            return authenticate(dict(self.headers.items()), self.hub_state.devices)
+        except AuthError as exc:
+            self._send_error(exc.code, exc.message)
+            return None
+
+    # -- roteamento ----------------------------------------------------
+
+    def do_GET(self) -> None:
+        """Rotas de leitura: health, version, models, greeting e chime."""
+        started = time.monotonic()
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path.rstrip("/") or "/"
+        state = self.hub_state
+        status = 200
+
+        try:
+            if route == "/v1/health":
+                self._send_json(200, self._health_payload(state))
+            elif route == "/v1/version":
+                self._send_json(200, {"version": __version__, "git_commit": GIT_COMMIT})
+            elif route == "/v1/models":
+                self._send_json(200, {"models": self._models_payload(state)})
+            elif route == "/v1/greeting":
+                status = self._serve_greeting(state, parsed.query)
+            elif route == "/v1/chime":
+                status = self._serve_chime(state)
+            else:
+                status = 404
+                self._send_error(404, "rota inexistente", route)
+        except Exception:
+            logger.exception("erro nao tratado em GET %s", route)
+            status = 500
+            self._send_error(500, "erro interno")
+        finally:
+            logger.info("GET %s status=%d %.0f ms", route, status,
+                        (time.monotonic() - started) * 1000)
+
+    def do_POST(self) -> None:
+        """Rotas de escrita: /v1/ask e /v1/forget."""
+        started = time.monotonic()
+        route = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        state = self.hub_state
+        status = 200
+        device_label = "-"
+
+        try:
+            if route == "/v1/ask":
+                status, device_label = self._post_ask(state)
+            elif route == "/v1/forget":
+                status, device_label = self._post_forget(state)
+            else:
+                status = 404
+                self._send_error(404, "rota inexistente", route)
+        except Exception:
+            logger.exception("erro nao tratado em POST %s", route)
+            status = 500
+            self._send_error(500, "erro interno")
+        finally:
+            logger.info("POST %s device=%s status=%d %.0f ms", route, device_label,
+                        status, (time.monotonic() - started) * 1000)
+
+    # -- endpoints -----------------------------------------------------
+
+    @staticmethod
+    def _health_payload(state: HubState) -> dict:
+        """Status agregado do Hub e de cada modelo."""
+        models: dict[str, dict] = {}
+        for model in state.registry.all():
+            name = str(model.get("name"))
+            queue = state.queues.get(name)
+            models[name] = {
+                "available": _check_health(model),
+                "queue_size": queue.size() if queue is not None else 0,
+            }
+        return {"ok": True, "version": __version__, "uptime_s": state.uptime_s,
+                "models": models}
+
+    @staticmethod
+    def _models_payload(state: HubState) -> list[dict]:
+        """Lista do registry com disponibilidade."""
+        return [{
+            "name": model.get("name"),
+            "role": model.get("role"),
+            "gpu": model.get("gpu"),
+            "port": model.get("port"),
+            "available": _check_health(model),
+        } for model in state.registry.all()]
+
+    def _serve_greeting(self, state: HubState, query: str) -> int:
+        """Responde com o WAV de saudacao do device (204 quando nao ha)."""
+        params = urllib.parse.parse_qs(query)
+        device_id = (params.get("device_id") or [""])[0].strip()
+        if not device_id:
+            self._send_error(400, "device_id obrigatorio")
+            return 400
+        if state.greetings is None:
+            self._send_no_content()
+            return 204
+
+        device = state.devices.get(device_id) or {}
+        path = state.greetings.pick(device_id,
+                                    playful_enabled=bool(device.get("playful_enabled")))
+        if path is None:
+            self._send_no_content()
+            return 204
+        return self._send_wav(200, path)
+
+    def _serve_chime(self, state: HubState) -> int:
+        """Responde com o WAV do chime (204 quando nao ha)."""
+        path = state.greetings.get_chime() if state.greetings is not None else None
+        if path is None:
+            self._send_no_content()
+            return 204
+        self._send_wav(200, path)
+        return 200
+
+    def _prepare_post(self, state: HubState) -> tuple[dict, dict, str] | None:
+        """Le o corpo e autentica; em falha ja responde e devolve ``None``."""
+        body = self._read_json_body()
+        if body is None:
+            return None
+        device = self._authenticate()
+        if device is None:
+            return None
+        return body, device, str(device.get("device_id", "-"))
+
+    def _post_ask(self, state: HubState) -> tuple[int, str]:
+        """Executa ``/v1/ask`` e traduz as excecoes nos codigos do contrato."""
+        prepared = self._prepare_post(state)
+        if prepared is None:
+            return 400, "-"
+        body, device, label = prepared
+
+        try:
+            result = _handle_ask_impl(state, device, body)
+        except ValueError as exc:
+            self._send_error(400, "requisicao invalida", str(exc))
+            return 400, label
+        except (_QueueFull, _TooManyWindows) as exc:
+            self._send_429(exc.retry_after_s)
+            return 429, label
+        except _Conflict as exc:
+            self._send_error(409, "conflito de janela", str(exc))
+            return 409, label
+        except RuntimeError as exc:
+            self._send_error(503, "servico indisponivel", str(exc))
+            return 503, label
+        except Exception:
+            logger.exception("falha inesperada em /v1/ask")
+            self._send_error(500, "erro interno")
+            return 500, label
+
+        self._send_json(200, result)
+        return 200, label
+
+    def _post_forget(self, state: HubState) -> tuple[int, str]:
+        """Executa ``/v1/forget`` e devolve as contagens removidas."""
+        prepared = self._prepare_post(state)
+        if prepared is None:
+            return 400, "-"
+        body, _device, label = prepared
+
+        date_from, date_to = body.get("date_from"), body.get("date_to")
+        target = body.get("device_id")
+        if not isinstance(date_from, str) or not isinstance(date_to, str):
+            self._send_error(400, "requisicao invalida",
+                             "date_from e date_to sao obrigatorios (YYYY-MM-DD)")
+            return 400, label
+        if target is not None and not isinstance(target, str):
+            self._send_error(400, "requisicao invalida", "device_id deve ser string")
+            return 400, label
+
+        try:
+            counts = state.memory.forget(date_from, date_to, target or None)
+        except ValueError as exc:
+            self._send_error(400, "requisicao invalida", str(exc))
+            return 400, label
+        except Exception:
+            logger.exception("falha inesperada em /v1/forget")
+            self._send_error(500, "erro interno")
+            return 500, label
+
+        self._send_json(200, {"ok": True, "counts": counts})
+        return 200, label
+
+
+# ------------------------------- servidor ---------------------------------
+
+
+def serve(state: HubState, host: str = "127.0.0.1", port: int = 8080) -> None:
+    """Sobe o Hub e bloqueia ate SIGTERM/SIGINT.
+
+    Cada pedido roda em sua thread; o shutdown roda em outra porque
+    ``shutdown()`` nao pode ser chamado de dentro do ``serve_forever()``.
+    """
+    HubRequestHandler.hub_state = state
+    server = http.server.ThreadingHTTPServer((host, port), HubRequestHandler)
+    server.daemon_threads = True
+
+    def _shutdown(signum: int, _frame: object) -> None:
+        logger.info("sinal %d recebido; encerrando o Hub", signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
+    except ValueError:
+        # Fora da thread principal (testes, embed) nao ha handlers de sinal;
+        # o shutdown passa a depender de KeyboardInterrupt ou do processo pai.
+        logger.debug("handlers de sinal indisponiveis fora da thread principal")
+
+    logger.info("Hub ouvindo em http://%s:%d", host, port)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        logger.info("interrompido pelo teclado")
+    finally:
+        server.server_close()
+        try:
+            state.memory.close()
+        except Exception:
+            logger.debug("falha ao fechar a memoria", exc_info=True)
+        logger.info("Hub encerrado")
