@@ -44,14 +44,15 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # HTTP puro na rede local. Nao habilite TLS aqui sem antes configurar
 # certificados, o que e' v1.1.
 
-# Wake word: NAO e' configurado aqui. O esp-sr escolhe os modelos de wake word
-# em "Component config -> ESP-SR -> Wake Word Engine", e o nome do simbolo muda
-# entre versoes (CONFIG_SR_WN_WN9_HIESP na 1.x, CONFIG_SR_WN_WN9S_HIESP na 2.x).
-# Como o idf_component.yml aceita ^1.2.0, fixar o simbolo errado aqui seria
-# pior que nao fixar: o build ignoraria em silencio.
-# Acao: `idf.py menuconfig` -> ESP-SR -> habilitar WakeNet9 "Hi ESP".
-# Se nenhum modelo for encontrado, wake_word_init falha com ESP_ERR_NOT_FOUND e
-# o satelite continua funcionando pelo botao BOOT (ver main.c).
+# Wake word: WakeNet9 "Hi ESP".
+# O default do esp-sr 1.9 e' WN9_HILEXIN (palavra em chines). Sem esta linha o
+# satelite so' acorda com uma frase em mandarim. Nome verificado no
+# Kconfig.projbuild do componente, nao por suposicao:
+#   choice SR_WN_MODEL_LOAD -> config SR_WN_WN9_HIESP
+# Os modelos vao empacotados em srmodels.bin e gravados na particao "model"
+# (ver partitions.csv). Sem essa particao, esp_srmodel_init() falha.
+CONFIG_SR_WN_WN9_HIESP=y
+CONFIG_MODEL_IN_FLASH=y
 
 # MultiNet (ASR local) fica desligado na v1: nao e' usado e ocupa flash.
 # Ligue se for testar reconhecimento local sem mandar audio ao Hub.

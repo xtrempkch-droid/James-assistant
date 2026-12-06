@@ -1,11 +1,13 @@
 // Deteccao de wake word via AFE do esp-sr.
 //
-// ATENCAO A QUEM FOR COMPILAR: esta e' a unica parte do firmware que depende de
-// uma API que mudou entre versoes do esp-sr. O codigo abaixo usa a superficie
-// do esp-sr >= 1.2 (create_from_config / feed / fetch_with_delay), que e' a
-// documentada para ESP-IDF 5.1. Se o componente resolveu para uma 1.0.x, o
-// build falha aqui e so' aqui: confira a versao em
-// managed_components/espressif__esp-sr/ antes de procurar erro em outro lugar.
+// Escrito contra a API do esp-sr 1.9.x (a versao que o component manager
+// resolve para IDF 5.1). Nesta versao:
+//   - o handle e' `const esp_afe_sr_iface_t *` (ESP_AFE_SR_HANDLE e' const);
+//   - create_from_config recebe afe_config_t* nao-const;
+//   - o fetch e' `fetch(afe)` sem timeout e BLOQUEIA ate' haver um frame;
+//   - afe_config_t nao tem `audio_format`; o formato vem de pcm_config;
+//   - os modelos vivem numa particao flash rotulada "model".
+// Se o esp-sr for atualizado para 2.x, este e' o unico arquivo a revisar.
 
 #include "wake_word.h"
 #include "audio.h"
@@ -21,18 +23,20 @@
 
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
+// ESP_WN_PREFIX mora aqui, nao em model_path.h.
+#include "esp_wn_models.h"
 #include "model_path.h"
 
 static const char *TAG = "wake";
 
-// 4 KB: a task chama feed/fetch do AFE, que alocam pouco na pilha, mas o
-// esp-sr usa caminhos com VLA internos em algumas configs.
+// 4 KB: feed/fetch do AFE alocam pouco na pilha, mas o esp-sr usa VLA em
+// alguns caminhos internos.
 #define WW_TASK_STACK 4096
 // Prioridade abaixo do I2S (6) e acima da state machine (5): o DMA nao pode
 // esperar, e a deteccao e' o que acorda o sistema.
 #define WW_TASK_PRIO 5
 
-static esp_afe_sr_iface_t *s_afe;
+static const esp_afe_sr_iface_t *s_afe;
 static esp_afe_sr_data_t *s_afe_data;
 static srmodel_list_t *s_models;
 static TaskHandle_t s_task;
@@ -45,12 +49,12 @@ static void detect_task(void *arg)
 {
     (void)arg;
 
-    int16_t *feed = heap_caps_malloc((size_t)s_feed_samples * sizeof(int16_t),
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t feed_bytes = (size_t)s_feed_samples * sizeof(int16_t);
+    int16_t *feed = heap_caps_malloc(feed_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (feed == NULL) {
-        // Sem PSRAM cabe no interno? get_feed_chunksize costuma dar 512
-        // amostras (32 ms), entao 1 KB cai no heap normal sem problema.
-        feed = malloc((size_t)s_feed_samples * sizeof(int16_t));
+        // get_feed_chunksize costuma dar ~512 amostras (32 ms), entao 1 a 2 KB
+        // cabem no heap interno mesmo sem PSRAM.
+        feed = malloc(feed_bytes);
     }
     if (feed == NULL) {
         ESP_LOGE(TAG, "sem memoria para o buffer de feed (%d amostras)", s_feed_samples);
@@ -58,7 +62,6 @@ static void detect_task(void *arg)
         return;
     }
 
-    const size_t feed_bytes = (size_t)s_feed_samples * sizeof(int16_t);
     ESP_LOGI(TAG, "deteccao ativa (bloco de %d amostras)", s_feed_samples);
 
     while (1) {
@@ -84,11 +87,22 @@ static void detect_task(void *arg)
 
         s_afe->feed(s_afe_data, feed);
 
-        // delay 0: nao bloqueia; se nao ha resultado pronto, volta a ler.
-        afe_fetch_result_t *res = s_afe->fetch_with_delay(s_afe_data, 0);
-        if (res != NULL && res->wakeup_state == WAKENET_DETECTED) {
-            ESP_LOGI(TAG, "wake word detectada (indice %d)",
-                     res->wake_word_index);
+        // fetch bloqueia ate' haver um frame processado. Roda nesta task, que
+        // e' dedicada justamente para isso.
+        afe_fetch_result_t *res = s_afe->fetch(s_afe_data);
+        if (res == NULL) {
+            continue;
+        }
+        if (res->ret_value != 0) {
+            ESP_LOGW(TAG, "fetch retornou %d", res->ret_value);
+            continue;
+        }
+
+        // WAKENET_DETECTED = 1 (a palavra foi detectada).
+        // WAKENET_CHANNEL_VERIFIED = -1 (canal confirmado, sem nova deteccao).
+        if (res->wakeup_state == WAKENET_DETECTED) {
+            ESP_LOGI(TAG, "wake word detectada (indice %d, modelo %d)",
+                     res->wake_word_index, res->wakenet_model_index);
             if (s_cb != NULL) {
                 // Roda na task de deteccao: o callback apenas publica evento.
                 s_cb(s_cb_arg);
@@ -107,13 +121,15 @@ esp_err_t wake_word_init(wake_word_cb_t cb, void *user_data)
 
     s_models = esp_srmodel_init("model");
     if (s_models == NULL) {
-        ESP_LOGE(TAG, "esp_srmodel_init falhou: modelos do esp-sr ausentes na flash");
+        // Sem a particao "model" gravada nao ha' wake word. O satelite
+        // continua funcionando pelo botao BOOT.
+        ESP_LOGE(TAG, "esp_srmodel_init falhou: particao 'model' ausente ou vazia");
         return ESP_ERR_NOT_FOUND;
     }
 
     char *wn_name = esp_srmodel_filter(s_models, ESP_WN_PREFIX, NULL);
     if (wn_name == NULL) {
-        ESP_LOGE(TAG, "nenhum modelo WakeNet na particao; confira CONFIG_ESP_SR_MODEL_*");
+        ESP_LOGE(TAG, "nenhum modelo WakeNet na particao; habilite ESP-SR -> Wake Word Engine");
         return ESP_ERR_NOT_FOUND;
     }
     ESP_LOGI(TAG, "modelo de wake word: %s", wn_name);
@@ -123,15 +139,19 @@ esp_err_t wake_word_init(wake_word_cb_t cb, void *user_data)
     afe_config_t cfg = AFE_CONFIG_DEFAULT();
     cfg.wakenet_model_name = wn_name;
     cfg.wakenet_mode = DET_MODE_90;   // 90% de deteccao: bom para "Hi ESP"
-    cfg.audio_format = "MR";          // mono, sem referencia
+
+    // Sem AEC na v1: zero canais de referencia. O default do AFE e' 2 canais
+    // (1 mic + 1 ref) porque assume AEC ligado; manter isso com aec_init=false
+    // faria o feed esperar amostras que nunca chegam.
     cfg.pcm_config.total_ch_num = 1;
     cfg.pcm_config.mic_num = 1;
-    // Sem AEC na v1: zero canais de referencia. Ligar AEC exige um segundo
-    // microfone ou o loopback do proprio playback, que esta fora do escopo.
     cfg.pcm_config.ref_num = 0;
+    cfg.pcm_config.sample_rate = AUDIO_SAMPLE_RATE_IN;
+
     cfg.aec_init = false;
-    cfg.vad_init = false;             // VAD e' feito por energia em main.c
-    cfg.se_init = false;
+    cfg.se_init = false;      // supressao de eco: nao faz sentido sem AEC
+    cfg.vad_init = false;     // VAD e' feito por energia em main.c
+    cfg.wakenet_init = true;
 
     s_afe_data = s_afe->create_from_config(&cfg);
     if (s_afe_data == NULL) {
@@ -211,7 +231,7 @@ esp_err_t wake_word_feed(const int16_t *samples, size_t count)
     size_t offset = 0;
     while (offset + (size_t)s_feed_samples <= count) {
         s_afe->feed(s_afe_data, (int16_t *)(samples + offset));
-        afe_fetch_result_t *res = s_afe->fetch_with_delay(s_afe_data, 0);
+        afe_fetch_result_t *res = s_afe->fetch(s_afe_data);
         if (res != NULL && res->wakeup_state == WAKENET_DETECTED) {
             if (s_cb != NULL) {
                 s_cb(s_cb_arg);

@@ -41,3 +41,14 @@ sessions.db*
 
 # Pipeline de geracao (se existir)
 doc/tools/generation.log
+
+# ESP-IDF (firmware/)
+# build/ tem centenas de MB de objetos e o srmodels.bin de 3.8 MB.
+firmware/*/build/
+# sdkconfig e' gerado a partir de sdkconfig.defaults + menuconfig. Versionar
+# os dois cria conflito a cada build. O default e' a fonte de verdade.
+firmware/*/sdkconfig
+firmware/*/sdkconfig.old
+# managed_components/ e' baixado pelo component manager conforme
+# idf_component.yml. O lock sim, o conteudo nao.
+firmware/*/managed_components/

@@ -1,15 +1,22 @@
 # Partition table do satelite (16 MB de flash).
 # Tab separa os campos, igual aos exemplos do IDF.
 #
+# Tamanhos medidos em build real (ESP-IDF v5.1.4, esp-sr 1.9.5):
+#   app         1,13 MB  -> factory 2 MB deixa 43% de folga para crescimento
+#   srmodels.bin 3,81 MB -> model 5 MB deixa 24% de folga
+#
 # nvs      24 KB  - config do satelite (wifi, hub url, api key, device id)
 # phy_init  4 KB  - calibracao de RF, escrita pelo proprio IDF
-# factory    4 MB - app. Grande porque o esp-sr embute os modelos de wake word
-#                    na flash do app; 4 MB cobre esp-sr + lwip + wifi com folga
+# factory    2 MB - app. Os modelos do esp-sr NAO ficam aqui: eles vao na
+#                   particao "model". O app so' tem codigo + lwip + mbedtls.
 # storage    2 MB - FAT com chime e saudacao em WAV
-# Resto (aproximadamente 9,7 MB) fica livre para OTA na v1.1; hoje nao usado.
+# model      5 MB - modelos do esp-sr empacotados em srmodels.bin. Sem esta
+#                   particao esp_srmodel_init() falha e nao ha' wake word.
+# Resto (aproximadamente 6,7 MB) fica livre para OTA na v1.1; hoje nao usado.
 #
 # Name,   Type, SubType, Offset,   Size
 nvs,      data, nvs,     0x9000,   0x6000
 phy_init, data, phy,     0xf000,   0x1000
-factory,  app,  factory, 0x10000,  4M
-storage,  data, fat,     0x410000, 2M
+factory,  app,  factory, 0x10000,  2M
+storage,  data, fat,     0x210000, 2M
+model,    data, spiffs,  0x410000, 5M

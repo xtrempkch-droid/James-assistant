@@ -1,5 +1,11 @@
 # esp-sr: modelos de wake word (WakeNet9) e o front-end de audio (AFE).
-# A versao 1.2 e' a primeira com AFE estavel para IDF 5.1.
+#
+# O piso e' 1.9.0, nao 1.2.x: wake_word.c usa a API desta serie
+#   - esp_afe_sr_iface_t com fetch(afe) sem timeout
+#   - afe_config_t sem o campo `audio_format`
+#   - handle exportado como const esp_afe_sr_iface_t
+# Com 1.2.x o build falha em wake_word.c. Espiar a versao resolvida:
+#   cat dependencies.lock
 dependencies:
   idf: ">=5.1"
-  espressif/esp-sr: "^1.2.0"
+  espressif/esp-sr: "^1.9.0"

@@ -44,15 +44,47 @@ idf.py set-target esp32s3
 idf.py build
 ```
 
+Validado com **ESP-IDF v5.1.4** e `esp-sr 1.9.5`. O que o build produz:
+
+| Artefato | Tamanho | Vai para |
+|---|---|---|
+| `james-satellite.bin` | 1,13 MB | `factory` (2 MB, 43% livre) |
+| `srmodels.bin` | 3,81 MB | `model` (5 MB) |
+| `bootloader.bin` | 20 KB | `0x0` |
+| `partition-table.bin` | 3 KB | `0x8000` |
+
+Duas armadilhas de ambiente que custam tempo e não são óbvias:
+
+- **Python 3.9 do sistema não serve.** O checador de requirements do IDF chama
+  `importlib.metadata.version('ruamel.yaml')`, e a normalização de nome com
+  ponto só entrou no Python 3.10. No 3.9 isso resulta em
+  `PackageNotFoundError: ruamel.yaml`, mesmo com o pacote instalado. Use
+  Python 3.10+ para o venv do IDF.
+- **Não coloque `esp_sr` no `REQUIRES`** do `main/CMakeLists.txt`. O componente
+  gerenciado se registra como `espressif__esp-sr`, e o IDF já injeta as
+  dependências do `idf_component.yml`. Escrever `esp_sr` ali faz o CMake falhar
+  com `Failed to resolve component 'esp_sr'`.
+
 ## Configuração
 
 Duas etapas, e as duas importam:
 
-**1. Wake word** - `idf.py menuconfig` -> **Component config -> ESP-SR ->
-Wake Word Engine**, habilitar WakeNet9 "Hi ESP". Não há default embutido: os
-modelos ocupam flash e precisam ser escolhidos explicitamente. Se nenhum for
-selecionado, `wake_word_init()` falha com `ESP_ERR_NOT_FOUND` e o satélite
-continua funcionando **só pelo botão BOOT** (o log avisa).
+**1. Wake word** - já vem configurado em `sdkconfig.defaults`
+(`CONFIG_SR_WN_WN9_HIESP=y`). Não precisa mexer no `menuconfig`.
+
+Isso não é conveniência: o **default do esp-sr 1.9 é `CONFIG_SR_WN_WN9_HILEXIN`**,
+uma palavra em mandarim. Sem a linha no `sdkconfig.defaults`, o satélite só
+acordaria com uma frase em chinês. Os modelos são empacotados em
+`build/srmodels/srmodels.bin` (3,8 MB) e gravados na partição `model`.
+
+Para trocar de palavra: `idf.py menuconfig` -> **Component config -> ESP-SR ->
+Wake Word Engine**, e escolha outro WakeNet. Nomes como `JARVIS`, `COMPUTER` e
+`ALEXA` estão disponíveis. Depois, `idf.py erase-flash` + `flash` (a partição
+`model` muda). Palavra inédita exige treinar o modelo.
+
+Se nenhum modelo for selecionado, `wake_word_init()` falha com
+`ESP_ERR_NOT_FOUND` e o satélite continua funcionando **só pelo botão BOOT**
+(o log avisa).
 
 **2. Credenciais** - `idf.py menuconfig` -> **James-assistant satellite**:
 
@@ -83,11 +115,24 @@ Em placas com USB nativo (S3 com dois conectores), a porta pode ser
 
 ## Partições
 
-`partitions.csv` reserva 2 MB de FAT em `data,fat` rotulado `storage`, montada
-em `/storage` por `main/chime.c`. É onde ficam `confirm.wav` e `greeting.wav`,
-buscados do Hub no boot (`GET /v1/chime`, `GET /v1/greeting`) e regravados
-apenas quando o conteúdo muda. Sem essa partição o satélite funciona, mas
-busca o chime na rede a cada boot.
+`partitions.csv` usa os 16 MB do N16R8:
+
+| Partição | Tipo | Tam. | Uso |
+|---|---|---|---|
+| `nvs` | data/nvs | 24 KB | credenciais (config.c) |
+| `phy_init` | data/phy | 4 KB | calibração de RF |
+| `factory` | app | 2 MB | firmware (1,13 MB usados) |
+| `storage` | data/fat | 2 MB | `confirm.wav` e `greeting.wav` |
+| `model` | data/spiffs | 5 MB | `srmodels.bin` (3,81 MB usados) |
+
+`storage` é montada em `/storage` por `main/chime.c`. É onde ficam
+`confirm.wav` e `greeting.wav`, buscados do Hub no boot (`GET /v1/chime`,
+`GET /v1/greeting`) e regravados apenas quando o conteúdo muda. Sem essa
+partição o satélite funciona, mas busca o chime na rede a cada boot.
+
+`model` não é opcional: o esp-sr empacota os modelos e grava nessa partição
+(`esptool_py_flash_to_partition(flash "model" ...)`). Sem ela,
+`esp_srmodel_init("model")` devolve `NULL` e não há wake word nenhuma.
 
 ## Limitações
 
