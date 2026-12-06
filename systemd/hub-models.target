@@ -1,0 +1,38 @@
+# James-assistant -- target que agrupa os llama-server, um por GPU.
+#
+# Boot SEQUENCIAL e' requisito do GDS: subir 4 llama-server ao mesmo tempo
+# faz thrashing de HD mecanico (cada um le um modelo de varios GB).
+#
+# systemd nao tem "After= todas as instancias de um template". A serializacao
+# real precisa de drop-ins por instancia (ver bloco no fim deste arquivo).
+# O After= abaixo faz o TARGET esperar todas -- sem ele, hub.service poderia
+# subir antes de qualquer modelo estar de pe.
+
+[Unit]
+Description=James-assistant Models (llama-server, uma GPU por vez)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target
+Wants=network-online.target
+# A faixa de portas 8081-8083 e' reservada para os modelos (models.json manda).
+# 8084-8089 fica livre para modelos novos sem mexer em admin.service.
+Wants=llama-server@0.service
+Wants=llama-server@1.service
+Wants=llama-server@2.service
+Wants=llama-server@3.service
+After=llama-server@0.service
+After=llama-server@1.service
+After=llama-server@2.service
+After=llama-server@3.service
+
+[Install]
+WantedBy=james-hub.target
+
+# SERIALIZACAO ESTRITA (opcional, um arquivo por instancia):
+#
+#   mkdir -p /etc/systemd/system/llama-server@1.service.d
+#   printf '[Unit]\nAfter=llama-server@0.service\n' \
+#       > /etc/systemd/system/llama-server@1.service.d/after-prev.conf
+#   # idem para @2 (After=@1) e @3 (After=@2)
+#
+# Sem os drop-ins, os modelos sobem em paralelo assim que o target ativa.
+# A ExecCondition do template continua skipando GPUs sem modelo.

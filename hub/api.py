@@ -503,44 +503,48 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _read_json_body(self) -> dict | None:
-        """Le o corpo JSON (limite 10 MB). Em erro, ja responde e devolve None."""
+    def _read_json_body(self) -> tuple[dict | None, int]:
+        """Le o corpo JSON (limite 10 MB).
+
+        Devolve ``(body, 0)`` em sucesso e ``(None, status)`` em erro, ja tendo
+        respondido. O status volta para o caller logar o que de fato foi enviado.
+        """
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         if length < 0:
             self._send_error(400, "Content-Length invalido")
-            return None
+            return None, 400
         if length > MAX_BODY_BYTES:
             # Nao drenar o corpo: 10 MB nao devem ser lidos so para descartar.
             self.close_connection = True
             self._send_error(413, "corpo grande demais",
                              f"limite de {MAX_BODY_BYTES // (1024 * 1024)} MB")
-            return None
+            return None, 413
 
         try:
             raw = self.rfile.read(length) if length else b""
             parsed = json.loads(raw.decode("utf-8") or "{}")
         except OSError as exc:
             self._send_error(400, "falha ao ler o corpo", str(exc))
-            return None
+            return None, 400
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_error(400, "corpo JSON invalido")
-            return None
+            return None, 400
 
         if not isinstance(parsed, dict):
             self._send_error(400, "corpo JSON deve ser um objeto")
-            return None
-        return parsed
+            return None, 400
+        return parsed, 0
 
-    def _authenticate(self) -> dict | None:
-        """Autentica o pedido; em falha ja responde e devolve None."""
+    def _authenticate(self) -> tuple[dict | None, int]:
+        """Autentica o pedido; devolve ``(device, 0)`` ou ``(None, status)``."""
         try:
-            return authenticate(dict(self.headers.items()), self.hub_state.devices)
+            return authenticate(dict(self.headers.items()), self.hub_state.devices), 0
         except AuthError as exc:
             self._send_error(exc.code, exc.message)
-            return None
+            return None, exc.code
 
     # -- roteamento ----------------------------------------------------
 
@@ -653,22 +657,25 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_wav(200, path)
         return 200
 
-    def _prepare_post(self, state: HubState) -> tuple[dict, dict, str] | None:
-        """Le o corpo e autentica; em falha ja responde e devolve ``None``."""
-        body = self._read_json_body()
-        if body is None:
-            return None
-        device = self._authenticate()
-        if device is None:
-            return None
-        return body, device, str(device.get("device_id", "-"))
+    def _prepare_post(self, state: HubState) -> tuple[int, dict | None, dict | None, str]:
+        """Le o corpo e autentica.
+
+        Devolve ``(status, body, device, label)``. ``status`` 0 significa que o
+        pedido seguiu; qualquer outro valor e' o codigo ja respondido ao cliente.
+        """
+        body, error = self._read_json_body()
+        if error:
+            return error, None, None, "-"
+        device, error = self._authenticate()
+        if error:
+            return error, None, None, "-"
+        return 0, body, device, str(device.get("device_id", "-"))
 
     def _post_ask(self, state: HubState) -> tuple[int, str]:
         """Executa ``/v1/ask`` e traduz as excecoes nos codigos do contrato."""
-        prepared = self._prepare_post(state)
-        if prepared is None:
-            return 400, "-"
-        body, device, label = prepared
+        error, body, device, label = self._prepare_post(state)
+        if error or body is None or device is None:
+            return error or 400, label
 
         try:
             result = _handle_ask_impl(state, device, body)
@@ -694,10 +701,9 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _post_forget(self, state: HubState) -> tuple[int, str]:
         """Executa ``/v1/forget`` e devolve as contagens removidas."""
-        prepared = self._prepare_post(state)
-        if prepared is None:
-            return 400, "-"
-        body, _device, label = prepared
+        error, body, _device, label = self._prepare_post(state)
+        if error or body is None:
+            return error or 400, label
 
         date_from, date_to = body.get("date_from"), body.get("date_to")
         target = body.get("device_id")

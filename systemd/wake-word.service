@@ -1,0 +1,64 @@
+# James-assistant -- deteccao de wake word (sherpa-onnx, CPU).
+#
+# Roda em paralelo com o resto: escuta o microfone continuamente e publica um
+# evento em FIFO quando ouve a palavra de ativacao. O Hub consome o FIFO
+# (opcional na v1.0; se ninguem ler, os eventos sao descartados).
+#
+# O binario sherpa-onnx-wake e' responsabilidade do instalador -- a unit nao
+# falha se ele faltar, apenas reinicia ate' o operador instalar.
+
+[Unit]
+Description=James-assistant wake word (sherpa-onnx, CPU)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target hub.service
+Wants=network-online.target
+PartOf=james-hub.target
+
+[Service]
+Type=simple
+User=hub
+Group=hub
+
+# AJUSTAR: CPUAffinity depende do perfil instalado (hub_cores).
+# Deteccao continua custa pouco; compartilha nucleos com o Hub.
+CPUAffinity=2 3
+
+ExecStart=/usr/local/bin/sherpa-onnx-wake \
+    --model /models/wakeword_pt.onnx \
+    --sensitivity 0.6 \
+    --output-pipe /run/wake-word/event.pipe
+
+# FIFO precisa existir antes do exec. RuntimeDirectory cria /run/wake-word
+# com dono hub:hub e o remove no stop.
+RuntimeDirectory=wake-word
+RuntimeDirectoryMode=0750
+
+Restart=on-failure
+RestartSec=5
+# Microfone ocupado por outro processo no boot nao deve virar loop apertado.
+RestartSteps=5
+RestartMaxDelaySec=30
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# O FIFO de eventos e o estado do detector.
+ReadWritePaths=/run/wake-word /var/cache/wake-word
+# Modelo onnx somente-leitura.
+ReadOnlyPaths=/models
+# Sem PrivateDevices aqui de proposito: o detector precisa do device ALSA
+# (/dev/snd) para ler o microfone. Privar devices deixaria o servico sem audio.
+
+[Install]
+WantedBy=james-hub.target

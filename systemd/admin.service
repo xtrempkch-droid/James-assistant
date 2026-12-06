@@ -1,0 +1,68 @@
+# James-assistant -- interface web administrativa (:8090, loopback).
+#
+# Processo SEPARADO do Hub, de proposito:
+#   hub.service   -> /config read-only   (nao escreve config)
+#   admin.service -> /config read-write  (escreve models.json/priorities.json)
+# Juntar os dois obrigaria a dar escrita em /config ao processo que atende
+# devices. A separacao existe para nao pagar esse preco.
+#
+# Custo aceito na v1.0: sem hub_state, /admin/api/metrics e
+# /admin/api/rebuild degradam (hub.admin ja implementa essa degradacao).
+# Rebuild fica via CLI: `python3 -m scripts.rebuild_db`.
+
+[Unit]
+Description=James-assistant Admin (:8090, loopback)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=hub.service
+# Se o Hub cair, o painel nao tem o que administrar por HTTP, mas continua
+# oferecendo os editores -- por isso Wants e nao Requires.
+Wants=hub.service
+PartOf=james-hub.target
+
+[Service]
+Type=simple
+User=hub
+Group=hub
+
+# AJUSTAR: CPUAffinity depende do perfil instalado (system_cores).
+# gpu-simples: system_cores = [0, 1].
+CPUAffinity=0 1
+
+# Loopback apenas. Acesso externo e' via tunel SSH ou proxy reverso com TLS
+# (v1.1). Editar listen_host em admin.json para um IP publico faz o admin
+# recusar o boot (hub.admin valida RFC1918/loopback).
+ExecStart=/usr/bin/python3 -m scripts.run_admin --host 127.0.0.1 --port 8090
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Unico servico com escrita em /config. E' o ponto da separacao.
+ReadWritePaths=/config /memoria /var/lib/hub
+# O segredo HMAC do cookie de sessao nunca e' escrito pelo servico em operacao
+# normal -- so' lido. Se /etc/hub nao existir, o admin recusa subir com
+# mensagem clara em vez de gerar segredo em diretorio sensivel.
+ReadOnlyPaths=/etc/hub /usr/share/james-assistant/schemas
+
+# `python3 -m scripts.run_admin` exige o repo no sys.path.
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant
+
+[Install]
+WantedBy=james-hub.target

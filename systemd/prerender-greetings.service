@@ -1,0 +1,67 @@
+# James-assistant -- pre-renderiza as ~30 saudacoes e o chime em WAV.
+#
+# Oneshot, roda uma vez por boot, depois que o Kokoro estiver ouvindo.
+# O script ja trata "Kokoro fora do ar" como WARNING e sai 0 usando o cache
+# existente -- esta unit NAO bloqueia o boot por causa de saudacao.
+#
+# Idempotente: o manifest guarda sha256(texto|voz|velocidade) por id, entao
+# rodar de novo so' sintetiza o que mudou.
+
+[Unit]
+Description=James-assistant prerender de saudacoes (Kokoro -> WAV)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target kokoro.service
+Wants=network-online.target
+# Wants= e nao Requires=: com Requires=, um Kokoro quebrado cancelaria esta
+# unit inteira -- inclusive a copia do cache existente para o tmpfs, que e'
+# justamente o que mantem as saudacoes funcionando depois de um reboot. O
+# script trata TTS fora do ar como WARNING e ainda repovoa o tmpfs.
+Wants=kokoro.service
+# O Hub espera este oneshot terminar (After= em hub.service).
+Before=hub.service
+PartOf=james-hub.target
+
+[Service]
+Type=oneshot
+User=hub
+Group=hub
+
+# AJUSTAR: CPUAffinity depende do perfil instalado (hub_cores).
+# Sintese de WAV e' barata; roda nos nucleos do Hub para nao competir com o TTS.
+CPUAffinity=2 3
+
+# Caminhos default do contrato:
+#   --config doc/config/greetings.yaml
+#   --persistent-dir /var/cache/greetings
+#   --tmpfs-dir /tmp/greetings
+#   --kokoro-url http://127.0.0.1:8880/v1/synthesize
+ExecStart=/usr/bin/python3 -m scripts.prerender_greetings
+
+# 30 saudacoes; 180 s cobre Kokoro lento em CPU sem travar o boot para sempre.
+TimeoutStartSec=180
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Cache definitivo, copia em tmpfs e o chime (que pode ser sintetizado aqui).
+ReadWritePaths=/var/cache/greetings /tmp/greetings /var/cache/chime
+# greetings.yaml e' read-only; o script nunca escreve nele.
+ReadOnlyPaths=/config /opt/james-assistant
+
+# O script roda a partir do repositorio: `python3 -m scripts.prerender_greetings`
+# so' resolve com o repo no sys.path.
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant
+
+[Install]
+WantedBy=james-hub.target

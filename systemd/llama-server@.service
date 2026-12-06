@@ -1,0 +1,73 @@
+# James-assistant -- template de llama-server, uma instancia por GPU.
+#
+#   systemctl start llama-server@0.service   # GPU 0
+#   systemctl start llama-server@1.service   # GPU 1
+#
+# %i e' o indice da GPU (0..3). A porta vem de /config/models.json pelo
+# scripts.run_llama -- a unit nao sabe nem se importa qual porta e'.
+
+[Unit]
+Description=James-assistant llama-server (GPU %i)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target
+Wants=network-online.target
+PartOf=james-hub.target
+# A serializacao entre instancias e' feita em hub-models.target (drop-ins).
+# Iniciar uma instancia sozinha com `systemctl start llama-server@1` nao
+# espera a @0 -- e' intencional, para debug.
+
+[Service]
+Type=simple
+User=hub
+Group=hub
+
+# Pina o processo numa GPU so'. O projeto roda em AMD (ROCm), mas o mesmo
+# runtime e' configurado por CUDA_VISIBLE_DEVICES nas builds HIP do llama.cpp;
+# exportar os dois e' inocuo em qualquer uma das duas.
+Environment=CUDA_VISIBLE_DEVICES=%i
+Environment=HIP_VISIBLE_DEVICES=%i
+
+# ExecCondition: skip limpo se a GPU %i nao tem modelo no registry.
+# Perfil de 1 GPU -> @1, @2, @3 sao skipped (nao failed), e o target fica OK.
+# Exit 1 = skip; qualquer outro erro (>=255) contaria como falha, por isso a
+# checagem e' toda em Python com sys.exit(1) explicito.
+# Comandos em uma linha so': systemd nao aceita continuacao dentro de -c.
+ExecCondition=/usr/bin/python3 -c "import json,os,sys; g='%i'; p='/config/models.json'; m=json.load(open(p)) if os.path.exists(p) else {}; sys.exit(0 if g.isdigit() and any(str(x.get('gpu'))==g for x in m.get('models') or []) else 1)"
+
+# run_llama faz os.execvp(): o PID que o systemd acompanha e' o do
+# llama-server, sem processo pai intermediario (sinal e cgroup corretos).
+ExecStart=/usr/bin/python3 -m scripts.run_llama --gpu %i
+
+# Carregar um GGUF de 4-8 GB do disco leva dezenas de segundos em HD mecanico.
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=30
+# SIGTERM no llama-server: ele descarrega a VRAM antes de sair.
+KillSignal=SIGTERM
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Modelos sao read-only: o servico le o GGUF e nunca escreve.
+ReadOnlyPaths=/models /config
+# KV cache e estado de runtime.
+ReadWritePaths=/var/cache/llama /run/llama
+
+# `python3 -m scripts.run_llama` exige o repo no sys.path.
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant
+
+[Install]
+WantedBy=james-hub.target

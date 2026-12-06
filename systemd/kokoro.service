@@ -1,0 +1,64 @@
+# James-assistant -- Kokoro-82M TTS na CPU.
+#
+# Independente das GPUs: TTS nunca disputa VRAM com llama-server (GDS secao 11).
+# Sobe em paralelo com hub-models.target; prerender-greetings.service espera
+# este servico ficar de pe antes de sintetizar.
+#
+# Nao e' um processo Python do repositorio: o binario e' responsabilidade do
+# instalador. A unit nao falha se ele faltar -- o Hub degrada para "sem
+# saudacao falada" (hub.api devolve 204).
+
+[Unit]
+Description=James-assistant Kokoro TTS (:8880, CPU)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target
+Wants=network-online.target
+# Se o operador parar o Hub inteiro, o TTS vai junto.
+PartOf=james-hub.target
+
+[Service]
+Type=simple
+User=hub
+Group=hub
+
+# AJUSTAR: CPUAffinity depende do perfil instalado (tts_cores).
+# gpu-simples: tts_cores = [4, 5]. cpu-only: tts_cores = [2, 3].
+# Confira /config/profiles/<perfil>.json antes de instalar.
+CPUAffinity=4 5
+
+# Loopback apenas: nada fora da maquina fala com o TTS direto. O Hub e' a
+# unica porta de entrada (GDS secao 5).
+ExecStart=/usr/local/bin/kokoro-server --host 127.0.0.1 --port 8880
+
+Restart=on-failure
+RestartSec=5
+# Carregar um modelo de 82M em CPU leva segundos; 60 s e' folga confortavel.
+TimeoutStartSec=60
+TimeoutStopSec=10
+
+# --- hardening -----------------------------------------------------------
+# Sem setuid/setgid/file caps: o processo nao consegue elevar privilegio.
+NoNewPrivileges=yes
+# /usr, /boot, /etc read-only; so' os caminhos abaixo sao gravaveis.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# TTS fala HTTP em loopback e Unix socket; nada de raw sockets nem netlink.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Cache de vozes e WAVs gerados em runtime.
+ReadWritePaths=/var/cache/kokoro
+# Modelos do Kokoro sao read-only para o servico.
+ReadOnlyPaths=/models
+
+[Install]
+WantedBy=james-hub.target

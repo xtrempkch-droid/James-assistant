@@ -1,0 +1,35 @@
+# James-assistant -- alvo principal. `systemctl start james-hub.target` sobe
+# tudo: modelos, TTS, saudacoes, wake word, API e admin.
+#
+# Ordem de boot (GDS secao 14):
+#   network-online -> hub-models (sequencial) -> kokoro -> prerender
+#                  -> hub -> admin
+#                  -> wake-word (paralelo, depois de hub)
+
+[Unit]
+Description=James-assistant Hub (API + Admin + Models + TTS + Wake Word)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target
+Wants=network-online.target
+
+# Tudo o que o hub precisa. Wants= (nao Requires=) para que uma peca
+# opcional quebrada nao derrube o conjunto inteiro.
+Wants=hub-models.target
+Wants=kokoro.service
+Wants=prerender-greetings.service
+Wants=wake-word.service
+Wants=hub.service
+Wants=admin.service
+
+# O target so' fica "active" depois que as unidades acima ativaram.
+# A ordenacao entre elas mora nos After= de cada unit -- aqui so' reflectimos
+# a cadeia para o target nao ser considerado pronto antes da hora.
+After=hub-models.target
+After=kokoro.service
+After=prerender-greetings.service
+After=hub.service
+After=admin.service
+After=wake-word.service
+
+[Install]
+WantedBy=multi-user.target
