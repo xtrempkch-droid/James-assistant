@@ -251,7 +251,7 @@ def _print_summary(
 
     print(f"Profile: {profile.get('name')}")
     print(
-        f"CPUs: {os.cpu_count() or 0} nucleos, partição "
+        f"CPUs: {os.cpu_count() or 0} nucleos, particao "
         f"system={cpu.get('system_cores')}, hub={cpu.get('hub_cores')}, "
         f"tts={cpu.get('tts_cores')}"
     )

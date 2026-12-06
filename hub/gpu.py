@@ -3,7 +3,7 @@
 Todo o trabalho e feito por ``subprocess`` (``llama-cli``, ``nvidia-smi``,
 ``rocm-smi``, ``xpu-smi``) e por leitura de ``/sys/class/drm``. Nenhuma excecao
 de deteccao escapa: falha de um metodo apenas gera ``WARNING`` e o proximo e
-tentado. Usado no boot para calcular o context budget (GDS §6).
+tentado. Usado no boot para calcular o context budget (GDS secao 6).
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _run(command: list[str]) -> str | None:
     """Executa ``command`` com timeout curto e devolve o stdout ou ``None``.
 
     ``FileNotFoundError``, ``TimeoutExpired``, ``CalledProcessError`` e demais
-    ``OSError`` sao registrados em ``WARNING`` e convertidos em ``None`` — nunca
+    ``OSError`` sao registrados em ``WARNING`` e convertidos em ``None``; nunca
     propagados, porque a deteccao precisa continuar para o proximo metodo.
     """
     try:

@@ -1,4 +1,4 @@
-"""Calculo de context budget no boot (GDS §6).
+"""Calculo de context budget no boot (GDS secao 6).
 
 Le o header GGUF do modelo, deriva os parametros de KV cache e aplica a Regra
 de Ouro de VRAM: o modelo pode ocupar no maximo 70% da placa, e o orcamento
@@ -313,8 +313,8 @@ def compute_for_model(
 ) -> dict:
     """Calcula o budget de um modelo na GPU ``gpu_index``.
 
-    Orquestra ``detect_gpus`` → ``read_gguf_header`` → ``compute_bytes_per_token``
-    → ``compute_budget``. Nunca lanca: qualquer falha (GPU ausente, APU, header
+    Orquestra ``detect_gpus`` -> ``read_gguf_header`` -> ``compute_bytes_per_token``
+    -> ``compute_budget``. Nunca lanca: qualquer falha (GPU ausente, APU, header
     ilegivel) vira um dict com ``feasible: False`` e um ``WARNING`` de uma linha
     no log (o traceback fica em ``DEBUG``).
 
