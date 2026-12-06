@@ -413,7 +413,7 @@ Custo mascarado por chime + saudação. Latência total estimada: 1,5 → 2,3 s.
 - Autenticação **separada** das API Keys de device.
 - Login usuário/senha + cookie de sessão (HMAC assinado, chave em `/etc/hub/secret`).
 - **Não privilegiada.** Edita `models.json`, prioridades e configs. **Não** troca perfil de hardware (isso exige reboot).
-- Escuta em `localhost:8080` (ou IP local com login).
+- Escuta em `localhost:8090` (ou IP local com login). A `:8080` é do Hub e a `:8081-8083` é a faixa dos `llama-server` em `models.json`.
 
 ### Hub não é root
 

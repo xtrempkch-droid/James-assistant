@@ -43,7 +43,9 @@ COOKIE_PATH = "/admin"
 PBKDF2_PREFIX = "pbkdf2_sha256"
 DEFAULT_SESSION_TTL_S = 3600
 DEFAULT_LISTEN_HOST = "127.0.0.1"
-DEFAULT_LISTEN_PORT = 8081
+# 8080 e do hub.api e 8081-8083 sao as portas dos modelos em models.json;
+# o painel fica acima da faixa reservada para nao colidir com um llama-server.
+DEFAULT_LISTEN_PORT = 8090
 MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_S = 60.0
 MAX_BODY_BYTES = 1024 * 1024
