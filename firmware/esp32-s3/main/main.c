@@ -626,6 +626,41 @@ static void state_task(void *arg)
     }
 }
 
+// Inicializa a particao NVS. config_init() so' abre o namespace: sem esta
+// chamada, nvs_open() falha com ESP_ERR_NVS_NOT_INITIALIZED numa placa virgem.
+//
+// ESP_ERR_NVS_NO_FREE_PAGES e ESP_ERR_NVS_NEW_VERSION_FOUND vem daqui, nao do
+// nvs_open(): acontecem em flash virgem ou apos downgrade de versao do IDF.
+// Apagar e reinicializar no mesmo boot evita um reboot extra no campo.
+static esp_err_t init_nvs(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS precisa ser apagada (%s); apagando e recriando",
+                 esp_err_to_name(err));
+        esp_err_t e2 = nvs_flash_erase();
+        if (e2 != ESP_OK) {
+            ESP_LOGE(TAG, "nvs_flash_erase: %s", esp_err_to_name(e2));
+            return e2;
+        }
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+// Falha fatal: pisca o LED e para. Sem mensagem propria porque o motivo ja'
+// foi logado com ESP_LOGE no ponto de chamada, com o nome do subsistema.
+static void halt_blink(void)
+{
+    led_set(LED_BLINK_ERROR);
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 void app_main(void)
 {
     char missing[128];
@@ -633,16 +668,22 @@ void app_main(void)
     ESP_LOGI(TAG, "James-assistant satellite, device_id a definir");
     led_set(LED_SOLID);
 
-    // NVS pode estar corrompida depois de um erase interrompido. Uma unica
-    // tentativa de erase e' melhor que um boot loop silencioso.
-    esp_err_t err = config_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "NVS precisa ser apagada (%s); apagando e reiniciando",
-                 esp_err_to_name(err));
-        nvs_flash_erase();
-        esp_restart();
-    } else if (err != ESP_OK) {
-        ESP_LOGE(TAG, "NVS: %s", esp_err_to_name(err));
+    // A task do LED vem primeiro de proposito: os caminhos fatais abaixo
+    // sinalizam o erro pelo LED e travam. Criada no fim, o LED ficaria apagado
+    // exatamente quando o operador mais precisa dele.
+    if (xTaskCreate(led_task, "led", 2048, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "nao consegui criar a task do LED; seguindo sem LED");
+    }
+
+    esp_err_t err = init_nvs();
+    if (err != ESP_OK) {
+        // Sem NVS nao ha' configuracao: nao adianta seguir.
+        halt_blink();
+    }
+
+    err = config_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "config_init: %s", esp_err_to_name(err));
     }
 
     err = config_load(&s_cfg);
@@ -655,10 +696,7 @@ void app_main(void)
         ESP_LOGE(TAG, "configuracao incompleta: %s", missing);
         ESP_LOGE(TAG, "rode 'idf.py menuconfig' ou grave a NVS e reinicie");
         // Falha fatal de proposito: sem api_key o satelite so' produz 401.
-        led_set(LED_BLINK_ERROR);
-        for (;;) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+        halt_blink();
     }
 
     ESP_LOGI(TAG, "device_id: %s, Hub: %s", s_cfg.device_id, s_cfg.hub_url);
@@ -688,18 +726,12 @@ void app_main(void)
         ESP_LOGE(TAG, "PSRAM insuficiente: %u bytes para %d s de audio",
                  AUDIO_MAX_CAPTURE_BYTES, AUDIO_MAX_CAPTURE_SECONDS);
         ESP_LOGE(TAG, "confira CONFIG_SPIRAM e o modulo (N16R8), nao N16R2");
-        led_set(LED_BLINK_ERROR);
-        for (;;) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+        halt_blink();
     }
 
     if (audio_init() != ESP_OK) {
         ESP_LOGE(TAG, "audio_init falhou");
-        led_set(LED_BLINK_ERROR);
-        for (;;) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+        halt_blink();
     }
 
     // Cache e' opcional: sem particao FAT o satelite busca no Hub a cada boot.
@@ -712,10 +744,7 @@ void app_main(void)
     if (james_http_init(s_cfg.hub_url, s_cfg.api_key,
                         CONFIG_JAMES_HUB_TIMEOUT_S) != ESP_OK) {
         ESP_LOGE(TAG, "configuracao HTTP invalida (hub_url/api_key)");
-        led_set(LED_BLINK_ERROR);
-        for (;;) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+        halt_blink();
     }
 
     // Wake word e' opcional: sem modelo o botao ainda abre o turno.
@@ -726,8 +755,6 @@ void app_main(void)
     }
 
     button_init();
-
-    xTaskCreate(led_task, "led", 2048, NULL, 2, NULL);
 
     // Prioridade 5, pilha 8 KB: a task chama HTTP (mbedtls base64 aloca na
     // pilha) e faz o parse de cJSON, ambos com uso nao trivial.
