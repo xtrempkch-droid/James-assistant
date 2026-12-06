@@ -272,9 +272,14 @@ def _sync_tmpfs(persistent_dir: Path, tmpfs_dir: Path, *, dry_run: bool) -> int:
     return copied
 
 
-def _ensure_chime(config: dict, *, url: str, voice: str, speed: float,
-                  timeout: int, dry_run: bool, allow_synthesis: bool) -> str:
-    """Garante o chime; devolve ``ok``/``synthesized``/``missing``/``disabled``."""
+def _ensure_chime(config: dict, *, url: str, voice: str, speed: float, timeout: int,
+                  mode: str, allow_synthesis: bool) -> str:
+    """Confere (e talvez sintetize) o chime.
+
+    ``mode`` e ``normal``, ``verify`` ou ``dry-run``. Devolve ``ok``,
+    ``synthesized``, ``would-synthesize``, ``missing`` ou ``disabled``. Chime
+    ausente nunca e erro: o GDS manda avisar e seguir.
+    """
     chime = config.get("chime") if isinstance(config.get("chime"), dict) else {}
     if not chime.get("enabled", True):
         logger.info("chime desabilitado no config; pulando")
@@ -292,11 +297,13 @@ def _ensure_chime(config: dict, *, url: str, voice: str, speed: float,
         logger.warning("chime ausente em %s e sem 'text'; o instalador deve prover",
                        chime_path)
         return "missing"
-    if dry_run:
+    if mode == "dry-run":
         logger.info("[dry-run] sintetizaria o chime em %s", chime_path)
-        return "synthesized"
+        return "would-synthesize"
     if not allow_synthesis:
-        logger.warning("chime ausente em %s; --verify nao sintetiza", chime_path)
+        logger.warning("chime ausente em %s; %s", chime_path,
+                       "sintese desabilitada" if mode == "verify"
+                       else "Kokoro indisponivel")
         return "missing"
 
     try:
@@ -411,20 +418,25 @@ def _run(args: argparse.Namespace) -> int:
 
     _prepare_dirs(persistent_dir, tmpfs_dir, dry_run=args.dry_run)
     manifest = _load_manifest(persistent_dir / MANIFEST_NAME, voice, speed)
+    base = {"persistent_dir": str(persistent_dir), "tmpfs_dir": str(tmpfs_dir)}
+    chime_kwargs = {"url": args.kokoro_url, "voice": voice, "speed": speed,
+                    "timeout": args.timeout}
 
     if args.verify:
         _, misses = _process(pairs, manifest, persistent_dir=persistent_dir, url="",
                              voice=voice, speed=speed, timeout=args.timeout,
                              force=False, dry_run=False, online=False, verify_only=True)
+        chime_status = _ensure_chime(config, mode="verify", allow_synthesis=False,
+                                     **chime_kwargs)
         _emit({"total": len(pairs), "cache_hit": len(pairs) - len(misses),
                "synthesized": 0, "failed": 0, "misses": len(misses),
-               "chime": "nao verificado", "persistent_dir": str(persistent_dir),
-               "tmpfs_dir": str(tmpfs_dir),
+               "chime": chime_status, **base,
                "total_time_s": round(time.monotonic() - started, 3)})
         if misses:
-            raise _Fatal(EXIT_BLOCKED, f"--verify: {len(misses)} cache miss(es): "
-                                       f"{', '.join(misses)}")
-        logger.info("--verify: cache integro")
+            logger.error("--verify: %d cache miss(es): %s", len(misses),
+                         ", ".join(misses))
+            return EXIT_BLOCKED
+        logger.info("--verify: cache integro (%d entradas)", len(pairs))
         return EXIT_OK
 
     online = True
@@ -447,23 +459,13 @@ def _run(args: argparse.Namespace) -> int:
             raise _Fatal(EXIT_BLOCKED, f"nao foi possivel gravar o manifest: {exc}")
 
     copied = _sync_tmpfs(persistent_dir, tmpfs_dir, dry_run=args.dry_run)
-    chime_status = _ensure_chime(config, url=args.kokoro_url, voice=voice,
-                                 speed=speed, timeout=args.timeout,
-                                 dry_run=args.dry_run, allow_synthesis=online)
-    if args.dry_run and chime_status == "synthesized":
-        chime_status = "would-synthesize"
+    chime_status = _ensure_chime(config, mode="dry-run" if args.dry_run else "normal",
+                                 allow_synthesis=online, **chime_kwargs)
 
-    _emit({
-        "total": counts["total"],
-        "cache_hit": counts["cache_hit"],
-        "synthesized": counts["synthesized"],
-        "failed": counts["failed"],
-        "copied_to_tmpfs": copied,
-        "chime": chime_status,
-        "persistent_dir": str(persistent_dir),
-        "tmpfs_dir": str(tmpfs_dir),
-        "total_time_s": round(time.monotonic() - started, 3),
-    })
+    _emit({"total": counts["total"], "cache_hit": counts["cache_hit"],
+           "synthesized": counts["synthesized"], "failed": counts["failed"],
+           "copied_to_tmpfs": copied, "chime": chime_status, **base,
+           "total_time_s": round(time.monotonic() - started, 3)})
     if counts["failed"]:
         logger.warning("%d saudacao(oes) nao sintetizadas; o Hub segue com o cache",
                        counts["failed"])
