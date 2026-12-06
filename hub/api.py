@@ -281,8 +281,12 @@ def _validate_ask_body(body: dict) -> dict:
         raise ValueError("include_memory deve ser booleano")
 
     response_mode = body.get("response_mode", "text")
+    # GDS secao 5 chama de "audio_stream", o codigo historicamente de "audio".
+    # Aceitar os dois evita firmware escrito contra o GDS tomar 400.
+    if response_mode == "audio_stream":
+        response_mode = "audio"
     if response_mode not in ("text", "audio"):
-        raise ValueError("response_mode deve ser 'text' ou 'audio'")
+        raise ValueError("response_mode deve ser 'audio_stream', 'audio' ou 'text'")
 
     ttl = body.get("window_ttl_s", 60)
     if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
