@@ -141,8 +141,9 @@ jobs:
               ;;
             alpine)
               # Sem apk aqui: o rootfs Alpine vem do minirootfs oficial,
-              # extraido e usado em chroot.
-              pkgs="curl $common $boot"
+              # extraido e usado em chroot. parted cria a tabela de particoes
+              # do disco cru; e2fsprogs traz mkfs.ext4.
+              pkgs="curl parted e2fsprogs $common $boot"
               ;;
             *)
               echo "base desconhecida: $BASE" >&2

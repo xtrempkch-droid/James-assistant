@@ -84,7 +84,10 @@ WORK_CREATED=0
 # logging e erro
 # ---------------------------------------------------------------------------
 
-log()  { printf '%s [INFO]  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+# Todo diagnostico vai para stderr. stdout e' reservado para o valor que o
+# chamador captura (ex.: `loop=$(attach_loop ...)`); log em stdout contaminaria
+# a variavel com as linhas de [INFO].
+log()  { printf '%s [INFO]  %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 warn() { printf '%s [WARN]  %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 err()  { printf '%s [ERROR] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die()  { err "$*"; exit 1; }
@@ -347,7 +350,8 @@ check_tools() {
     case "$BASE" in
         debian)  local need="$common lb debootstrap grub-mkrescue" ;;
         ubuntu)  local need="$common debootstrap grub-mkrescue mkfs.vfat" ;;
-        alpine)  local need="$common curl grub-mkrescue mkfs.vfat mkfs.ext4 extlinux dd" ;;
+        # parted: tabela de particoes do disco cru. extlinux: boot BIOS.
+        alpine)  local need="$common curl grub-mkrescue mkfs.vfat mkfs.ext4 extlinux parted dd" ;;
     esac
 
     for c in $need; do
@@ -516,20 +520,29 @@ chroot_exec() {
     fi
 
     local cmd="$*"
-    log "chroot [$rootfs]: $cmd"
+
+    # O minirootfs do Alpine NAO traz bash: ele e' instalado pelo proprio
+    # `apk add`. Por isso o shell do chroot e' escolhido por presenca, nao
+    # fixo. Os comandos passados aqui sao POSIX, entao sh (busybox) serve.
+    local shell="/bin/sh"
+    if [ -x "$rootfs/bin/bash" ]; then
+        shell="/bin/bash"
+    fi
+
+    log "chroot [$rootfs] ($shell): $cmd"
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] chroot %s %s\n' "$rootfs" "$cmd"
+        printf '[dry-run] chroot %s %s -c %q\n' "$rootfs" "$shell" "$cmd"
     else
         if [ -n "$SUDO" ]; then
             sudo chroot "$rootfs" /usr/bin/env -i \
                 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 HOME=/root TERM=dumb DEBIAN_FRONTEND=noninteractive \
-                bash -lc "$cmd"
+                "$shell" -c "$cmd"
         else
             chroot "$rootfs" /usr/bin/env -i \
                 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 HOME=/root TERM=dumb DEBIAN_FRONTEND=noninteractive \
-                bash -lc "$cmd"
+                "$shell" -c "$cmd"
         fi
     fi
 
@@ -554,6 +567,94 @@ run_install_in_chroot() {
 
     chroot_exec "$rootfs" \
         "cd /opt/james-assistant && bash ./install.sh --non-interactive --profile ${PROFILE}${extra}"
+}
+
+# Anexa um arquivo a um loop device e garante que os nos de particao existam.
+#
+# `losetup --partscan` depende de udev para criar /dev/loopNpM. Em container
+# sem udev (CI, chroot, imagem minima) o kernel registra as particoes em
+# /sys/class/block/ mas nenhum no' aparece, e o mount falha com "No such file
+# or directory". Aqui o scan e' feito com partx e, se o no' nao surgir em
+# alguns segundos, ele e' criado com mknod a partir do major:minor do /sys.
+#
+# Devolve o caminho do loop device em stdout.
+attach_loop() {
+    local image="$1" parts="$2"
+    local loop
+
+    loop=$(as_root losetup --find --show "$image") || true
+    # Checagem explicita: um `set -e` nao aborta de forma confiavel quando a
+    # falha acontece dentro de `var=$(funcao)` (o subshell da substituicao tem
+    # tratamento proprio). Sem isto, o script seguia com $loop vazio e so'
+    # falhava adiante, com mensagem enganosa sobre particao inexistente.
+    if [ -z "$loop" ] || [ ! -b "$loop" ]; then
+        die "nao consegui anexar $image a um loop device: sem loop livre. Libere com 'losetup -d <dev>' (veja 'losetup -a')."
+    fi
+    # NAO registrar em CLEANUP_LOOPS aqui: esta funcao e' chamada dentro de
+    # `loop=$(attach_loop ...)`, ou seja, num subshell, e o array do pai nao
+    # seria alterado. Quem chama registra (ver build_alpine).
+
+    # partx faz o kernel reler a tabela. Sem udev ele nao emite nada e pode
+    # retornar != 0; por isso o `|| true`.
+    as_root partx -a "$loop" >/dev/null 2>&1 || true
+
+    local dev sysdev want_maj want_min have_i i
+    for (( i=1; i<=parts; i++ )); do
+        dev="${loop}p${i}"
+        sysdev="/sys/class/block/$(basename "$dev")/dev"
+
+        # Espera ate' 5 s pelo registro no /sys (o udev costuma levar < 1 s).
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ -e "$sysdev" ] && break
+            sleep 0.5
+        done
+        [ -e "$sysdev" ] || die "particao $i do loop $loop nao apareceu no /sys"
+
+        local majmin
+        majmin=$(cat "$sysdev")
+        want_maj=${majmin%:*}
+        want_min=${majmin#*:}
+
+        # Um no' que JA' existe pode ser obsoleto: em kernel compartilhado
+        # (container privilegiado, runner reutilizado) o loop anterior deixou
+        # /dev/loopNpM apontando para major:minor de outro dispositivo, e o
+        # mount pega o disco errado. Compara com o /sys e recria se divergir.
+        if [ -b "$dev" ]; then
+            have_i=$(printf '%d:%d' "0x$(stat -c %t "$dev")" "0x$(stat -c %T "$dev")")
+            if [ "$have_i" = "$want_maj:$want_min" ]; then
+                continue
+            fi
+            warn "no' obsoleto em $dev ($have_i, esperado $want_maj:$want_min); recriando"
+            as_root rm -f "$dev"
+        fi
+
+        as_root mknod "$dev" b "$want_maj" "$want_min"
+        log "no' de particao criado: $dev ($want_maj:$want_min)"
+    done
+
+    printf '%s' "$loop"
+}
+
+# Despeja o estado dos dispositivos da imagem. Chamado quando a copia do
+# rootfs falha: "No space left on device" nao diz em qual particao, e num
+# disco com ESP + raiz a diferenca importa.
+diagnose_image_disks() {
+    local loop="$1" esp="$2" root="$3"
+    {
+        echo "--- diagnostico da imagem ---"
+        echo "loop: $loop"
+        mount | grep -F "$loop" || echo "  (nenhum mount de $loop)"
+        df -h "$esp" "$root" 2>/dev/null | sed 's/^/  /'
+        local p
+        for p in "${loop}p1" "${loop}p2"; do
+            [ -e "$p" ] || continue
+            printf '  %s: %s bytes, node=%s\n' "$p" \
+                "$(blockdev --getsize64 "$p" 2>/dev/null || echo '?')" \
+                "$(stat -c '%t:%T (hex)' "$p" 2>/dev/null || echo '?')"
+            printf '    /sys: %s\n' "$(cat "/sys/class/block/$(basename "$p")/dev" 2>/dev/null || echo ausente)"
+        done
+        echo "-----------------------------"
+    } >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -683,7 +784,7 @@ build_debian() {
         --binary-image iso-hybrid
         --debian-installer live
         --archive-areas "main contrib non-free-firmware"
-        --bootappend-live "boot=live components quiet splash"
+        --bootappend-live "boot=live components quiet splash console=tty0 console=ttyS0,115200n8"
         --apt-indices false
         --apt-recommends false
         --memtest none
@@ -829,7 +930,7 @@ set timeout=3
 set gfxpayload=text
 
 menuentry "James-assistant (${PROFILE})" {
-    linux  /live/vmlinuz boot=live components quiet noswap console=tty0
+    linux  /live/vmlinuz boot=live components quiet noswap console=tty0 console=ttyS0,115200n8
     initrd /live/initrd.img
 }
 
@@ -896,9 +997,12 @@ build_alpine() {
     # gcompat: camada que traduz chamadas glibc para musl. Resolve boa parte
     # dos binarios pre-compilados; nao resolve todos.
     chroot_exec "$rootfs" "apk update"
+    # syslinux: fornece extlinux (boot BIOS) e o mbr.bin. Sem ele a imagem
+    # so' inicia por UEFI, o que deixa de fora maquinas antigas.
     chroot_exec "$rootfs" "apk add --no-cache \
         alpine-base bash ca-certificates curl gcompat linux-lts \
-        openssh-server openrc python3 py3-pip rsync sqlite sudo tzdata util-linux"
+        openssh-server openrc python3 py3-pip rsync sqlite sudo syslinux \
+        tzdata util-linux"
 
     # Fallback documentado: se gcompat nao bastar, o operador precisa do
     # pacote glibc da comunidade. Nao instalamos por padrao porque ele
@@ -908,7 +1012,26 @@ build_alpine() {
     stage_repo "$rootfs/opt/james-assistant"
     stage_model "$rootfs"
 
-    # Habilita servicos no openrc (equivalente ao systemctl enable).
+    # Configuracao de rede por DHCP. Sem /etc/network/interfaces o servico
+    # `networking` do openrc falha com "ifquery: could not parse" e a placa
+    # nunca sobe: a imagem inicia, mas sem SSH e sem Hub, o que a torna
+    # inutil para instalacao em massa.
+    chroot_exec "$rootfs" "printf 'auto lo\\niface lo inet loopback\\n\\nauto eth0\\niface eth0 inet dhcp\\n' > /etc/network/interfaces"
+
+    # Servicos de boot do openrc. NAO e' opcional: sem `mdev` em sysinit o
+    # /dev nao e' populado, e sem `hwdrivers` nenhum modulo e' carregado por
+    # autodetect - a placa de rede nunca aparece e `networking` falha com
+    # "No such device". Um sistema Alpine recem-instalado tem esta lista
+    # (vem do setup-alpine); um rootfs montado a mao nao tem.
+    chroot_exec "$rootfs" "rc-update add devfs sysinit || true"
+    chroot_exec "$rootfs" "rc-update add dmesg sysinit || true"
+    chroot_exec "$rootfs" "rc-update add mdev sysinit || true"
+    chroot_exec "$rootfs" "rc-update add hwdrivers sysinit || true"
+    chroot_exec "$rootfs" "rc-update add modules boot || true"
+    chroot_exec "$rootfs" "rc-update add sysctl boot || true"
+    chroot_exec "$rootfs" "rc-update add hostname boot || true"
+    chroot_exec "$rootfs" "rc-update add bootmisc boot || true"
+    chroot_exec "$rootfs" "rc-update add urandom boot || true"
     chroot_exec "$rootfs" "rc-update add sshd default || true"
     chroot_exec "$rootfs" "rc-update add networking default || true"
 
@@ -924,25 +1047,35 @@ build_alpine() {
 
     log "criando disco de ${size_mb} MB (ESP ${esp_mb} MB + raiz)"
     run truncate -s "${size_mb}M" "$OUTPUT"
-    as_root parted -s "$OUTPUT" mklabel gpt
-    as_root parted -s "$OUTPUT" mkpart ESP fat32 1MiB "$((esp_mb + 1))MiB"
-    as_root parted -s "$OUTPUT" set 1 esp on
-    as_root parted -s "$OUTPUT" mkpart root ext4 "$((esp_mb + 1))MiB" 100%
+
+    # MBR (msdos) e nao GPT: o extlinux nao inicia de GPT plano. O boot code
+    # dele (mbr.bin, 440 bytes) percorre a tabela procurando a particao ativa;
+    # em GPT nao existe "ativa" e o handoff nao acontece, resultando em
+    # "Booting from Hard Disk..." e nada mais. MBR + extlinux e' a combinacao
+    # classica que funciona, e o UEFI continua atendido pela ESP FAT32.
+    as_root parted -s "$OUTPUT" mklabel msdos
+    as_root parted -s "$OUTPUT" mkpart primary fat32 1MiB "$((esp_mb + 1))MiB"
+    as_root parted -s "$OUTPUT" mkpart primary ext4 "$((esp_mb + 1))MiB" 100%
+    # A flag de boot vai na particao 2 (raiz), NAO na 1 (ESP). O boot code do
+    # MBR encadeia para a particao ATIVA; o extlinux mora na raiz, entao marcar
+    # a ESP como ativa faz o BIOS ler uma FAT32 sem codigo de boot e parar em
+    # "Booting from Hard Disk..." sem mensagem. O UEFI ignora esta flag: ele
+    # acha a ESP pelo tipo da particao.
+    as_root parted -s "$OUTPUT" set 2 boot on
 
     local loop=""
     if [ "$DRY_RUN" -eq 0 ]; then
-        loop=$(as_root losetup --find --show --partscan "$OUTPUT")
+        loop=$(attach_loop "$OUTPUT" 2)
         CLEANUP_LOOPS+=("$loop")
         log "loop: $loop"
-        # O kernel pode demorar a criar os nodes de particao.
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-            [ -b "${loop}p1" ] && [ -b "${loop}p2" ] && break
-            sleep 0.5
-        done
-        [ -b "${loop}p1" ] || die "particao 1 nao apareceu para $loop"
 
         as_root mkfs.vfat -F32 -n JAMESESP "${loop}p1"
-        as_root mkfs.ext4 -q -L JAMESROOT -F "${loop}p2"
+        # ^64bit,^metadata_csum: o syslinux 6.04 (usado no boot BIOS via
+        # extlinux) NAO le' ext4 com essas features, e falha com o sintoma
+        # enganoso "Failed to load ldlinux.c32" mesmo com o arquivo presente.
+        # Sao defaults do e2fsprogs moderno, entao precisam ser desligados.
+        as_root mkfs.ext4 -q -L JAMESROOT -F \
+            -O ^64bit,^metadata_csum,^metadata_csum_seed "${loop}p2"
 
         local esp="$work/esp" root="$work/root"
         run mkdir -p "$esp" "$root"
@@ -950,15 +1083,15 @@ build_alpine() {
         as_root mount "${loop}p2" "$root"; CLEANUP_MOUNTS+=("$root")
 
         log "copiando rootfs para a particao raiz"
-        as_root rsync -aHAX --numeric-ids \
+        if ! as_root rsync -aHAX --numeric-ids \
             --exclude '/proc/*' --exclude '/sys/*' --exclude '/dev/*' \
             --exclude '/tmp/*' --exclude '/run/*' \
-            "$rootfs/" "$root/"
+            "$rootfs/" "$root/"; then
+            diagnose_image_disks "$loop" "$esp" "$root"
+            die "copia do rootfs falhou (rsync); veja o diagnostico acima"
+        fi
 
-        # initramfs precisa do LABEL no root= para achar a particao.
-        chroot_exec "$root" "sed -i 's|^root=.*|root=LABEL=JAMESROOT|' /etc/update-extlinux.conf || true"
-
-        write_alpine_boot "$root" "$esp"
+        write_alpine_boot "$root" "$esp" "$loop"
     fi
 
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -973,7 +1106,7 @@ build_alpine() {
 
 # Instala BIOS (extlinux) e UEFI (GRUB standalone) na imagem.
 write_alpine_boot() {
-    local root="$1" esp="$2"
+    local root="$1" esp="$2" loop="$3"
 
     # --- BIOS: extlinux ------------------------------------------------
     run mkdir -p "$root/boot/extlinux"
@@ -985,30 +1118,72 @@ TIMEOUT 30
 LABEL james
   LINUX /boot/vmlinuz-lts
   INITRD /boot/initramfs-lts
-  APPEND root=LABEL=JAMESROOT rw quiet
+  APPEND root=LABEL=JAMESROOT rootfstype=ext4 rootwait rw quiet console=tty0 console=ttyS0,115200n8
 EOF
 
-    if [ -x "$root/sbin/extlinux" ] || command -v extlinux >/dev/null 2>&1; then
-        as_root chroot "$root" extlinux --install /boot/extlinux || \
-            warn "extlinux falhou; a imagem so' vai iniciar por UEFI"
+    # syslinux 6.x carrega ldlinux.c32 (e os libcom*.c32) do MESMO diretorio do
+    # ldlinux.sys. Sem eles o boot para em "Failed to load ldlinux.c32". O
+    # pacote Alpine poe os modulos em /usr/share/syslinux.
+    local c32dir="" d
+    for d in "$root/usr/share/syslinux" "$root/usr/lib/syslinux/modules/bios"; do
+        [ -d "$d" ] && { c32dir="$d"; break; }
+    done
+    if [ -n "$c32dir" ]; then
+        local f
+        for f in "$c32dir"/*.c32; do
+            [ -f "$f" ] || continue
+            run cp "$f" "$root/boot/extlinux/"
+        done
+        log "modulos .c32 copiados de $c32dir"
     else
-        warn "extlinux ausente no rootfs; BIOS nao suportado nesta imagem"
+        warn "diretorio de modulos syslinux nao encontrado; BIOS pode falhar"
+    fi
+
+    # O extlinux tem que estar DENTRO do rootfs. `command -v extlinux` no host
+    # nao vale: o chroot nao enxerga o host. (Foi assim que a primeira versao
+    # pulou o BIOS em silencio: o binario existia fora e faltava dentro.)
+    local extlinux_bin=""
+    local cand
+    for cand in /usr/bin/extlinux /sbin/extlinux /usr/sbin/extlinux; do
+        [ -x "$root$cand" ] && { extlinux_bin="$cand"; break; }
+    done
+
+    if [ -n "$extlinux_bin" ]; then
+        # chroot_exec (e nao `chroot` cru) porque o extlinux procura o device
+        # que sustenta /boot em /proc/mounts. Sem /proc montado ele falha com
+        # "cannot find device for path /boot/extlinux".
+        chroot_exec "$root" "$extlinux_bin --install /boot/extlinux" || \
+            warn "extlinux --install falhou; a imagem so' vai iniciar por UEFI"
+    else
+        warn "extlinux ausente no rootfs (apk syslinux); BIOS nao suportado"
     fi
 
     # MBR boot code (440 bytes): sem isso o BIOS nao encontra o extlinux.
-    local mbr
-    for mbr in /usr/lib/syslinux/mbr/mbr.bin /usr/share/syslinux/mbr.bin \
-               /usr/lib/SYSLINUX/mbr.bin; do
-        [ -f "$mbr" ] && break
+    # mbr.bin vem do pacote syslinux: prefere o do proprio rootfs (versao casa
+    # com o extlinux instalado) e so' cai para o do host se faltar.
+    local mbr=""
+    local cand
+    for cand in "$root/usr/share/syslinux/mbr.bin" \
+                "$root/usr/lib/syslinux/mbr/mbr.bin" \
+                /usr/lib/syslinux/mbr/mbr.bin \
+                /usr/share/syslinux/mbr.bin; do
+        [ -f "$cand" ] && { mbr="$cand"; break; }
     done
     if [ -f "$mbr" ]; then
-        local loop
-        loop=$(printf '%s' "${CLEANUP_LOOPS[0]:-}")
-        if [ -n "$loop" ]; then
-            as_root dd if="$mbr" of="$loop" bs=440 count=1 conv=notrunc status=none
-        fi
+        [ -n "$loop" ] || die "loop device desconhecido; nao da' para escrever o MBR"
+        as_root dd if="$mbr" of="$loop" bs=440 count=1 conv=notrunc status=none
+        log "MBR escrito a partir de $mbr"
     else
         warn "mbr.bin do syslinux nao encontrado; BIOS pode nao iniciar"
+    fi
+
+    # Sanidade: a assinatura do MBR (55 AA) tem que estar nos bytes 510-511.
+    # Sem ela o BIOS nem tenta, e o sintoma e' so' "Booting from Hard Disk...".
+    local sig
+    sig=$(as_root dd if="$loop" bs=1 skip=510 count=2 status=none 2>/dev/null \
+          | od -An -tx1 | tr -d ' \n' || true)
+    if [ "$sig" != "55aa" ]; then
+        warn "assinatura do MBR ausente (bytes 510-511 = '${sig:-?}'); BIOS nao vai iniciar"
     fi
 
     # --- UEFI: GRUB standalone -----------------------------------------
@@ -1020,7 +1195,7 @@ set timeout=3
 
 menuentry "James-assistant (Alpine)" {
     search --no-floppy --label JAMESROOT --set root
-    linux /boot/vmlinuz-lts root=LABEL=JAMESROOT rw quiet
+    linux /boot/vmlinuz-lts root=LABEL=JAMESROOT rootfstype=ext4 rootwait rw quiet console=tty0 console=ttyS0,115200n8
     initrd /boot/initramfs-lts
 }
 EOF
@@ -1028,10 +1203,15 @@ EOF
     if command -v grub-mkstandalone >/dev/null 2>&1; then
         # grub-mkstandalone embute o grub.cfg: a ESP nao depende do modulo
         # de configuracao do firmware.
+        # `--modules` e' obrigatorio: sem ele o binario standalone embute so'
+        # o minimo e nao le' ext4 nem resolve `search --label`, resultando em
+        # "no such device: JAMESROOT" e "file /boot/vmlinuz-lts not found".
+        # `ext2` cobre ext2/ext3/ext4 no GRUB.
         as_root grub-mkstandalone \
             --format=x86_64-efi \
             --output="$esp/EFI/BOOT/BOOTX64.EFI" \
             --locales="" --fonts="" \
+            --modules="part_msdos part_gpt ext2 normal linux search search_label echo test configfile" \
             "boot/grub/grub.cfg=$grubcfg" \
             || warn "grub-mkstandalone falhou; UEFI nao suportado nesta imagem"
     else
