@@ -1,40 +1,43 @@
 # Python
 __pycache__/
-*.py[cod]
+*.pyc
 *.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
 
-# Logs e artefatos do pipeline de geração
-*.log
-*.failed
-*.tmp
-
-# Ambientes virtuais e segredos
+# Ambiente / editor
 .env
+.env.*
 .venv/
 venv/
-
-# Editores (.vscode/settings.json é versionado)
 .idea/
 .vscode/*
 !.vscode/settings.json
 
-# Runtime: partição de memória (montada em /memoria)
+# Runtime e dados pessoais (CRITICO)
+# Sem estas linhas, `git add .` apos rodar init_db commita o sessions.db
+# de teste com historico pessoal e as API keys reais dos devices.
 /memoria/
-
-# Config de runtime (só os exemplos entram no repo)
 /config/*.json
-!/config/*.example*.json
+!/config/*.example.json
 /config/*.yaml
 !/config/*.example.yaml
+/etc/hub/
+*.log
+sessions.db*
 
-# Pesos de modelo
-models/*.gguf
+# Modelos (binarios grandes — baixar manualmente)
+/models/*.gguf
+/models/*.onnx
+/models/*.bin
 
-# macOS
-.DS_Store
+# Cache e temporarios
+/tmp/
+*.tmp
+*.failed
+/var/cache/
 
-# Exceções explícitas (contratos versionados)
-!doc/config/*.yaml
-!doc/schemas/*.sql
-!doc/schemas/*.json
-!profiles/*.json
+# Pipeline de geracao (se existir)
+doc/tools/generation.log

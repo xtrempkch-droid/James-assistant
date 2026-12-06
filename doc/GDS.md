@@ -523,6 +523,24 @@ Itens marcados `AUTO` ou com valores iniciais **sugeridos** (não definitivos):
 - **Fact:** tupla `(entity, attribute, value)` com `valid_from/valid_to` e `confidence`, extraída na consolidação diária.
 - **`superseded_by`:** encadeamento entre fatos; quando um fato novo substitui um antigo, o antigo aponta para o novo.
 
+### Notas de implementação (pós-v1.0.0)
+
+- **Python 3.9+ com `from __future__ import annotations`.** O projeto foi
+  testado em 3.9; features 3.10+ (`match/case`, `dataclass(slots=True)`,
+  `X | None` sem o `from __future__`) são proibidas. O `union type` do
+  `typing` é o único açúcar usado — `from __future__ import annotations`
+  faz a sintaxe 3.10 funcionar em 3.9 apenas em posições de anotação, não
+  em runtime (não usar `isinstance(x, A | B)`).
+- **Retenção de memória — dois formatos aceitos.** O §A.7 e o §16
+  referenciam `retention_days_raw` no topo do `priorities.json`; o arquivo
+  versionado `config/priorities.example.json` usa `retention.raw_days`
+  aninhado. `scripts/retention.py` aceita **os dois formatos** desde a
+  implementação (v1.0.0), porque o exemplo do próprio repo ficaria
+  silenciosamente ignorado se só o formato do GDS fosse aceito. O formato
+  canônico para novas configs é o do `priorities.example.json`; o do GDS
+  fica como compatibilidade. Renomear as chaves do GDS exigiria bump de
+  major (§22).
+
 ### Compatibilidade de Python
 
 O alvo declarado é Python 3.10+. A implementação da v1.0.0 roda em **Python 3.9+**
