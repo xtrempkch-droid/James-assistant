@@ -43,7 +43,10 @@
 # chroot, mksquashfs sobre arvore de root, losetup). Precisa de ~25 GB livres
 # em WORK_DIR para a base debian/ubuntu com modelo embutido.
 
-set -euo pipefail
+# -E (errtrace) e' obrigatorio: sem ele o trap ERR NAO e' herdado por
+# funcoes, e este script e' inteiro funcoes. Sem -E o trap nunca dispara e
+# uma falha sai como mensagem crua do comando, sem linha.
+set -euEo pipefail
 
 readonly SCRIPT_VERSION="1.0.0"
 SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -114,9 +117,14 @@ Codigos de saida:
 USAGE
 }
 
+BUILD_FAILED=0
+
 on_err() {
     local rc=$1 line=$2 cmd=$3
     err "falhou na linha $line (rc=$rc): $cmd"
+    # Marca falha inesperada: o cleanup converte para exit 3 (falha de build),
+    # distinguindo de `die` (exit 1) que e' erro de uso.
+    BUILD_FAILED=1
 }
 trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
 
@@ -203,6 +211,15 @@ cleanup() {
             fi
         fi
     fi
+
+    # Tabela do cabecalho: 1 = uso, 2 = pre-requisito, 3 = falha de build.
+    # `die` e `check_tools` saem com o proprio codigo (1/2) e nao passam pelo
+    # ERR trap; entao BUILD_FAILED so' e' 1 quando algo inesperado quebrou.
+    if [ "$rc" -ne 0 ] && [ "$BUILD_FAILED" -eq 1 ]; then
+        err "build abortado; veja a linha acima"
+        exit 3
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
 
