@@ -1,0 +1,268 @@
+# Tutorial básico de uso
+
+Este tutorial assume que a instalação do [`README.md`](README.md) terminou:
+`james-hub.target` ativo, `/memoria` montada e os configs em `/config`.
+Todos os comandos foram executados neste repositório antes de entrar aqui.
+
+## 1. Mapa do que está rodando
+
+| Porta | Processo | Quem fala com ele | Auth |
+|---|---|---|---|
+| `:8080` | Hub (`hub.service`) | devices na rede local | `X-API-Key` |
+| `:8090` | Admin (`admin.service`) | você, no loopback | login + cookie |
+| `:8880` | Kokoro TTS | só o Hub | nenhum (loopback) |
+| `:8081+` | `llama-server@N` | só o Hub | nenhum (loopback) |
+
+Nenhum device fala com o `llama-server` direto. O Hub é a única porta de
+entrada, e tudo o que roda fora do loopback passa por `X-API-Key`.
+
+## 2. Primeira verificação
+
+```bash
+# As units subiram?
+systemctl status james-hub.target --no-pager
+
+# O Hub responde?
+curl -s http://127.0.0.1:8080/v1/health | python3 -m json.tool
+
+# Cada modelo cabe na sua GPU?
+cd /opt/james-assistant && python3 -m scripts.detect_gpu --config-dir /config
+```
+
+`/v1/health` sem auth retorna `ok`, `uptime_s`, `version` e um objeto
+`models` com `available` e `queue_size` por modelo. Se um modelo estiver
+`available: false`, veja a Seção 9.
+
+## 3. Cadastrando devices
+
+O device se autentica com uma API key estática. O arquivo é
+`/config/devices.json`, criado a partir de `devices.example.json` na
+instalação. As keys de exemplo são placeholders (`CHANGE_ME_...`); troque
+por strings aleatórias de verdade:
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+sudoedit /config/devices.json
+sudo systemctl restart hub.service   # o Hub recarrega devices no boot
+```
+
+Campos que importam no dia a dia:
+
+| Campo | Efeito |
+|---|---|
+| `api_key` | o device manda no header `X-API-Key` |
+| `enabled: false` | o device recebe 403 em tudo |
+| `greeting_enabled` | toca (ou não) saudação pré-renderizada |
+| `playful_enabled` | libera a categoria de saudações descontraídas |
+| `output_type` / `output_target` | para onde o áudio de resposta vai |
+
+O painel admin não edita devices na v1.0; edição é via arquivo.
+
+## 4. Falando com o Hub
+
+### Ler estado
+
+```bash
+curl -s http://127.0.0.1:8080/v1/version | python3 -m json.tool
+curl -s http://127.0.0.1:8080/v1/models  | python3 -m json.tool
+```
+
+### Perguntar (texto)
+
+```bash
+curl -s http://127.0.0.1:8080/v1/ask \
+  -H "X-API-Key: SUA_KEY_DAQUI" \
+  -H "Content-Type: application/json" \
+  -d '{"input_mode": "text", "input_text": "que horas sao?",
+       "response_mode": "text", "include_memory": true}'
+```
+
+### Perguntar (áudio)
+
+```bash
+curl -s http://127.0.0.1:8080/v1/ask \
+  -H "X-API-Key: SUA_KEY_DAQUI" \
+  -H "Content-Type: application/json" \
+  -d '{"input_mode": "audio", "input_audio_b64": "<wav em base64>",
+       "response_mode": "audio"}'
+```
+
+Respostas típicas: `400` corpo inválido, `401` chave ausente ou errada,
+`403` device desabilitado, `429` fila cheia, `503` modelo indisponível.
+A janela de conversa abre no primeiro turno e acumula os turnos seguintes
+(`window_id` volta em cada resposta). O fechamento por silêncio e o resumo
+automático da janela existem em `hub/window.py`, mas a orquestração no
+`api.py` é da v1.1: na v1.0 a janela fica aberta até o budget.
+
+### Apagar memória de um período
+
+```bash
+curl -s http://127.0.0.1:8080/v1/forget \
+  -H "X-API-Key: SUA_KEY_DAQUI" \
+  -H "Content-Type: application/json" \
+  -d '{"date_from": "2026-12-01", "date_to": "2026-12-05",
+       "device_id": "sala"}'
+```
+
+`date_from`/`date_to` são `YYYY-MM-DD`. Sem `device_id`, apaga de todos os
+devices no período. O raw é removido do disco depois que o DB confirma.
+
+## 5. Painel admin
+
+O admin escuta em loopback; acesse via túnel SSH ou direto na máquina:
+
+```bash
+# De outra máquina:
+ssh -L 8090:127.0.0.1:8090 usuario@servidor
+# Depois abra http://127.0.0.1:8090/admin/ no navegador local.
+```
+
+Login com `admin` e a senha definida no passo 5 da instalação (não a senha
+de sistema; a do `admin.json`).
+
+O painel edita duas coisas:
+
+- **Models** (`models.json`): adicionar/remover modelos, trocar GPU, porta
+  ou `context_budget_tokens`. A edição é validada contra o schema antes de
+  gravar.
+- **Priorities** (`priorities.json`): prioridade por modelo e por device,
+  aging de fila e política de retenção. Atenção: na v1.0 só o bloco
+  `retention` tem efeito (consumido por `scripts/retention.py`); `by_model`,
+  `by_device` e `aging` são editados e validados aqui, mas o Hub ainda não
+  os consome em runtime. Edite o bloco de retenção com confiança; o resto é
+  preparação para a v1.1.
+
+Toda mudança mostra o aviso amarelo: **exige `systemctl restart hub.service`**
+para ter efeito. O painel não troca perfil de hardware nem edita devices.
+
+O painel degrada de propósito em duas telas: métricas e rebuild. Como o
+admin roda em processo separado do Hub (para o Hub poder ter `/config`
+somente-leitura), essas duas funções são feitas por fora:
+
+```bash
+# Métricas (leitura, sem auth):
+curl -s http://127.0.0.1:8080/v1/health | python3 -m json.tool
+
+# Rebuild do índice a partir do raw:
+cd /opt/james-assistant && sudo -u hub python3 -m scripts.rebuild_db
+```
+
+## 6. Memória: consultar, consolidar, reter
+
+O ciclo normal é automático: `consolidate.timer` roda às 03:00,
+`retention.timer` às 03:30. Rodar na mão é para recuperar dias perdidos ou
+testar.
+
+```bash
+# O que seria consolidado amanhã (sem chamar o LLM):
+cd /opt/james-assistant
+sudo -u hub python3 -m scripts.consolidate --dry-run
+
+# Consolidar um dia específico que o timer perdeu:
+sudo -u hub python3 -m scripts.consolidate --day 2026-12-03
+
+# Regerar um dia que já existe:
+sudo -u hub python3 -m scripts.consolidate --day 2026-12-03 --force
+```
+
+Se o llama-server estiver fora do ar, o consolidate sai com código 3 e não
+tenta síntese; o dia continua no raw e o timer do dia seguinte pega o
+seguinte. Consolide o dia perdido manualmente com `--day`.
+
+A retenção converte raw com mais de `retention_days_raw` dias em
+tombstones: linhas referenciadas por uma janela mantêm um hash; as demais
+viram só timestamp. O número de linhas é preservado, então as referências
+`#L<n>` das janelas continuam válidas.
+
+```bash
+# Ver o que a retenção faria hoje:
+sudo -u hub python3 -m scripts.retention --dry-run
+
+# Aplicar:
+sudo -u hub python3 -m scripts.retention
+```
+
+Configuração em `/config/priorities.json`, bloco `retention`:
+`raw_days` (default 90), `windows_days`, `daily_days`, `weekly_days`
+(0 = permanente).
+
+## 7. Saudações e chime
+
+As ~30 saudações e o chime são WAVs pré-renderizados no boot. O cache
+definitivo fica em `/var/cache/greetings`; a cópia que o Hub toca fica no
+tmpfs `/tmp/greetings`.
+
+```bash
+cd /opt/james-assistant
+
+# Re-sintetizar tudo (ex.: trocou a voz em doc/config/greetings.yaml):
+sudo -u hub python3 -m scripts.prerender_greetings --force
+
+# Só conferir que o cache bate com o manifest (não escreve nada):
+sudo -u hub python3 -m scripts.prerender_greetings --verify
+```
+
+Com o Kokoro fora do ar, o script sai 0 e reusa o cache: o Hub simplesmente
+para de tocar saudação falada (o chime e as respostas continuam).
+
+## 8. Operação diária com systemd
+
+```bash
+# Ver tudo de uma vez:
+systemctl status james-hub.target --no-pager
+
+# Reiniciar o Hub depois de editar models.json/priorities.json:
+sudo systemctl restart hub.service
+
+# Ver por que um llama-server não subiu:
+systemctl status llama-server@0 --no-pager
+journalctl -u llama-server@0 -n 50 --no-pager
+
+# Logs do Hub (últimas 100 linhas, seguindo):
+journalctl -u hub.service -n 100 -f
+```
+
+Os timers são à parte do target; veja quando vão disparar:
+
+```bash
+systemctl list-timers consolidate.timer retention.timer --no-pager
+```
+
+Se a máquina esteve desligada na hora do disparo, `Persistent=true` roda o
+job no próximo boot.
+
+## 9. Solução de problemas
+
+| Sintoma | Causa provável | O que fazer |
+|---|---|---|
+| `/v1/health` mostra modelo `available: false` | llama-server não subiu ou GGUF ausente | `journalctl -u llama-server@N -n 50` |
+| `detect_gpu` mostra `GGUF ilegivel ou ausente` | caminho do `model_file` errado | conferir `/config/models.json` contra `/models/` |
+| `detect_gpu` mostra `modelo > 70% da VRAM` | modelo grande demais para a placa | trocar por quant menor ou usar `cache_type: q8_0` |
+| `503 servico indisponivel` no `/v1/ask` | modelo indisponível ou fila cheia | ver `/v1/health` e `journalctl -u llama-server@N` |
+| `401` no `/v1/ask` | chave ausente/errada | conferir `api_key` em `/config/devices.json` |
+| `403` no `/v1/ask` | `enabled: false` no device | `enabled: true` e reiniciar o hub |
+| `429` no `/v1/ask` | fila do modelo cheia | esperar ou aumentar `max_queue` em `models.json` |
+| hub em restart loop | erro de config ou segredo ausente | `journalctl -u hub.service -n 100` |
+| admin não abre | `/etc/hub/secret` ausente ou permissão | recriar conforme o passo 4 do README |
+| consolidate saiu 3 | llama-server fora do ar às 03:00 | subir o modelo e rodar `--day` manual |
+| retention saiu 3 | `sessions.db` ausente/corrompido | `python3 -m scripts.rebuild_db` |
+
+## 10. Onde cada coisa mora
+
+| Caminho | Conteúdo |
+|---|---|
+| `/config/models.json` | registry de modelos (editável pelo admin) |
+| `/config/devices.json` | API keys e flags por device |
+| `/config/priorities.json` | prioridades e retenção |
+| `/config/profiles/*.json` | perfis de hardware (troca exige reboot) |
+| `/memoria/raw/` | turnos brutos, append-only (fonte da verdade) |
+| `/memoria/windows/` `/daily/` `/weekly/` | resumos em JSON |
+| `/memoria/sessions.db` | índice derivado (sempre reconstruível) |
+| `/var/cache/greetings/` | WAVs persistentes + `_manifest.json` |
+| `/tmp/greetings/` | cópia volátil usada pelo Hub |
+| `/var/cache/chime/confirm.wav` | o chime |
+| `/opt/james-assistant/` | código (python -m exige cwd aqui) |
+| `/etc/hub/secret` | chave HMAC do cookie do admin |
+
+Para detalhes de arquitetura e contrato, [`doc/GDS.md`](doc/GDS.md). Para
+o histórico das decisões que mudaram comportamento, [`doc/DECISIONS.md`](doc/DECISIONS.md).
