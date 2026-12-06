@@ -141,12 +141,19 @@ word - mas com `device_id` correto.
 1. **Boot:** conecta no Wi-Fi, faz `GET /v1/chime` e `GET /v1/greeting?device_id=<id>`,
    guarda os dois na flash, toca o chime.
 2. **Loop:** wake word local (ESP32-S3) ou botão (RP2350).
-3. Toca a saudação em cache enquanto começa a capturar.
-4. Captura até silêncio (VAD) ou `window_ttl_s` estourado.
+3. Toca a saudação em cache com o microfone desligado. **Sem AEC na v1**, não
+   há captura em paralelo: o satélite se ouviria.
+4. Só depois do fim da saudação abre a captura. Captura até silêncio (VAD) ou
+   `window_ttl_s` estourado.
 5. `POST /v1/ask` com `input_audio_b64`.
-6. Decodifica `response_audio_b64`, remove o cabeçalho RIFF, toca no I2S.
+6. Decodifica `response_audio_b64`, remove o cabeçalho RIFF, reprograma o I2S
+   para a taxa declarada no WAV e toca.
 7. Espera o fim do áudio antes de rearmar a captura (sem AEC na v1).
 8. Volta ao passo 2.
+
+O passo 3 e o passo 4 serão paralelos na v1.1, quando houver AEC. Hoje são
+sequenciais de propósito: sobrepor os dois faria o VAD encerrar a captura no
+primeiro bloco, porque o microfone captaria a própria saudação.
 
 ## Erros e o que o satélite faz
 

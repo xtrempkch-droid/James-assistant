@@ -1,0 +1,48 @@
+menu "James-assistant satellite"
+
+    config JAMES_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+        help
+            Nome da rede Wi-Fi 2.4 GHz. O ESP32-S3 nao tem radio de 5 GHz.
+            Valor apenas default de compilacao: o que estiver em NVS vence.
+
+    config JAMES_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Senha da rede. WPA2 ou WPA3. Fica gravada no binario se preenchida
+            aqui; prefira deixar vazio e gravar em NVS no primeiro boot.
+
+    config JAMES_HUB_URL
+        string "Hub base URL"
+        default "http://192.168.1.100:8080"
+        help
+            URL base do Hub na rede local, sem barra no fim.
+            Exemplo: http://192.168.1.50:8080
+
+    config JAMES_API_KEY
+        string "API key do device"
+        default ""
+        help
+            Chave do device, copiada de /config/devices.json no servidor.
+            O Hub deriva o device_id dela; o satelite nao envia device_id.
+            Nunca logada pelo firmware.
+
+    config JAMES_DEVICE_ID
+        string "device_id deste satelite"
+        default "sala"
+        help
+            Identificador para saudacao e log. Precisa corresponder ao
+            device_id registrado junto da API key em /config/devices.json,
+            senao o Hub trata o satelite como o outro device.
+
+    config JAMES_HUB_TIMEOUT_S
+        int "Timeout HTTP do /v1/ask (segundos)"
+        default 60
+        range 5 300
+        help
+            O LLM pode levar dezenas de segundos em GPU antiga. 60 cobre a
+            maioria dos turnos; baixe so' se a rede for instavel.
+
+endmenu

@@ -1,0 +1,5 @@
+# esp-sr: modelos de wake word (WakeNet9) e o front-end de audio (AFE).
+# A versao 1.2 e' a primeira com AFE estavel para IDF 5.1.
+dependencies:
+  idf: ">=5.1"
+  espressif/esp-sr: "^1.2.0"

@@ -1,0 +1,71 @@
+# Defaults do projeto. `idf.py set-target esp32s3` nao sobrescreve este arquivo.
+# Qualquer valor mudado no menuconfig fica em sdkconfig (nao versionado).
+
+# Alvo fixedo: os sdkconfig.defaults so valem para o S3.
+CONFIG_IDF_TARGET="esp32s3"
+
+# 16 MB de flash no WROOM-1 N16R8. Sem isso o IDF assume 2 MB e o app de 4 MB
+# nao cabe.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# Partition table customizada (partitions.csv na raiz do projeto).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# PSRAM octal a 80 MHz. O N16R8 e octal (R8 = 8 MB octal).
+# Sem PSRAM o buffer de captura de 30 s (960 KB) nao cabe e o modo
+# always-on nao funciona.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# Deixa malloc() enxergar a PSRAM em alocacoes grandes automaticamente.
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# 240 MHz: o wake word e a decodificacao base64 sao o gargalo de CPU.
+CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
+
+# 1 kHz de tick: o VAD trabalha com janelas de 20 ms e precisa de resolucao.
+CONFIG_FREERTOS_HZ=1000
+
+# Task watchdog habilitado mas nao auto-iniciado: main.c chama esp_task_wdt_init
+# com 60 s (pior caso legitimo = 30 s de captura + playback). Sem
+# CONFIG_ESP_TASK_WDT_EN as chamadas de esp_task_wdt_* viram no-op e o sistema
+# perde a unica protecao contra task de estado travada.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=n
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+
+# main.c roda a state machine; 8 KB de stack cobre as chamadas HTTP no mesmo
+# frame em algum caminho de erro.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# mbedtls entra por causa de base64_encode/decode, nao por TLS: a v1 fala
+# HTTP puro na rede local. Nao habilite TLS aqui sem antes configurar
+# certificados, o que e' v1.1.
+
+# Wake word: NAO e' configurado aqui. O esp-sr escolhe os modelos de wake word
+# em "Component config -> ESP-SR -> Wake Word Engine", e o nome do simbolo muda
+# entre versoes (CONFIG_SR_WN_WN9_HIESP na 1.x, CONFIG_SR_WN_WN9S_HIESP na 2.x).
+# Como o idf_component.yml aceita ^1.2.0, fixar o simbolo errado aqui seria
+# pior que nao fixar: o build ignoraria em silencio.
+# Acao: `idf.py menuconfig` -> ESP-SR -> habilitar WakeNet9 "Hi ESP".
+# Se nenhum modelo for encontrado, wake_word_init falha com ESP_ERR_NOT_FOUND e
+# o satelite continua funcionando pelo botao BOOT (ver main.c).
+
+# MultiNet (ASR local) fica desligado na v1: nao e' usado e ocupa flash.
+# Ligue se for testar reconhecimento local sem mandar audio ao Hub.
+# CONFIG_ESP_SR_MN_EN_MULTI_LANGUAGE_LITE=y
+
+# Buffers de Wi-Fi maiores: o POST de audio chega a ~1,3 MB em base64 e o
+# servidor responde com outro tanto. Com os defaults o throughput cai muito.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_RCV_BUF_DEFAULT=32768
+
+# INFO no console. DEBUG no campo, via menuconfig, sem recompilar o default.
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# -O2: o AFE do esp-sr e o base64 sao sensiveis a otimizacao.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

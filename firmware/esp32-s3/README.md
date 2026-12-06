@@ -46,19 +46,27 @@ idf.py build
 
 ## Configuração
 
-```bash
-idf.py menuconfig
-```
+Duas etapas, e as duas importam:
 
-Em **James-assistant satellite**:
+**1. Wake word** - `idf.py menuconfig` -> **Component config -> ESP-SR ->
+Wake Word Engine**, habilitar WakeNet9 "Hi ESP". Não há default embutido: os
+modelos ocupam flash e precisam ser escolhidos explicitamente. Se nenhum for
+selecionado, `wake_word_init()` falha com `ESP_ERR_NOT_FOUND` e o satélite
+continua funcionando **só pelo botão BOOT** (o log avisa).
+
+**2. Credenciais** - `idf.py menuconfig` -> **James-assistant satellite**:
 
 - Wi-Fi SSID e senha
 - Hub URL (`http://192.168.1.50:8080`)
 - API Key (a do device em `/config/devices.json`)
 - device_id (`sala`, `quarto`, ...)
 
-Os valores vão para NVS e sobrevivem a reflash de aplicação. `idf.py erase-flash`
-limpa tudo, inclusive a configuração.
+O que o menuconfig grava é o **default de compilação**: vai para o binário, não
+para a NVS. Na primeira vez que o firmware sobe, `config_load()` (em
+`main/config.c`) preenche os campos a partir desses defaults. Depois disso, o
+valor em NVS vence — e como a v1 não traz ferramenta de provisionamento, na
+prática mudar credencial significa `menuconfig` + reflash. `idf.py erase-flash`
+apaga a NVS e volta tudo ao default compilado.
 
 A API Key precisa corresponder ao `device_id` escolhido: o Hub deriva o device
 da chave, então uma chave de `sala` com `device_id` `quarto` faz o satélite
@@ -73,13 +81,27 @@ idf.py -p /dev/ttyUSB0 flash monitor
 Em placas com USB nativo (S3 com dois conectores), a porta pode ser
 `/dev/ttyACM0`. `monitor` sai com `Ctrl+]`.
 
+## Partições
+
+`partitions.csv` reserva 2 MB de FAT em `data,fat` rotulado `storage`, montada
+em `/storage` por `main/chime.c`. É onde ficam `confirm.wav` e `greeting.wav`,
+buscados do Hub no boot (`GET /v1/chime`, `GET /v1/greeting`) e regravados
+apenas quando o conteúdo muda. Sem essa partição o satélite funciona, mas
+busca o chime na rede a cada boot.
+
 ## Limitações
 
-- Sem OTA: atualização é por USB.
-- Wake word fixo na v1 (WakeNet "Hi ESP" ou modelo custom na flash). Trocar
-  exige recompilar e reflashar.
-- Sem AEC na v1: o satélite ouve a própria resposta. O firmware espera o fim
-  do áudio de saída antes de rearmar a captura, o que reduz o eco mas não
-  elimina. AEC real entra na v1.1.
-- O áudio de resposta chega em 24 kHz (Kokoro); o player precisa reamostrar
-  para a taxa do I2S de saída ou configurar o periférico em 24 kHz.
+- Sem OTA: atualização é por USB. Os ~9,7 MB livres da flash estão reservados
+  para OTA na v1.1.
+- Wake word fixo na v1 (WakeNet "Hi ESP"). Trocar de palavra exige recompilar e
+  reflashar; palavra custom exige treinar o modelo.
+- Sem AEC na v1. O microfone fica **desligado** durante qualquer playback, e a
+  ordem é estritamente sequencial: saudação termina, só então a captura abre.
+  Isso custa 1 a 1,5 s por turno, mas evita o VAD encerrar a captura no primeiro
+  bloco por ouvir a própria voz. AEC real entra na v1.1.
+- O áudio de resposta chega em WAV completo, normalmente a 24 kHz (Kokoro). O
+  parser lê a taxa declarada no header e reprograma o I2S de saída
+  (`audio_set_playback_rate`), então uma voz futura em outra taxa continua
+  tocando na velocidade certa.
+- O cliente HTTP é HTTP puro. TLS exigiria certificado e mais 40 KB de RAM por
+  conexão: fica para a v1.1, atrás de um reverse proxy.
