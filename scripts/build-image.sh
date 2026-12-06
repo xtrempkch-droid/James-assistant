@@ -172,6 +172,24 @@ as_root() {
     fi
 }
 
+# Executa um comando que ESCREVE dentro de um rootfs.
+#
+# O rootfs e' criado por root (debootstrap, `as_root tar`) e continua
+# root-owned. Um `run mkdir -p "$rootfs/dev/pts"` funciona quando o build
+# roda como root (container local) e falha no CI com:
+#
+#   mkdir: cannot create directory '.../rootfs/dev/pts': Permission denied
+#
+# O runner do GitHub Actions e' usuario comum com sudo, entao toda escrita no
+# rootfs precisa passar por aqui.
+rootfs_do() {
+    if [ -n "$SUDO" ]; then
+        run "$SUDO" "$@"
+    else
+        run "$@"
+    fi
+}
+
 require_cmd() {
     local c
     for c in "$@"; do
@@ -342,6 +360,25 @@ validate_args() {
     fi
 
     [ -d "$WORKSPACE" ] || die "--workspace nao e' diretorio: $WORKSPACE"
+
+    # WORK_DIR dentro do WORKSPACE faz stage_repo entrar em recursao: o rsync
+    # copia o workspace para $WORK_DIR/.../opt/james-assistant, que esta'
+    # dentro do proprio workspace, entao a proxima leitura ja' inclui a copia
+    # anterior. Na pratica enche o disco (chegou a 102 GB num teste) e o
+    # script so' para quando o disco acaba, sem mensagem que explique.
+    if [ -n "$WORK_DIR" ]; then
+        # readlink -f canonicaliza mesmo quando o diretorio ainda nao existe
+        # (so' o pai precisa existir). Nao criar nada aqui: um `mkdir` como
+        # usuario comum falharia num caminho root-owned e transformaria esta
+        # checagem num erro de permissao enganoso.
+        local ws_real wd_real
+        ws_real=$(readlink -f "$WORKSPACE" 2>/dev/null || printf '%s' "$WORKSPACE")
+        wd_real=$(readlink -f "$WORK_DIR" 2>/dev/null || printf '%s' "$WORK_DIR")
+        case "$wd_real/" in
+            "$ws_real"/*)
+                die "--work-dir ($wd_real) esta' dentro do --workspace ($ws_real); isso faz o rsync copiar a si mesmo em recursao. Use um caminho fora do repositorio (ex.: /tmp/james-build)." ;;
+        esac
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -447,9 +484,17 @@ preflight() {
         WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/james-image.XXXXXX")"
         WORK_CREATED=1
     else
-        mkdir -p "$WORK_DIR"
+        # Fallback com sudo quando o caminho existe mas e' root-owned (ex.:
+        # /var/tmp/james). O chown devolve o diretorio ao usuario que chamou o
+        # script, senao os passos seguintes (rsync sem sudo no stage_repo de
+        # debian/ubuntu) falhariam por permissao.
+        if ! mkdir -p "$WORK_DIR" 2>/dev/null; then
+            as_root mkdir -p "$WORK_DIR"
+            as_root chown "$(id -u):$(id -g)" "$WORK_DIR" 2>/dev/null || true
+        fi
     fi
-    [ -n "$CACHE_DIR" ] && mkdir -p "$CACHE_DIR"
+    [ -n "$CACHE_DIR" ] && mkdir -p "$CACHE_DIR" 2>/dev/null \
+        || { as_root mkdir -p "$CACHE_DIR" 2>/dev/null || true; }
 
     check_disk
 }
@@ -470,8 +515,11 @@ random_password() {
 stage_repo() {
     local dest="$1"
     log "copiando repositorio para $dest"
-    run mkdir -p "$dest"
-    run rsync -a --delete \
+    # rootfs_do e nao run: em build_alpine/ubuntu o destino fica dentro de um
+    # rootfs criado por root, e um mkdir como usuario comum falha com
+    # "Permission denied" (o caso do runner do CI).
+    rootfs_do mkdir -p "$dest"
+    rootfs_do rsync -a --delete \
         --exclude '.git' \
         --exclude 'build' \
         --exclude 'out' \
@@ -502,9 +550,9 @@ stage_model() {
     fi
 
     log "embutindo modelo $name em /models/"
-    run mkdir -p "$chroot_root/models"
-    run cp "$INCLUDE_MODEL" "$chroot_root/models/$name"
-    run chmod 0644 "$chroot_root/models/$name"
+    rootfs_do mkdir -p "$chroot_root/models"
+    rootfs_do cp "$INCLUDE_MODEL" "$chroot_root/models/$name"
+    rootfs_do chmod 0644 "$chroot_root/models/$name"
 }
 
 write_credentials() {
@@ -542,7 +590,7 @@ chroot_exec() {
     # particao raiz que o chamador montou.
     local first_mount=${#CLEANUP_MOUNTS[@]}
 
-    run mkdir -p "$rootfs/dev" "$rootfs/dev/pts" "$rootfs/proc" "$rootfs/sys"
+    rootfs_do mkdir -p "$rootfs/dev" "$rootfs/dev/pts" "$rootfs/proc" "$rootfs/sys"
     mount_rw /dev  "$rootfs/dev"
     mount_rw /dev/pts "$rootfs/dev/pts" 2>/dev/null || true
     mount_rw_target /proc "$rootfs/proc"
@@ -551,7 +599,7 @@ chroot_exec() {
     # /etc/resolv.conf precisa existir para o apk/apt de dentro do chroot
     # (o arquivo e' substituido por bind mount, nao copiado).
     if [ -f /etc/resolv.conf ] && [ ! -f "$rootfs/etc/resolv.conf" ]; then
-        run mkdir -p "$rootfs/etc"
+        rootfs_do mkdir -p "$rootfs/etc"
         as_root cp /etc/resolv.conf "$rootfs/etc/resolv.conf"
     fi
 
@@ -781,7 +829,7 @@ build_debian() {
     local lbdir="$work/live-build"
     local outdir
     outdir=$(dirname "$OUTPUT")
-    run mkdir -p "$outdir" "$lbdir"
+    rootfs_do mkdir -p "$outdir" "$lbdir"
 
     local password
     password=$(random_password)
@@ -800,7 +848,7 @@ build_debian() {
     # antes de gerar o squashfs. Ordem alfabetica importa: este hook roda
     # depois de o apt ter instalado os pacotes da lista.
     if [ "$DRY_RUN" -eq 0 ]; then
-        run mkdir -p "$lbdir/config/hooks/normal" "$lbdir/config/package-lists"
+        rootfs_do mkdir -p "$lbdir/config/hooks/normal" "$lbdir/config/package-lists"
         local hook
         hook=$(mktemp)
         cat > "$hook" <<'HOOK'
@@ -828,8 +876,8 @@ fi
 HOOK
         # O perfil vem da invocacao, nao do texto do hook.
         sed -i "s/__PROFILE__/${PROFILE}/g" "$hook"
-        run cp "$hook" "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
-        run chmod 0755 "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
+        rootfs_do cp "$hook" "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
+        rootfs_do chmod 0755 "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
         rm -f "$hook"
 
         # install.sh instala python3 pelo apt se faltar, mas o chroot do
@@ -842,16 +890,23 @@ python3
 sqlite3
 sudo
 PKGS
-        run cp "$plist" "$lbdir/config/package-lists/james.list.chroot"
+        rootfs_do cp "$plist" "$lbdir/config/package-lists/james.list.chroot"
         rm -f "$plist"
         log "hook de instalacao do live e lista de pacotes prontos"
     fi
 
-    run mkdir -p "$lbdir/config/preseed"
+    rootfs_do mkdir -p "$lbdir/config/preseed"
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] escreveria preseed em %s\n' "$lbdir/config/preseed/preseed.cfg"
     else
-        write_preseed "$lbdir/config/preseed/preseed.cfg" "$password"
+        local preseed_tmp
+        preseed_tmp=$(mktemp)
+        write_preseed "$preseed_tmp" "$password"
+        # cp/chmod separados do write_preseed: o lbdir pode ser root-owned
+        # (o `lb config` cria como root quando o build roda com sudo).
+        as_root cp "$preseed_tmp" "$lbdir/config/preseed/preseed.cfg"
+        as_root chmod 0644 "$lbdir/config/preseed/preseed.cfg"
+        rm -f "$preseed_tmp"
     fi
 
     # Cache entre execucoes: reaproveita os .deb ja' baixados.
@@ -881,7 +936,7 @@ PKGS
     # config/bootloaders/isolinux/ tem precedencia sobre o que o live-build
     # gera, entao basta escrever o arquivo antes do lb build.
     if [ "$DRY_RUN" -eq 0 ]; then
-        run mkdir -p "$lbdir/config/bootloaders/isolinux"
+        rootfs_do mkdir -p "$lbdir/config/bootloaders/isolinux"
         local isocfg
         isocfg=$(mktemp)
         cat > "$isocfg" <<'ISOLINUX'
@@ -896,7 +951,7 @@ timeout 50
 default vesamenu.c32
 include menu.cfg
 ISOLINUX
-        run cp "$isocfg" "$lbdir/config/bootloaders/isolinux/isolinux.cfg"
+        rootfs_do cp "$isocfg" "$lbdir/config/bootloaders/isolinux/isolinux.cfg"
         rm -f "$isocfg"
         log "isolinux.cfg: timeout 5 s + console serial"
     fi
@@ -924,12 +979,36 @@ ISOLINUX
         printf ')\n'
         printf '[dry-run] (cd %s && lb build)\n' "$lbdir"
     else
-        ( cd "$lbdir" && lb config "${config_args[@]}" )
+        # `lb config` roda como ROOT: ele reescreve config/* e cria
+        # config/common, config/bootstrap etc. Como usuario comum falha com
+        # "cannot create config/common: Permission denied" depois de todos os
+        # arquivos ja' terem sido preparados -- o que parece um erro de
+        # conteudo, nao de permissao.
+        if [ -n "$SUDO" ]; then
+            ( cd "$lbdir" && sudo lb config "${config_args[@]}" )
+        else
+            ( cd "$lbdir" && lb config "${config_args[@]}" )
+        fi
         log "lb build (pode levar 20-40 min)"
         ( cd "$lbdir" && as_root lb build )
     fi
 
     finalize_iso "$lbdir" "$outdir" "$password"
+}
+
+# Devolve o caminho da primeira ISO encontrada em ``$1`` (vazio se nenhuma).
+# Roda com sudo quando necessario: a arvore do lbdir pertence a root.
+as_root_list_iso() {
+    local dir="$1"
+    local found=""
+    if [ -n "$SUDO" ]; then
+        found=$(sudo find "$dir" -maxdepth 3 -type f \
+                    \( -name '*.iso' -o -name '*.hybrid.iso' \) 2>/dev/null | head -1)
+    else
+        found=$(find "$dir" -maxdepth 3 -type f \
+                    \( -name '*.iso' -o -name '*.hybrid.iso' \) 2>/dev/null | head -1)
+    fi
+    printf '%s' "$found"
 }
 
 # Localiza a ISO produzida e move para --output.
@@ -938,12 +1017,19 @@ finalize_iso() {
     local iso=""
 
     if [ "$DRY_RUN" -eq 0 ]; then
-        iso=$(find "$search_dir" -maxdepth 3 -type f \
-                \( -name '*.iso' -o -name '*.hybrid.iso' \) 2>/dev/null | head -1)
+        # as_root no find: a arvore do lbdir e' root-owned, e um `find` como
+        # usuario comum falha em "Permission denied" nos subdiretorios. Com
+        # `set -e` + pipefail a falha do find (dentro de $(...)) aborta o
+        # script com a mensagem do head, nao a do find -- por isso o erro
+        # aparecia como "falhou na linha N: head -1".
+        iso=$(as_root_list_iso "$search_dir") || iso=""
         [ -n "$iso" ] || fail_build "nenhuma ISO encontrada em $search_dir"
 
         log "imagem: $iso ($(du -h "$iso" | cut -f1))"
-        run cp "$iso" "$OUTPUT"
+        # as_root: a ISO foi gerada por root (lb build) e o destino pode estar
+        # no diretorio de trabalho do usuario; cp de arquivo root-owned e'
+        # legivel, mas o go+rx do diretorio de origem pode nao estar.
+        as_root cp "$iso" "$OUTPUT"
         ( cd "$outdir" && sha256sum "$(basename "$OUTPUT")" > "$(basename "$OUTPUT").sha256" )
     fi
 
@@ -961,7 +1047,7 @@ build_ubuntu() {
     local outdir
     outdir=$(dirname "$OUTPUT")
     run mkdir -p "$outdir" "$work"
-    run mkdir -p "$rootfs"
+    rootfs_do mkdir -p "$rootfs"
 
     local password
     password=$(random_password)
@@ -976,8 +1062,12 @@ build_ubuntu() {
     # policy-rc.d: impede que servicos tentem subir durante o chroot (sem
     # systemd rodando, init scripts falham e quebram o apt).
     if [ "$DRY_RUN" -eq 0 ]; then
-        printf '#!/bin/sh\nexit 101\n' > "$rootfs/usr/sbin/policy-rc.d"
-        chmod 0755 "$rootfs/usr/sbin/policy-rc.d"
+        local policy
+        policy=$(mktemp)
+        printf '#!/bin/sh\nexit 101\n' > "$policy"
+        as_root cp "$policy" "$rootfs/usr/sbin/policy-rc.d"
+        as_root chmod 0755 "$rootfs/usr/sbin/policy-rc.d"
+        rm -f "$policy"
     fi
 
     chroot_exec "$rootfs" "apt-get update -qq"
@@ -1008,7 +1098,7 @@ build_ubuntu() {
     chroot_exec "$rootfs" "update-initramfs -u -k all || true"
 
     if [ "$DRY_RUN" -eq 0 ]; then
-        rm -f "$rootfs/usr/sbin/policy-rc.d"
+        as_root rm -f "$rootfs/usr/sbin/policy-rc.d"
     fi
 
     # Falha cedo se o install.sh nao deixou kernel: o erro de make_live_iso
@@ -1054,7 +1144,7 @@ purge_affinity_dropins() {
     local conf
     while IFS= read -r conf; do
         [ -n "$conf" ] || continue
-        run rm -f "$conf"
+        rootfs_do rm -f "$conf"
         removed=$((removed + 1))
     done <<< "$(find "$dir" -maxdepth 2 -name '10-affinity.conf' 2>/dev/null)"
 
@@ -1063,7 +1153,7 @@ purge_affinity_dropins() {
     local d
     while IFS= read -r d; do
         [ -n "$d" ] || continue
-        rmdir "$d" 2>/dev/null || true
+        [ -n "$SUDO" ] && sudo rmdir "$d" 2>/dev/null || rmdir "$d" 2>/dev/null || true
     done <<< "$(find "$dir" -maxdepth 1 -type d -name '*.service.d' 2>/dev/null)"
 
     if [ "$removed" -gt 0 ]; then
@@ -1084,7 +1174,7 @@ purge_affinity_dropins() {
 write_live_network() {
     local rootfs="$1"
 
-    run mkdir -p "$rootfs/etc/systemd/network"
+    rootfs_do mkdir -p "$rootfs/etc/systemd/network"
 
     # Escreve num temporario e copia com `run`: um `cat >` direto no rootfs
     # ignora --dry-run (o diretorio nao existe e o script morre com
@@ -1104,19 +1194,19 @@ Type=ether
 [Network]
 DHCP=yes
 NETWORK
-    run cp "$tmpnet" "$rootfs/etc/systemd/network/20-wired.network"
-    run chmod 0644 "$rootfs/etc/systemd/network/20-wired.network"
+    rootfs_do cp "$tmpnet" "$rootfs/etc/systemd/network/20-wired.network"
+    rootfs_do chmod 0644 "$rootfs/etc/systemd/network/20-wired.network"
     rm -f "$tmpnet"
 
     # enable sem systemctl: em chroot nao ha' D-Bus. Os symlinks sao o que o
     # `systemctl enable` cria, e funcionam no boot.
     local wants="$rootfs/etc/systemd/system/multi-user.target.wants"
-    run mkdir -p "$wants"
+    rootfs_do mkdir -p "$wants"
     local unit
     for unit in systemd-networkd.service systemd-networkd.socket systemd-resolved.service; do
         [ -f "$rootfs/usr/lib/systemd/system/$unit" ] \
             || [ -f "$rootfs/lib/systemd/system/$unit" ] || continue
-        run ln -sf "/usr/lib/systemd/system/$unit" "$wants/$unit"
+        rootfs_do ln -sf "/usr/lib/systemd/system/$unit" "$wants/$unit"
     done
 
     # resolved: sem /etc/resolv.conf a resolucao de nomes falha dentro da
@@ -1129,9 +1219,9 @@ NETWORK
     local tmpres
     tmpres=$(mktemp)
     printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > "$tmpres"
-    run rm -f "$rootfs/etc/resolv.conf"
-    run cp "$tmpres" "$rootfs/etc/resolv.conf"
-    run chmod 0644 "$rootfs/etc/resolv.conf"
+    rootfs_do rm -f "$rootfs/etc/resolv.conf"
+    rootfs_do cp "$tmpres" "$rootfs/etc/resolv.conf"
+    rootfs_do chmod 0644 "$rootfs/etc/resolv.conf"
     rm -f "$tmpres"
 
     log "rede do sistema live configurada (systemd-networkd, DHCP)"
@@ -1156,7 +1246,7 @@ make_live_iso() {
     local livedir="live"
     [ "$BASE" = "ubuntu" ] && livedir="casper"
 
-    run mkdir -p "$isodir/$livedir" "$isodir/boot/grub" "$isodir/.disk"
+    rootfs_do mkdir -p "$isodir/$livedir" "$isodir/boot/grub" "$isodir/.disk"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] montaria %s, rodaria grub-mkrescue -o %s\n' "$isodir" "$OUTPUT"
@@ -1176,12 +1266,15 @@ make_live_iso() {
     local initrd_name="initrd.img"
     [ "$BASE" = "ubuntu" ] && initrd_name="initrd"
 
-    run cp "$vmlinuz" "$isodir/$livedir/vmlinuz"
-    run cp "$initrd" "$isodir/$livedir/$initrd_name"
-    run cp "$work/filesystem.squashfs" "$isodir/$livedir/filesystem.squashfs"
+    rootfs_do cp "$vmlinuz" "$isodir/$livedir/vmlinuz"
+    rootfs_do cp "$initrd" "$isodir/$livedir/$initrd_name"
+    rootfs_do cp "$work/filesystem.squashfs" "$isodir/$livedir/filesystem.squashfs"
 
-    printf 'James-assistant %s %s %s\n' "$BASE" "$PROFILE" "$(date -u +%Y-%m-%d)" \
-        > "$isodir/.disk/info"
+    local isoinfo
+    isoinfo=$(mktemp)
+    printf 'James-assistant %s %s %s\n' "$BASE" "$PROFILE" "$(date -u +%Y-%m-%d)" > "$isoinfo"
+    rootfs_do cp "$isoinfo" "$isodir/.disk/info"
+    rm -f "$isoinfo"
 
     # casper-md5check (Ubuntu) confere os hashes da midia no boot. O caminho
     # exato importa: a unit roda
@@ -1194,11 +1287,21 @@ make_live_iso() {
     # que esta' correta -- e pior, o operador perde a unica checagem de midia
     # corrompida que o sistema live faz.
     if [ "$DRY_RUN" -eq 0 ]; then
-        ( cd "$isodir" && find . -path ./.disk/md5sum.txt -prune -o \
-            -path ./md5sum.txt -prune -o \
-            -type f -print0 | sort -z | xargs -0 -r md5sum \
-            > md5sum.txt ) || warn "nao consegui gerar md5sum.txt"
-        run cp "$isodir/md5sum.txt" "$isodir/.disk/md5sum.txt"
+        # Gerado em temp: $isodir pertence a root (live-build/mksquashfs), e
+        # um redirecionamento direto para $isodir/md5sum.txt falha com
+        # "Permission denied" quando o build roda como usuario comum.
+        local md5tmp
+        md5tmp=$(mktemp)
+        if ( cd "$isodir" && find . -path ./.disk/md5sum.txt -prune -o \
+                -path ./md5sum.txt -prune -o \
+                -type f -print0 | sort -z | xargs -0 -r md5sum ) > "$md5tmp" 2>/dev/null \
+            && [ -s "$md5tmp" ]; then
+            rootfs_do cp "$md5tmp" "$isodir/md5sum.txt"
+            rootfs_do cp "$md5tmp" "$isodir/.disk/md5sum.txt"
+        else
+            warn "nao consegui gerar md5sum.txt (casper-md5check vai falhar no boot)"
+        fi
+        rm -f "$md5tmp"
     fi
 
     # O parametro de boot tem que casar com o pacote instalado no rootfs:
@@ -1208,7 +1311,9 @@ make_live_iso() {
     local live_mode="live"
     [ "$BASE" = "ubuntu" ] && live_mode="casper"
 
-    cat > "$isodir/boot/grub/grub.cfg" <<EOF
+    local isogrub
+    isogrub=$(mktemp)
+    cat > "$isogrub" <<EOF
 set default=0
 set timeout=3
 set gfxpayload=text
@@ -1223,6 +1328,9 @@ menuentry "James-assistant - diagnostico" {
     initrd /live/initrd.img
 }
 EOF
+    rootfs_do cp "$isogrub" "$isodir/boot/grub/grub.cfg"
+    rootfs_do chmod 0644 "$isodir/boot/grub/grub.cfg"
+    rm -f "$isogrub"
 
     log "grub-mkrescue -> $OUTPUT"
     # O label do volume e' lido pelo live-boot para achar o squashfs, entao
@@ -1247,7 +1355,7 @@ build_alpine() {
     local outdir
     outdir=$(dirname "$OUTPUT")
     run mkdir -p "$outdir" "$work"
-    run mkdir -p "$rootfs"
+    rootfs_do mkdir -p "$rootfs"
 
     local password
     password=$(random_password)
@@ -1371,7 +1479,7 @@ build_alpine() {
             -O ^64bit,^metadata_csum,^metadata_csum_seed "${loop}p2"
 
         local esp="$work/esp" root="$work/root"
-        run mkdir -p "$esp" "$root"
+        rootfs_do mkdir -p "$esp" "$root"
         as_root mount "${loop}p1" "$esp"; CLEANUP_MOUNTS+=("$esp")
         as_root mount "${loop}p2" "$root"; CLEANUP_MOUNTS+=("$root")
 
@@ -1402,8 +1510,13 @@ write_alpine_boot() {
     local root="$1" esp="$2" loop="$3"
 
     # --- BIOS: extlinux ------------------------------------------------
-    run mkdir -p "$root/boot/extlinux"
-    cat > "$root/boot/extlinux/extlinux.conf" <<'EOF'
+    rootfs_do mkdir -p "$root/boot/extlinux"
+    # Escrito em temp e copiado: $root e' a particao da imagem (root-owned),
+    # entao um `cat >` direto falha com "Permission denied" quando o build
+    # roda como usuario comum (runner do CI).
+    local extcfg
+    extcfg=$(mktemp)
+    cat > "$extcfg" <<'EOF'
 DEFAULT james
 PROMPT 0
 TIMEOUT 30
@@ -1413,6 +1526,9 @@ LABEL james
   INITRD /boot/initramfs-lts
   APPEND root=LABEL=JAMESROOT rootfstype=ext4 rootwait rw quiet console=tty0 console=ttyS0,115200n8
 EOF
+    rootfs_do cp "$extcfg" "$root/boot/extlinux/extlinux.conf"
+    rootfs_do chmod 0644 "$root/boot/extlinux/extlinux.conf"
+    rm -f "$extcfg"
 
     # syslinux 6.x carrega ldlinux.c32 (e os libcom*.c32) do MESMO diretorio do
     # ldlinux.sys. Sem eles o boot para em "Failed to load ldlinux.c32". O
@@ -1425,7 +1541,7 @@ EOF
         local f
         for f in "$c32dir"/*.c32; do
             [ -f "$f" ] || continue
-            run cp "$f" "$root/boot/extlinux/"
+            rootfs_do cp "$f" "$root/boot/extlinux/"
         done
         log "modulos .c32 copiados de $c32dir"
     else
@@ -1480,8 +1596,11 @@ EOF
     fi
 
     # --- UEFI: GRUB standalone -----------------------------------------
-    run mkdir -p "$esp/EFI/BOOT"
-    local grubcfg="$esp/EFI/BOOT/grub.cfg"
+    rootfs_do mkdir -p "$esp/EFI/BOOT"
+    # grub.cfg escrito em temp e copiado: a ESP esta' montada a partir de uma
+    # particao do loop (root-owned), entao um `cat >` direto falharia sem sudo.
+    local grubcfg
+    grubcfg=$(mktemp)
     cat > "$grubcfg" <<'EOF'
 set default=0
 set timeout=3
@@ -1492,6 +1611,8 @@ menuentry "James-assistant (Alpine)" {
     initrd /boot/initramfs-lts
 }
 EOF
+    rootfs_do cp "$grubcfg" "$esp/EFI/BOOT/grub.cfg"
+    rootfs_do chmod 0644 "$esp/EFI/BOOT/grub.cfg"
 
     if command -v grub-mkstandalone >/dev/null 2>&1; then
         # grub-mkstandalone embute o grub.cfg: a ESP nao depende do modulo
@@ -1511,6 +1632,7 @@ EOF
         warn "grub-mkstandalone ausente (pacote grub-efi-amd64-bin)"
     fi
 
+    rm -f "$grubcfg"
     sync
 }
 
