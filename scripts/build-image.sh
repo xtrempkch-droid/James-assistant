@@ -558,12 +558,36 @@ stage_model() {
 write_credentials() {
     local outdir="$1" password="$2"
     local file="$outdir/credentials.txt"
-    run mkdir -p "$outdir"
+    run mkdir -p "$outdir" 2>/dev/null \
+        || { as_root mkdir -p "$outdir"; as_root chown "$(id -u):$(id -g)" "$outdir" 2>/dev/null || true; }
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] escreveria %s\n' "$file"
         return 0
     fi
-    cat > "$file" <<EOF
+    # Arquivo em temp e copia com as_root: $outdir pode ser root-owned (ex.:
+    # um diretorio montado de outro container) e um `cat >` direto falharia
+    # DEPOIS da imagem pronta, deixando o operador sem a senha do usuario hub.
+    local credtmp
+    credtmp=$(mktemp)
+    # Texto especifico por base: no Alpine nao existe systemctl, e mandar o
+    # operador rodar `systemctl status` numa maquina sem systemd e' o tipo de
+    # erro que faz alguem concluir que a instalacao falhou.
+    local como_ver como_logar
+    if [ "$BASE" = "alpine" ]; then
+        como_ver="rc-service james-hub status   /   rc-status default"
+    else
+        como_ver="systemctl status james-hub.target   /   systemctl status hub.service"
+    fi
+
+    if [ "$BASE" = "debian" ]; then
+        como_logar="No instalador (opcao \"Start installer\") voce escolhe a senha do
+usuario hub. Na sessao LIVE a senha e' a desta pagina."
+    else
+        como_logar="A maquina inicia sozinha, sem menu. No console aparece \"login:\":
+digite o usuario e a senha abaixo. Por SSH, use o mesmo par."
+    fi
+
+    cat > "$credtmp" <<EOF
 James-assistant - credenciais da imagem
 Gerado em $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Base: $BASE   Perfil: $PROFILE
@@ -571,14 +595,23 @@ Base: $BASE   Perfil: $PROFILE
 Usuario: hub
 Senha:   $password
 
+$como_logar
+
+Depois de entrar, para virar root:
+    sudo -i
+
 Troque a senha no primeiro boot:
     passwd hub
 
-Login de root por senha esta desabilitado. Acesso administrativo e' via:
-    sudo -i  (usuario hub)
-    ssh hub@<ip>  (com chave)
+Login de root por senha esta desabilitado de proposito.
+
+Ver se o Hub subiu:
+    $como_ver
+    curl -s http://127.0.0.1:8080/v1/health
 EOF
-    chmod 0600 "$file"
+    as_root cp "$credtmp" "$file"
+    as_root chmod 0600 "$file"
+    rm -f "$credtmp"
     log "credenciais em $file"
 }
 
@@ -1011,6 +1044,80 @@ as_root_list_iso() {
     printf '%s' "$found"
 }
 
+# Escreve o .sha256 ao lado da imagem. Usa temp + as_root porque $outdir
+# pode ser root-owned; um redirecionamento direto falha depois que a imagem
+# ja' esta' pronta, o que e' o pior momento possivel para abortar.
+write_sha256() {
+    local outdir="$1" target="$2"
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    local name tmpsum
+    name=$(basename "$target")
+    tmpsum=$(mktemp)
+    ( cd "$outdir" && sha256sum "$name" ) > "$tmpsum" 2>/dev/null \
+        || { rm -f "$tmpsum"; warn "nao consegui calcular o sha256 de $name"; return 0; }
+    as_root cp "$tmpsum" "$outdir/$name.sha256"
+    rm -f "$tmpsum"
+}
+
+# Define a senha do usuario hub e libera acesso administrativo numa imagem
+# ALPINE/UBUNTU (no Debian o preseed cuida disso).
+#
+# Sem isto o credentials.txt gerado ao lado da imagem MENTE: ele anuncia
+# "Usuario: hub / Senha: X", mas install.sh cria o hub com shell nologin e
+# sem senha. O operador que recebe o pendrive liga a maquina, ve `login:`,
+# tenta a senha do papel e nao consegue entrar -- sem nenhuma pista do
+# motivo. Numa imagem de instalacao em massa isso e' bloqueador: ninguem
+# consegue administrar a maquina.
+#
+# O que faz, dentro do chroot:
+#   - atribui a senha gerada ao usuario hub (chpasswd, que faz o hash)
+#   - troca o shell nologin por um shell real
+#   - habilita sudo NOPASSWD para hub (o usuario de servico roda os servicos;
+#     o operador usa `sudo -i` para virar root)
+#   - bloqueia login de root por senha, como no Debian (acesso so' via hub)
+set_image_accounts() {
+    local rootfs="$1" password="$2"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] definiria senha do usuario hub e sudo em %s\n' "$rootfs"
+        return 0
+    fi
+
+    # chpasswd existe nos dois (busybox no Alpine, pacote passwd no Ubuntu) e
+    # faz o hash conforme o /etc/shadow local. `-e` NAO e' usado: a senha vai
+    # em claro pelo stdin, nunca por argumento de linha de comando.
+    chroot_exec "$rootfs" "printf 'hub:%s\\n' '$password' | chpasswd" \
+        || warn "nao consegui definir a senha do usuario hub"
+
+    # nologin impede login interativo mesmo com senha correta.
+    #
+    # O sed usa ENDERECO (/^hub:/) em vez de um padrao com 6 grupos de
+    # captura: o busybox sed do Alpine aceita a forma longa e retorna 0 SEM
+    # alterar nada, ou seja, a falha e' silenciosa. Com endereco + `s|:[^:]*$|`
+    # so' o ultimo campo da linha do hub e' reescrito, e o uid/gid/home ficam
+    # intactos.
+    local shell="/bin/sh"
+    [ -x "$rootfs/bin/bash" ] && shell="/bin/bash"
+
+    # Apenas /etc/passwd: o ultimo campo de /etc/shadow e' reservado, e
+    # reescreve-lo pode confundir chage/passwd.
+    chroot_exec "$rootfs" "sed -i '/^hub:/s|:[^:]*\$|:${shell}|' /etc/passwd" 2>/dev/null || true
+
+    # Verificacao explicita: sem ela, um sed que nao casa deixa o hub com
+    # nologin e o operador descobre isso so' no console, sem conseguir entrar.
+    if ! chroot_exec "$rootfs" "grep -q '^hub:.*:${shell}\$' /etc/passwd"; then
+        warn "shell do usuario hub NAO foi alterado; login interativo vai falhar"
+    fi
+
+    chroot_exec "$rootfs" "printf 'hub ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/90-hub && chmod 0440 /etc/sudoers.d/90-hub" \
+        || warn "nao consegui criar /etc/sudoers.d/90-hub"
+
+    chroot_exec "$rootfs" "passwd -l root" 2>/dev/null \
+        || warn "nao consegui bloquear a senha de root"
+
+    log "conta hub configurada (senha + shell + sudo)"
+}
+
 # Localiza a ISO produzida e move para --output.
 finalize_iso() {
     local search_dir="$1" outdir="$2" password="$3"
@@ -1030,7 +1137,7 @@ finalize_iso() {
         # no diretorio de trabalho do usuario; cp de arquivo root-owned e'
         # legivel, mas o go+rx do diretorio de origem pode nao estar.
         as_root cp "$iso" "$OUTPUT"
-        ( cd "$outdir" && sha256sum "$(basename "$OUTPUT")" > "$(basename "$OUTPUT").sha256" )
+        write_sha256 "$outdir" "$OUTPUT"
     fi
 
     write_credentials "$outdir" "$password"
@@ -1089,6 +1196,7 @@ build_ubuntu() {
     stage_model "$rootfs"
     run_install_in_chroot "$rootfs"
     purge_affinity_dropins "$rootfs"
+    set_image_accounts "$rootfs" "$password"
     # Depois do install.sh: ele nao mexe em systemd-networkd, mas o rootfs
     # precisa existir primeiro.
     write_live_network "$rootfs"
@@ -1340,7 +1448,7 @@ EOF
     [ -f "$OUTPUT" ] || die "grub-mkrescue nao produziu $OUTPUT"
     log "imagem: $(du -h "$OUTPUT" | cut -f1)"
 
-    ( cd "$outdir" && sha256sum "$(basename "$OUTPUT")" > "$(basename "$OUTPUT").sha256" )
+        write_sha256 "$outdir" "$OUTPUT"
     write_credentials "$outdir" "$password"
     report_success
 }
@@ -1437,6 +1545,7 @@ build_alpine() {
     chroot_exec "$rootfs" "rc-update add networking default || true"
 
     run_install_in_chroot "$rootfs"
+    set_image_accounts "$rootfs" "$password"
 
     # --- disco cru ---------------------------------------------------------
     local model_mb=0
@@ -1498,7 +1607,7 @@ build_alpine() {
     if [ "$DRY_RUN" -eq 0 ]; then
         write_credentials "$outdir" "$password"
         log "imagem: $(du -h "$OUTPUT" | cut -f1)"
-        ( cd "$outdir" && sha256sum "$(basename "$OUTPUT")" > "$(basename "$OUTPUT").sha256" )
+        write_sha256 "$outdir" "$OUTPUT"
     else
         write_credentials "$outdir" "$password"
     fi

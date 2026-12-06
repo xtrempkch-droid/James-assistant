@@ -4,6 +4,40 @@ Este tutorial assume que a instalação do [`README.md`](README.md) terminou:
 `james-hub.target` ativo, `/memoria` montada e os configs em `/config`.
 Todos os comandos foram executados neste repositório antes de entrar aqui.
 
+## 0-A. Chegou por um pendrive? Comece aqui
+
+Se a máquina foi instalada a partir de uma imagem pronta, o sistema já está
+pronto: você não precisa instalar nada nem responder perguntas. Os passos são
+só estes.
+
+| Imagem | Ao ligar | Precisa escolher algo? |
+|---|---|---|
+| Alpine (`.img`, 4 GB) | inicia sozinho, sistema já no disco | não |
+| Ubuntu (`.img`, 823 MB) | inicia sozinho, roda ao vivo | não |
+| Debian (`.iso`, 1,3 GB) | menu com 5 s de espera | não, se não tocar em nada |
+
+1. Ligue a máquina com o pendrive; escolha boot por USB na BIOS/UEFI.
+2. Não toque em nada e espere a tela de `login:`.
+3. Entre como **`hub`** com a senha do `credentials.txt` (fica ao lado da
+   imagem que você gravou).
+4. Rode `sudo -i` se precisar de root.
+5. Verifique: `curl -s http://127.0.0.1:8080/v1/health` deve responder
+   `{"ok": true, ...}`.
+
+Duas coisas que costumam confundir:
+
+- **A tela de `login:` não é erro.** O Hub e os serviços já subiram; o prompt
+  existe porque é um Linux normal esperando alguém entrar.
+- **`/v1/ask` responde 503** enquanto não houver `.gguf` em `/models` e os
+  binários (`llama-server`, `kokoro-server`, `sherpa-onnx-wake`) instalados.
+  `503 modelo indisponivel` é a resposta correta do contrato, não uma falha
+  de instalação.
+
+Atenção na diferença entre as imagens: **Alpine grava no disco** (é uma imagem
+de disco pronta); **Ubuntu e Debian rodam ao vivo** e esquecem tudo ao
+desligar. No Debian há a opção "Start installer" no menu para instalar no
+disco de verdade.
+
 ## 0. Instalar ou reinstalar
 
 Se você chegou por uma imagem de pendrive, o `install.sh` já rodou e este

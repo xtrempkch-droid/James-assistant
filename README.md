@@ -194,6 +194,65 @@ Se a memória já estiver montada, omita `--mount`; use `--dry-run` para só ver
 (com instalador), Alpine 3.20 e Ubuntu 24.04, já com o James-assistant
 instalado por `install.sh`. Dispare em Actions > build-image > Run workflow.
 
+#### O que acontece ao dar boot em cada uma
+
+As três **não são iguais**, e a diferença importa para quem não é técnico.
+Nenhuma delas pede senha de instalação, resposta de pergunta ou escolha de
+partição no caminho padrão.
+
+| Imagem | Ao ligar a máquina | Instala no disco? | Passos humanos |
+|---|---|---|---|
+| `james-assistant-alpine-*.img` (4 GB) | inicia sozinha, sem menu | **sim, já está instalado** — é um disco pronto | nenhum |
+| `james-assistant-ubuntu-*.img` (823 MB) | inicia sozinha, sem menu | **não** — roda ao vivo da mídia | nenhum |
+| `james-assistant-debian-*.iso` (1,3 GB) | menu por 5 s; sem tocar, entra no sistema ao vivo | **não** por padrão; há uma entrada "Start installer" no menu | nenhum (padrão) ou escolher o instalador |
+
+O Alpine é o único que instala sozinho no sentido literal: a imagem é um disco
+inteiro, já com sistema de arquivos, serviços habilitados e o Hub pronto. Você
+grava no pendrive, dá boot e em ~30 s o Hub responde em `:8080`.
+
+Debian e Ubuntu são **sistemas ao vivo**: sobem da mídia e funcionam, mas nada
+é gravado no disco da máquina. Toda alteração se perde no desligamento. No
+Debian existe a opção "Start installer" no menu, que aí sim grava no disco; esse
+caminho (particionamento + preseed) é o que menos foi testado.
+
+#### Gravar o pendrive
+
+```bash
+# Descubra o device do pendrive (NAO erre: dd apaga o disco inteiro)
+lsblk
+
+# Grave (exemplo com /dev/sdX — troque pelo seu)
+sudo dd if=james-assistant-alpine-gpu-simples.img of=/dev/sdX bs=8M \
+  status=progress oflag=sync
+sync
+```
+
+#### Primeiro boot, do começo
+
+1. Grave a imagem no pendrive (comando acima).
+2. Ligue a máquina com o pendrive e escolha boot por USB na BIOS/UEFI.
+3. **Não toque em nada.** No Alpine e no Ubuntu o sistema entra sozinho; no
+   Debian o menu escolhe a primeira opção após 5 segundos.
+4. Aguarde. Aparece `login:` no console — isso é normal, o sistema já está
+   rodando por trás.
+5. Entre com o usuário `hub` e a senha do arquivo `credentials.txt`, que é
+   gerado **ao lado da imagem** no mesmo diretório do artefato.
+6. Confira que o Hub subiu:
+
+   ```bash
+   curl -s http://127.0.0.1:8080/v1/health
+   # {"ok": true, "version": "1.0.0", ...}
+   ```
+
+Se esquecer a senha: entre pelo console como `hub` com a senha antiga, rode
+`sudo passwd hub`, ou (se não houver acesso) regrave o pendrive — a imagem
+original continua intacta no seu computador.
+
+O que **não** funciona sem configuração adicional: as respostas do assistente
+(`POST /v1/ask` devolve `503 modelo indisponivel`). O sistema sobe completo,
+mas os binários externos e os `.gguf` não estão na imagem por padrão. Para
+embutir o modelo, use `include_model` ao disparar o workflow.
+
 Para embutir o modelo, marque `include_model`. O `model` aceita `recommended`
 (padrão) e o workflow resolve URL, nome do arquivo e sha256 sozinho a partir de
 `config/model-sources.json` — não é preciso configurar variável de repositório.
