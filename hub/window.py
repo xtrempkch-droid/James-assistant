@@ -334,6 +334,11 @@ class WindowManager:
 
             logger.info("janela %s finalizada", window_id)
 
+    def count(self) -> int:
+        """Quantidade de janelas registradas (inclui as em ENCERRANDO/SUMARIZANDO)."""
+        with self._lock:
+            return len(self._windows)
+
     def expire_idle(self, silence_s: float) -> list[str]:
         """Lista as janelas abertas que passaram do TTL de silencio.
 
