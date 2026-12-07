@@ -298,6 +298,22 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # ---------------------------------------------------------------
+      # FIX EACCES: o build roda dentro de chroot/mount como root, entao
+      # out/ e out/credentials.txt podem sair com dono root e modo 600.
+      # O upload-artifact roda como `runner` e nao consegue ler o arquivo
+      # na hora de zipar. Aqui devolvemos posse e leitura ao runner.
+      # ---------------------------------------------------------------
+      - name: Corrigir permissoes dos artefatos
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d out ]; then
+            sudo chown -R "$(id -u):$(id -g)" out
+            chmod -R u+rwX,go+rX out
+            ls -la out
+          fi
+
       - name: Upload do artefato
         uses: actions/upload-artifact@v4
         with:
