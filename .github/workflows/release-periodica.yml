@@ -1,0 +1,114 @@
+name: release-periodica
+
+on:
+  schedule:
+    # Todo dia às 03:00 UTC. O job "verificar" decide se já passaram 120
+    # dias desde a última release; se não, encerra sem fazer nada.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Forçar criação da tag mesmo se < 120 dias"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-periodica
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Decide se é hora de criar release. Usa a data de criação do ref da
+  # tag (não a data do commit, que pode ser bem anterior).
+  # ---------------------------------------------------------------------
+  verificar:
+    name: verificar intervalo
+    runs-on: ubuntu-24.04
+    outputs:
+      criar: ${{ steps.check.outputs.criar }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Checkout (com tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checar última tag v*
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+
+          latest_tag=$(git for-each-ref \
+            --sort=-creatordate \
+            --format='%(refname:short)' \
+            'refs/tags/v*' | head -n1 || true)
+
+          if [ -z "$latest_tag" ]; then
+            echo "::notice::nenhuma tag v* anterior; criando a primeira."
+            criar="true"
+            diff_days="n/a"
+          else
+            latest_ts=$(git for-each-ref \
+              --format='%(creatordate:unix)' \
+              "refs/tags/$latest_tag" | head -n1)
+            now_ts=$(date -u +%s)
+            diff_days=$(( (now_ts - latest_ts) / 86400 ))
+            echo "última tag: $latest_tag (criada há $diff_days dias)"
+
+            if [ "$FORCE" = "true" ]; then
+              echo "::notice::force=true; criando release."
+              criar="true"
+            elif [ "$diff_days" -ge 120 ]; then
+              criar="true"
+            else
+              criar="false"
+            fi
+          fi
+
+          # Tag de hoje, formato vYYYY.MM.DD.
+          tag="v$(date -u +%Y.%m.%d)"
+
+          # Idempotência: se a tag já existe (rodada dupla no mesmo dia),
+          # não tenta de novo.
+          if git rev-parse "$tag" >/dev/null 2>&1; then
+            echo "::warning::tag $tag já existe; nada a fazer."
+            criar="false"
+          fi
+
+          echo "criar=$criar" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag"   >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------
+  # Cria a tag e empurra. O push, feito com PAT, dispara build-image.yml
+  # (que constrói as 3 bases e cria a release).
+  # ---------------------------------------------------------------------
+  tag:
+    name: criar tag e disparar build
+    needs: verificar
+    if: needs.verificar.outputs.criar == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (com tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Sem PAT, o push com GITHUB_TOKEN NÃO dispara build-image.yml
+          # (proteção do GitHub contra loops de workflow).
+          token: ${{ secrets.RELEASE_PAT }}
+
+      - name: Criar e empurrar tag
+        env:
+          TAG: ${{ needs.verificar.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release automática $TAG (janela de 120 dias)"
+          git push origin "$TAG"
+          echo "::notice::tag $TAG empurrada. build-image.yml deve iniciar em seguida e criar a release."
