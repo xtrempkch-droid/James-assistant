@@ -276,12 +276,34 @@ devices no período. O raw é removido do disco depois que o DB confirma.
 
 ## 5. Painel admin
 
-O admin escuta em loopback; acesse via túnel SSH ou direto na máquina:
+O painel escuta em `0.0.0.0:8090` (configuravel em `admin.json`). Acesse
+direto do navegador, na mesma rede:
 
 ```bash
-# De outra máquina:
-ssh -L 8090:127.0.0.1:8090 usuario@servidor
-# Depois abra http://127.0.0.1:8090/admin/ no navegador local.
+# Sem tunel, de qualquer maquina da rede local:
+#   http://<ip-do-servidor>:8090/admin/
+```
+
+O bind vem de `listen_host`/`listen_port` em `/config/admin.json` — nao da
+linha de comando. E' o que permite mudar o endereco pelo proprio painel.
+`hub.admin` recusa qualquer host fora de loopback/RFC1918.
+
+Fora da rede local, use tunel SSH:
+
+```bash
+ssh -L 8090:127.0.0.1:8090 hub@servidor
+# depois abra http://127.0.0.1:8090/admin/
+```
+
+O túnel exige `AllowTcpForwarding` habilitado no sshd. O Alpine vem com `no`
+(endurecimento do pacote), o que faz o túnel abrir a porta e as conexões
+ficarem penduradas — o navegador não carrega nada. O `install.sh` troca para
+`local` automaticamente; numa imagem antiga, confira e corrija:
+
+```bash
+sudo sshd -T | grep allowtcpforwarding       # precisa ser local ou yes
+sudo sed -i 's|^AllowTcpForwarding no|AllowTcpForwarding local|' /etc/ssh/sshd_config
+sudo sshd -t && sudo rc-service sshd restart
 ```
 
 Login com `admin` e a senha definida no passo 5 da instalação (não a senha

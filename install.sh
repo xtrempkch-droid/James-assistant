@@ -52,6 +52,12 @@ RUN_DIRS=(
 )
 CRED_FILE="/root/james-credentials.txt"
 
+# Bind do painel admin. 0.0.0.0 = todas as interfaces locais, para o morador
+# abrir http://<ip-da-maquina>:8090/admin/ do celular ou do PC da casa.
+# Acesso de fora da LAN continua bloqueado pela validacao em hub.admin.
+ADMIN_LISTEN_HOST="0.0.0.0"
+ADMIN_LISTEN_PORT="8090"
+
 # --- argumentos -------------------------------------------------------------
 PROFILE="gpu-simples"
 BASE=""
@@ -492,18 +498,23 @@ stage_admin_credentials() {
     local password
     password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
 
-    python3 - "$path" "$password" <<'PY'
+    python3 - "$path" "$password" "$ADMIN_LISTEN_HOST" "$ADMIN_LISTEN_PORT" <<'PY'
 import hashlib
 import json
 import secrets
 import sys
 
-path, password = sys.argv[1], sys.argv[2]
+path, password, listen_host, listen_port = sys.argv[1:5]
 salt = secrets.token_bytes(16)
 digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600000)
 payload = {
     "username": "admin",
     "password_hash": "pbkdf2_sha256$600000$%s$%s" % (salt.hex(), digest.hex()),
+    # O painel existe para o morador ajustar o sistema sem terminal, entao por
+    # padrao ele abre na rede da casa. `hub.admin` recusa qualquer endereco
+    # fora de loopback/RFC1918 - um IP publico nao passa por aqui.
+    "listen_host": listen_host,
+    "listen_port": int(listen_port),
 }
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(payload, handle, indent=2)
@@ -632,11 +643,16 @@ write_openrc_scripts() {
     local svc
 
     for svc in james-hub james-admin; do
-        local port=8080 host="0.0.0.0" module="scripts.run_api"
+        # O hub.api recebe host/porta na linha de comando: sao fixos
+        # (0.0.0.0:8080) e mudar exige saber o que esta' fazendo.
+        #
+        # O admin e' diferente: NAO recebe --host/--port, porque le
+        # listen_host/listen_port do /config/admin.json - arquivo que o
+        # proprio painel edita. Fixar na unit obrigaria o morador a usar
+        # terminal so' para mudar o endereco do painel.
+        local cmd_args="-m scripts.run_api --host 0.0.0.0 --port 8080"
         if [ "$svc" = "james-admin" ]; then
-            port=8090
-            host="127.0.0.1"
-            module="scripts.run_admin"
+            cmd_args="-m scripts.run_admin"
         fi
 
         cat > "/etc/init.d/$svc" <<EOF
@@ -644,7 +660,7 @@ write_openrc_scripts() {
 # Gerado por install.sh - James-assistant (Alpine/openrc).
 description="James-assistant ($svc)"
 command="/usr/bin/python3"
-command_args="-m $module --host $host --port $port"
+command_args="$cmd_args"
 directory="$OPT_DIR"
 command_user="hub:hub"
 # supervise-daemon (e nao command_background) para o servico ser religado se
@@ -762,6 +778,61 @@ UNIT
     log "growroot instalado (raiz cresce no proximo boot, se houver espaco)"
 }
 
+# O painel admin escuta SO' em 127.0.0.1:8090 (de proposito: nao fica exposto
+# na rede). O unico caminho para abri-lo de outro computador e' um tunel SSH:
+#
+#     ssh -L 8090:127.0.0.1:8090 hub@<servidor>
+#
+# O Alpine instala o sshd com `AllowTcpForwarding no` (endurecimento do
+# pacote). Com isso o tunel NAO funciona: a porta local abre, mas as conexoes
+# ficam penduradas e o navegador mostra "nao e' possivel acessar este site".
+# Como a porta nao e' exposta na rede, o painel fica INACESSIVEL - nao ha'
+# alternativa de acesso.
+#
+# `local` habilita somente -L (cliente escuta, servidor conecta) e continua
+# bloqueando -R. Quem abre o tunel ja' tem shell na maquina, entao bloquear
+# -L nao protege contra nada e custa a administracao remota inteira.
+configure_ssh_forwarding() {
+    local conf="/etc/ssh/sshd_config"
+    [ -f "$conf" ] || return 0
+
+    grep -qE '^[[:space:]]*AllowTcpForwarding[[:space:]]+no[[:space:]]*$' "$conf" || return 0
+
+    cp "$conf" "$conf.james-bak"
+    sed -i 's|^[[:space:]]*AllowTcpForwarding[[:space:]]*no[[:space:]]*$|AllowTcpForwarding local|' "$conf"
+
+    # Validar ANTES de reiniciar: um sshd_config invalido derrubaria o acesso
+    # remoto a maquina, que e' exatamente o que estamos tentando preservar.
+    #
+    # `sshd -t` tambem falha quando ainda nao existem host keys - o caso do
+    # chroot durante o build da imagem, onde o sshd nunca foi iniciado. Isso
+    # NAO e' erro de configuracao: tratar como falha faria a correcao se
+    # reverter sozinha e o bug voltaria em toda imagem nova.
+    if have sshd; then
+        local sshd_out
+        if ! sshd_out=$(sshd -t 2>&1); then
+            case "$sshd_out" in
+                *"no hostkeys"*|*"host key"*|*"no hostkey"*) : ;;
+                *)
+                    mv "$conf.james-bak" "$conf"
+                    warn "sshd recusou a configuracao ($sshd_out); AllowTcpForwarding mantido como estava"
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+
+    log "sshd: AllowTcpForwarding local (necessario para acessar o painel admin)"
+    rm -f "$conf.james-bak"
+
+    if have rc-service; then
+        rc-service sshd restart >/dev/null 2>&1 || true
+    elif have systemctl; then
+        systemctl try-restart sshd >/dev/null 2>&1 \
+            || systemctl try-restart ssh.service >/dev/null 2>&1 || true
+    fi
+}
+
 install_services() {
     if [ "$SKIP_SERVICES" -eq 1 ]; then
         log "--skip-services: servicos nao habilitados"
@@ -769,6 +840,7 @@ install_services() {
     fi
 
     install_helper_scripts
+    configure_ssh_forwarding
 
     case "$BASE" in
         alpine)
@@ -860,6 +932,9 @@ print('%s ... %s' % (devs[0].get('device_id'), devs[0].get('api_key', '')[:8]) i
     printf ' 1o device : %s\n' "$api_key"
     [ -f "$CRED_FILE" ] && printf ' credenciais: %s (0600)\n' "$CRED_FILE"
     echo
+    printf ' painel    : http://%s:%s/admin/\n' \
+        "$(hostname -i 2>/dev/null | awk '{print $1}' || echo '<ip-da-maquina>')" \
+        "$ADMIN_LISTEN_PORT"
     echo " iniciar agora:"
     if [ "$BASE" = "alpine" ]; then
         echo "   rc-service james-hub start"

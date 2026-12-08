@@ -19,15 +19,15 @@ em três portas:
 | Porta | O que é | Precisa de senha? |
 |---|---|---|
 | `8080` | **Hub** — é por aqui que os aparelhos da casa conversam com ele | sim, `X-API-Key` |
-| `8090` | **Admin** — painel para configurar modelos e prioridades | sim, usuário e senha |
+| `8090` | **Painel admin** — ajustar o sistema sem terminal | sim, usuário e senha |
 | `22` | **SSH** — acesso ao terminal, para você administrar | sim, usuário `hub` |
 
 O endereço na rede é o que aparece quando você olha o IP da máquina. No caso
 desta instalação: **`192.168.0.3`**.
 
-> Não confunda: o Hub (`8080`) atende os aparelhos de voz. O Admin (`8090`)
-> atende **você**, e só aceita conexão de dentro da própria máquina. Para abrir
-> o painel do seu computador, use o túnel da seção 9.
+> Não confunda: o Hub (`8080`) atende os aparelhos de voz. O painel (`8090`)
+> atende **você**. Ele abre direto do navegador pela rede local —
+> `http://192.168.0.3:8090/admin/` — sem precisar de terminal (seção 9).
 
 ---
 
@@ -416,32 +416,105 @@ O `0 users` é normal: não há ninguém logado no console físico.
 
 ---
 
-## 9. O painel administrativo
+## 9. O painel administrativo (sem terminal)
 
-O painel só aceita conexão de dentro da própria máquina — de propósito, para
-não ficar exposto na rede. Para abrir do seu computador, crie um túnel:
+O painel é a forma de ajustar o sistema **sem digitar comando**: ver o estado
+dos modelos, editar prioridades, reconstruir o índice de busca.
 
-```bash
-ssh -L 8090:127.0.0.1:8090 hub@192.168.0.3
+### Abrir do seu computador, celular ou tablet
+
+Não precisa de túnel, nem de terminal. Na mesma rede da máquina, abra o
+navegador em:
+
+```
+http://192.168.0.3:8090/admin/
 ```
 
-Deixe esse terminal aberto e, no navegador do **seu** computador, acesse:
+O endereço é o IP do servidor (o mesmo que você usa para SSH). Entre com:
 
-```
-http://127.0.0.1:8090/admin/
-```
-
-Entre com o usuário `admin` e a senha que está em `/root/james-credentials.txt`
-(linha começando com `admin`):
+- **usuário**: `admin`
+- **senha**: a que está em `/root/james-credentials.txt` (linha começando com
+  `admin`). Para ver, no console da máquina ou por SSH:
 
 ```bash
 sudo grep admin /root/james-credentials.txt
 ```
 
-Se o comando acima **não devolver nada**, a senha do painel foi perdida (isso
-pode acontecer se o arquivo de credenciais for reescrito). O arquivo
-`/config/admin.json` guarda só o *hash* — a senha em claro é irrecuperável.
-Defina uma nova:
+> **Se a página não abrir**, confira na máquina se o painel está de pé:
+>
+> ```bash
+> sudo netstat -ltn | grep 8090
+> ```
+>
+> Precisa aparecer `0.0.0.0:8090` (aceita da rede). Se aparecer
+> `127.0.0.1:8090`, o painel está preso na própria máquina — corrija com:
+>
+> ```bash
+> sudo python3 -c "import json;p='/config/admin.json';d=json.load(open(p));d['listen_host']='0.0.0.0';json.dump(d,open(p,'w'),indent=2)"
+> sudo rc-service james-admin restart
+> ```
+>
+> Se nada aparecer, o serviço está parado: `sudo rc-service james-admin restart`
+> e veja `sudo tail -20 /var/log/james-admin.log`.
+
+### É seguro deixar aberto na rede?
+
+Sim, dentro de casa. O painel tem:
+
+- login com senha (hash PBKDF2, 600 mil iterações);
+- cookie de sessão assinado, `HttpOnly` e `SameSite=Strict`;
+- **token CSRF** em toda alteração — um site malicioso aberto no seu navegador
+  não consegue alterar nada no painel;
+- limite de tentativas de login por IP.
+
+O que ele **não** tem é TLS: dentro da sua rede local isso é aceitável (o
+tráfego não sai de casa). Se você quiser acessar de **fora** de casa, use o
+túnel SSH da seção abaixo — não abra a porta no roteador.
+
+O sistema também recusa um `listen_host` que não seja da rede local: colocar um
+IP público no `admin.json` faz o painel não subir.
+
+### O que dá para fazer no painel
+
+| Aba | O que faz |
+|---|---|
+| **Models** | ver os modelos, o arquivo de cada um, GPU e porta. Editar `models.json` com validação antes de gravar |
+| **Priorities** | editar `priorities.json` (prioridade por modelo e por aparelho) |
+| **Rebuild** | reconstruir o índice de busca de `/memoria` a partir das conversas brutas |
+
+Toda alteração já reinicia o necessário. O painel avisa que mudanças em
+`models.json` só valem depois de reiniciar o Hub — o botão de restart está na
+própria página.
+
+### Acessar de fora de casa (túnel SSH)
+
+Se estiver em outra rede, faça o túnel por SSH:
+
+```bash
+ssh -L 8090:127.0.0.1:8090 hub@192.168.0.3
+```
+
+Deixe esse terminal aberto e acesse `http://127.0.0.1:8090/admin/` no navegador
+do seu computador.
+
+> Se o túnel abrir e o navegador **não carregar nada**, o servidor pode estar
+> recusando túneis. Verifique na máquina:
+>
+> ```bash
+> sudo sshd -T | grep allowtcpforwarding
+> ```
+>
+> Precisa ser `local` ou `yes`. Se for `no`:
+>
+> ```bash
+> sudo sed -i 's|^AllowTcpForwarding no|AllowTcpForwarding local|' /etc/ssh/sshd_config
+> sudo sshd -t && sudo rc-service sshd restart
+> ```
+
+### Se a senha do painel foi perdida
+
+O `/config/admin.json` guarda só o *hash*; a senha em claro existe uma única
+vez, no arquivo de credenciais. Se a linha do admin sumiu de lá:
 
 ```bash
 sudo james-reset-admin-password
@@ -452,18 +525,10 @@ senha do admin definida
   usuario : admin
   senha   : KwZg1QosawEt_aXt5JBCLYH7
   arquivo : /root/james-credentials.txt (0600)
-
-reinicie o painel para aplicar:
-  sudo rc-service james-admin restart      # Alpine
 ```
 
 Isso **não** afeta o Hub (`:8080`) nem os aparelhos: só troca o acesso ao
 painel.
-
-Pelo painel você pode ver o estado dos modelos, editar as prioridades e
-reconstruir o índice de busca. Toda alteração feita ali já reinicia o necessário.
-
----
 
 ## 10. Os aparelhos da casa (e as chaves de API)
 
@@ -668,7 +733,9 @@ As mensagens mais comuns:
 | O `rc-status` mostra `crashed` | erro de configuração | `sudo tail -30 /var/log/james-hub.log` |
 | O contador de reinícios só cresce | ciclo de queda | ler o log; a primeira linha de `ERROR` é a causa |
 | A senha do `hub` não funciona | senha trocada ou digitada errada | seção 2, arquivo de credenciais |
-| O painel admin não abre | falta o túnel SSH | seção 9 |
+| O painel admin não abre pelo IP da rede | painel preso em `127.0.0.1` | `sudo netstat -ltn \| grep 8090`; precisa ser `0.0.0.0:8090` (seção 9) |
+| O painel admin não abre: conexão recusada | serviço parado | `sudo rc-service james-admin restart` |
+| Pelo túnel SSH o navegador fica carregando | `AllowTcpForwarding no` no sshd | `sudo sshd -T \| grep allowtcpforwarding`; se `no`, ver seção 9 |
 | `sudo grep admin /root/james-credentials.txt` não mostra nada | senha do painel perdida | `sudo james-reset-admin-password` (seção 9) |
 | `/v1/chime` e `/v1/greeting` respondem `204` | ainda não há áudio gerado | normal; o `kokoro-server` não está instalado |
 | A máquina não liga o Hub depois de reiniciar | serviço não habilitado | `sudo rc-update add james-hub default` |

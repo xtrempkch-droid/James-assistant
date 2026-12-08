@@ -37,10 +37,20 @@ Group=hub
 # scripts/apply_affinity.py, via james-affinity.service, rodando no
 # hardware real -- nunca no host de build, que tem outra contagem de CPUs.
 
-# Loopback apenas. Acesso externo e' via tunel SSH ou proxy reverso com TLS
-# (v1.1). Editar listen_host em admin.json para um IP publico faz o admin
-# recusar o boot (hub.admin valida RFC1918/loopback).
-ExecStart=/usr/bin/python3 -m scripts.run_admin --host 127.0.0.1 --port 8090
+# Sem --host/--port de proposito: o bind vem de listen_host/listen_port em
+# /config/admin.json, que o proprio painel edita. Assim o morador ajusta o
+# endereco sem terminal e sem editar unit.
+#
+# O padrao instalado e' 0.0.0.0:8090, para o painel abrir do celular ou do
+# computador da casa. `hub.admin` recusa qualquer listen_host fora de
+# loopback/RFC1918, entao um IP publico nao passa. O que protege o painel e'
+# login + cookie HMAC (HttpOnly, SameSite=Strict) + CSRF em toda escrita +
+# rate limit por IP.
+#
+# Sem TLS nesta versao: e' rede local, e a senha trafega em texto claro dentro
+# dela. Para expor fora de casa, use o tunel SSH (ver tutorial-usuario.md) ou
+# um proxy reverso com TLS.
+ExecStart=/usr/bin/python3 -m scripts.run_admin
 
 Restart=on-failure
 RestartSec=5

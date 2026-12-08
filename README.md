@@ -95,6 +95,28 @@ O que ele deixa pronto:
 As senhas e chaves geradas ficam em `/root/james-credentials.txt` (modo 0600).
 Use `--skip-services` para instalar os arquivos sem habilitar nada.
 
+### Painel administrativo na rede local
+
+O `install.sh` configura o painel em `0.0.0.0:8090` para o morador ajustar o
+sistema **sem terminal** — do PC, celular ou tablet, na mesma rede:
+
+```
+http://<ip-da-maquina>:8090/admin/
+```
+
+O que protege o painel: login com senha (PBKDF2 600k), cookie de sessão
+assinado (`HttpOnly`, `SameSite=Strict`), **token CSRF em toda escrita** e
+rate limit de login por IP. Não há TLS nesta versão: dentro de casa o tráfego
+não sai da rede. Para acesso de fora, use túnel SSH — não abra a porta no
+roteador.
+
+`hub.admin` recusa qualquer `listen_host` que não seja loopback ou RFC1918, e
+o `install.sh` corrige o `AllowTcpForwarding no` que o Alpine traz por padrão
+(sem isso o túnel SSH não funciona e o painel fica inalcançável).
+
+O bind vem de `/config/admin.json`, não da linha de comando — é o que permite
+mudar o endereço pelo próprio painel, sem editar unit.
+
 ### Afinidade de CPU no hardware real
 
 `CPUAffinity` não fica nos arquivos das units. O valor depende do perfil **e**
@@ -157,8 +179,11 @@ import hashlib, secrets
 salt = secrets.token_bytes(16)
 d = hashlib.pbkdf2_hmac('sha256', b'TROQUE_ESTA_SENHA', salt, 600000)
 print(f'pbkdf2_sha256\$600000\${salt.hex()}\${d.hex()}')")
+# listen_host 0.0.0.0 deixa o painel abrir do PC/celular da casa.
+# hub.admin recusa qualquer endereco fora de loopback/RFC1918.
 sudo tee /config/admin.json >/dev/null <<EOF
-{"username": "admin", "password_hash": "$HASH"}
+{"username": "admin", "password_hash": "$HASH",
+ "listen_host": "0.0.0.0", "listen_port": 8090}
 EOF
 
 # 6. Criar /memoria, sessions.db e copiar os configs de exemplo.

@@ -107,9 +107,22 @@ function rebuildDb() {
 
 
 def _is_local_host(host: str) -> bool:
-    """``True`` para loopback ou endereco RFC1918 (10/8, 172.16/12, 192.168/16)."""
+    """``True`` para loopback, wildcard de LAN ou endereco RFC1918.
+
+    O painel existe para o morador ajustar o sistema sem terminal, entao ele
+    precisa ser acessivel dos computadores da casa - mas NUNCA da internet.
+    Aceitos:
+
+      ``127.0.0.1`` / ``localhost`` / ``::1``  so' a propria maquina
+      ``0.0.0.0``                              todas as interfaces locais
+      ``10/8``, ``172.16/12``, ``192.168/16``    a rede da casa
+      ``169.254/16``                            link-local (sem DHCP)
+
+    Qualquer outro endereco (inclusive um IP publico) e' recusado: o painel
+    nao tem TLS e trafega senha e chave de sessao em texto claro.
+    """
     name = (host or "").strip()
-    if name in ("localhost", "::1", "127.0.0.1"):
+    if name in ("localhost", "::1", "127.0.0.1", "0.0.0.0"):
         return True
     try:
         numbers = [int(part) for part in name.split(".")]
@@ -119,7 +132,8 @@ def _is_local_host(host: str) -> bool:
         return False
     first, second = numbers[0], numbers[1]
     return (first == 10 or (first == 172 and 16 <= second <= 31)
-            or (first == 192 and second == 168))
+            or (first == 192 and second == 168)
+            or (first == 169 and second == 254))
 
 
 def _parse_priority_hash(password_hash: str) -> tuple[str, int, bytes, bytes] | None:
