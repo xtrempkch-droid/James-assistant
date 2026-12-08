@@ -520,6 +520,35 @@ write_profile_marker() {
     chmod 0644 "$ETC_HUB_DIR/profile"
 }
 
+# O init_db roda como root e cria os arquivos que faltavam (devices.json,
+# models.json, priorities.json, wake_word.yaml) a partir dos exemplos. Como o
+# processo e' root, eles nascem root:root 0644/0600 e o Hub (User=hub) nao
+# consegue le-los: o servico entra em loop de restart com
+# "Permission denied: /config/devices.json".
+#
+# Este passo normaliza tudo depois que o init_db terminou. Roda no fim de
+# propósito: qualquer arquivo criado por um passo anterior (root) e' coberto.
+finalize_config_perms() {
+    [ -d "$CONFIG_DIR" ] || return 0
+
+    chown -R hub:hub "$CONFIG_DIR" \
+        || die "$EXIT_FAIL" "chown -R hub:hub $CONFIG_DIR falhou"
+    chmod 0750 "$CONFIG_DIR"
+
+    local f
+    for f in "$CONFIG_DIR"/*.json "$CONFIG_DIR"/*.yaml; do
+        [ -f "$f" ] || continue
+        chmod 0640 "$f"
+    done
+    for f in "$CONFIG_DIR"/profiles/*.json; do
+        [ -f "$f" ] || continue
+        chmod 0640 "$f"
+    done
+    chmod 0750 "$CONFIG_DIR/profiles" 2>/dev/null || true
+
+    log "permissoes de $CONFIG_DIR normalizadas para hub:hub"
+}
+
 init_memory() {
     log "inicializando $MEMORIA_DIR e sessions.db"
     local rc=0
@@ -646,11 +675,74 @@ enable_openrc() {
     log "servicos habilitados (openrc): james-hub james-admin"
 }
 
+# A raiz pode estar menor que o disco (imagem de 4 GB gravada em disco de
+# 120 GB). Isso e' invisivel para o operador ate' o disco encher. O script
+# cresce particao + filesystem uma vez por boot e sai em silencio quando nao
+# ha o que crescer.
+install_growroot() {
+    local src="$OPT_DIR/scripts/growroot.sh"
+    [ -f "$src" ] || return 0
+
+    # `cp` + `chmod` em vez de `install -m`: o `install` do busybox nao tem
+    # -m, e a forma `a || b && c` acima deixava o cp sem chmod quando o
+    # `a` falhava por outro motivo.
+    cp "$src" /usr/local/bin/growroot.sh \
+        || die "$EXIT_FAIL" "nao consegui copiar growroot.sh para /usr/local/bin"
+    chmod 0755 /usr/local/bin/growroot.sh
+
+    if [ "$BASE" = "alpine" ]; then
+        cat > /etc/init.d/james-growroot <<'INIT'
+#!/sbin/openrc-run
+description="Cresce a raiz para ocupar o disco"
+depend() {
+    after localmount root
+    before james-hub james-admin sshd
+}
+start() {
+    ebegin "Crescendo a raiz para ocupar o disco"
+    /usr/local/bin/growroot.sh
+    eend 0
+}
+INIT
+        chmod 0755 /etc/init.d/james-growroot
+        if have rc-update; then
+            rc-update add james-growroot boot >/dev/null 2>&1 \
+                || warn "nao consegui habilitar james-growroot no runlevel boot"
+        fi
+    elif have systemctl; then
+        cat > /etc/systemd/system/james-growroot.service <<'UNIT'
+[Unit]
+Description=James-assistant crescer a raiz para ocupar o disco
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target james-hub.target
+ConditionPathExists=/usr/local/bin/growroot.sh
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/growroot.sh
+SuccessExitStatus=0
+TimeoutStartSec=120
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+        chmod 0644 /etc/systemd/system/james-growroot.service
+        systemctl enable james-growroot.service >/dev/null 2>&1 \
+            || warn "nao consegui habilitar james-growroot.service"
+    fi
+
+    log "growroot instalado (raiz cresce no proximo boot, se houver espaco)"
+}
+
 install_services() {
     if [ "$SKIP_SERVICES" -eq 1 ]; then
         log "--skip-services: servicos nao habilitados"
         return 0
     fi
+
+    install_growroot
 
     case "$BASE" in
         alpine)
@@ -680,6 +772,36 @@ verify_install() {
     [ -f "$MEMORIA_DIR/sessions.db" ] || { err "sessions.db ausente em $MEMORIA_DIR"; problems=1; }
     [ -d "$MEMORIA_DIR/raw" ] || { err "/memoria/raw ausente"; problems=1; }
     [ -f "$CONFIG_DIR/devices.json" ] || { err "$CONFIG_DIR/devices.json ausente"; problems=1; }
+
+    # Existir nao basta: o Hub roda como `hub` e precisa LER os configs. Um
+    # devices.json root:root 0640 passa em todo teste de existencia e derruba
+    # o servico em loop com "Permission denied" - foi exatamente o que
+    # aconteceu numa imagem real. Aqui a leitura e' feita COMO o usuario hub.
+    if have su; then
+        local leitura
+        leitura=$(su hub -s /bin/sh -c \
+            "for f in '$CONFIG_DIR/devices.json' '$CONFIG_DIR/models.json' '$CONFIG_DIR/admin.json'; do
+                 [ -r \"\$f\" ] || { echo \"ilegivel: \$f\"; continue; }; done" 2>&1) || true
+        if [ -n "$leitura" ]; then
+            err "o usuario hub nao consegue ler config: $leitura"
+            problems=1
+        fi
+
+        # O teste definitivo: montar o estado do Hub como hub, do mesmo jeito
+        # que scripts/run_api.py faz no start.
+        if ! su hub -s /bin/sh -c \
+            "cd '$OPT_DIR' && PYTHONPATH='$OPT_DIR' python3 -c \"
+from hub.auth import DeviceStore
+from hub.routing import ModelRegistry
+DeviceStore('$CONFIG_DIR/devices.json')
+ModelRegistry('$CONFIG_DIR/models.json')
+\"" >/dev/null 2>&1; then
+            err "o Hub nao consegue carregar dev/config como o usuario hub"
+            problems=1
+        fi
+    else
+        warn "su ausente; nao consegui testar a leitura dos configs como hub"
+    fi
 
     if [ "$problems" -ne 0 ]; then
         return 1
@@ -758,12 +880,21 @@ main() {
     stage_admin_secret
     write_profile_marker
 
+    init_memory
+
+    # DEPOIS do init_memory de proposito. O init_db e' quem cria o
+    # /config/devices.json a partir do exemplo quando ele ainda nao existe
+    # (num checkout limpo do repo o arquivo real nao vem versionado). Rodando
+    # a rotacao ANTES, ela nao encontra o arquivo, avisa e nao faz nada - e a
+    # imagem sai com as chaves CHANGE_ME_* publicas do exemplo.
     local rotated
     rotated="$(rotate_api_keys)" || die "$EXIT_FAIL" "falha ao gerar chaves de API"
     log "chaves de API: ${rotated:-rotated=0}"
     stage_admin_credentials
 
-    init_memory
+    # Por ultimo: cobre tudo que root criou (init_db, rotacao, admin.json).
+    finalize_config_perms
+
     write_tmpfiles
     install_services
 

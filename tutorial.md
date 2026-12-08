@@ -33,10 +33,42 @@ Duas coisas que costumam confundir:
   `503 modelo indisponivel` é a resposta correta do contrato, não uma falha
   de instalação.
 
-Atenção na diferença entre as imagens: **Alpine grava no disco** (é uma imagem
-de disco pronta); **Ubuntu e Debian rodam ao vivo** e esquecem tudo ao
-desligar. No Debian há a opção "Start installer" no menu para instalar no
-disco de verdade.
+Atenção na diferença entre as imagens: **Ubuntu e Debian rodam ao vivo** e
+esquecem tudo ao desligar. O **Alpine** é um disco pronto — mas ele roda de
+onde foi gravado. Se você gravou no pendrive, ele roda do pendrive; o disco
+interno da máquina fica intocado.
+
+### Quero o sistema no HD, não no pendrive
+
+Nenhuma das imagens se copia sozinha para o HD. Faça assim, com o sistema já
+rodando pelo pendrive:
+
+```bash
+lsblk                              # pendrive = ex. /dev/sdb; HD = /dev/sda
+sudo dd if=/dev/sdb of=/dev/sda bs=8M
+sync
+```
+
+Depois desligue, **remova o pendrive** e ligue de novo. Confira que subiu do
+HD:
+
+```bash
+findmnt -no SOURCE /               # deve mostrar /dev/sda2, nao /dev/sdb2
+df -h /                            # se ainda mostrar ~3,5G, veja abaixo
+```
+
+Se o HD for maior que 4 GB (quase sempre), cresça a raiz para usar o resto:
+
+```bash
+sudo sfdisk -N 2 --force /dev/sda <<< ",+"
+sudo blockdev --rereadpt /dev/sda  # se reclamar, reinicie e continue
+sudo e2fsck -f /dev/sda2           # responda "y"
+sudo resize2fs /dev/sda2
+df -h /
+```
+
+Cuidado: `dd` apaga o disco de destino por inteiro. Confirme o device com
+`lsblk` e pelo tamanho antes de rodar.
 
 ## 0. Instalar ou reinstalar
 
@@ -311,6 +343,9 @@ job no próximo boot.
 | `403` no `/v1/ask` | `enabled: false` no device | `enabled: true` e reiniciar o hub |
 | `429` no `/v1/ask` | fila do modelo cheia | esperar ou aumentar `max_queue` em `models.json` |
 | hub em restart loop | erro de config ou segredo ausente | `journalctl -u hub.service -n 100` |
+| hub em loop com `Permission denied: /config/devices.json` | arquivo ficou `root:root` (init_db roda como root) | `sudo chown -R hub:hub /config` e reiniciar o hub |
+| `/v1/ask` dá `401` com a chave do papel | chave ainda e o `CHANGE_ME_*` do exemplo | `sudo grep -c CHANGE_ME /config/devices.json`; se >0, rode o `install.sh` de novo |
+| raiz com 3,5 GB num disco maior | imagem de 4 GB gravada em disco maior | crescer partição + `resize2fs` (seção "Quero o sistema no HD") |
 | `rc-service james-hub start` falha no Alpine | falta `python3` ou usuário `hub` | `apk add python3` e rodar `install.sh` de novo |
 | `install.sh` parou com exit 2 | falta python3 ou root | `sudo apt install python3` / `sudo` |
 | `install.sh` parou com exit 3 | falha de cópia, `chown` ou `init_db` | a mensagem indica a linha; rode de novo para ver o erro |

@@ -1059,6 +1059,62 @@ write_sha256() {
     rm -f "$tmpsum"
 }
 
+# Instala scripts/growroot.sh + init script do openrc numa imagem Alpine.
+#
+# A imagem distribuida tem 4 GB. Gravada num disco de 120 GB, 116 GB ficam
+# inuteis ate' alguem rodar sfdisk + resize2fs na mao. Numa maquina offline
+# (o caso normal deste projeto) nao da' para instalar essas ferramentas
+# depois, e o operador leigo nao sabe que o problema existe.
+#
+# Roda em `boot`, nao em `sysinit`: em sysinit o / ainda esta' montado
+# somente-leitura em alguns setups, e resize2fs precisa de rw.
+install_growroot_openrc() {
+    local rootfs="$1"
+    local script="$WORKSPACE/scripts/growroot.sh"
+
+    if [ ! -f "$script" ]; then
+        warn "scripts/growroot.sh ausente; a raiz nao vai crescer sozinha"
+        return 0
+    fi
+
+    rootfs_do mkdir -p "$rootfs/usr/local/bin"
+    rootfs_do cp "$script" "$rootfs/usr/local/bin/growroot.sh"
+    rootfs_do chmod 0755 "$rootfs/usr/local/bin/growroot.sh"
+
+    local init_tmp
+    init_tmp=$(mktemp)
+    cat > "$init_tmp" <<'INIT'
+#!/sbin/openrc-run
+# Gerado por scripts/build-image.sh.
+#
+# Cresce a particao raiz e o filesystem para ocupar o disco inteiro, uma vez
+# por boot. E' idempotente: se nao houver espaco sobrando, sai em silencio.
+#
+# Roda em `boot` (nao em sysinit) porque resize2fs precisa da raiz em rw.
+# `after localmount` garante que o / esta' montado como o fstab pediu.
+description="Cresce a raiz para ocupar o disco"
+
+depend() {
+    after localmount root
+    before james-hub james-admin sshd
+}
+
+start() {
+    ebegin "Crescendo a raiz para ocupar o disco"
+    /usr/local/bin/growroot.sh
+    eend 0
+}
+INIT
+    rootfs_do cp "$init_tmp" "$rootfs/etc/init.d/james-growroot"
+    rootfs_do chmod 0755 "$rootfs/etc/init.d/james-growroot"
+    rm -f "$init_tmp"
+
+    chroot_exec "$rootfs" "rc-update add james-growroot boot" 2>/dev/null \
+        || warn "nao consegui habilitar james-growroot no runlevel boot"
+
+    log "growroot instalado (init do openrc, runlevel boot)"
+}
+
 # Define a senha do usuario hub e libera acesso administrativo numa imagem
 # ALPINE/UBUNTU (no Debian o preseed cuida disso).
 #
@@ -1508,10 +1564,17 @@ build_alpine() {
     chroot_exec "$rootfs" "apk update"
     # syslinux: fornece extlinux (boot BIOS) e o mbr.bin. Sem ele a imagem
     # so' inicia por UEFI, o que deixa de fora maquinas antigas.
+    #
+    # e2fsprogs + e2fsprogs-extra: o rootfs e' ext4, e SEM estes pacotes a
+    # imagem nao tem e2fsck (o init `fsck` do openrc nao roda), nem tune2fs
+    # e nem resize2fs. Numa maquina offline, o operador nao tem como
+    # instalar depois: `apk add` precisa de rede, e o servidor e' offline por
+    # definicao. Sem resize2fs tambem nao da' para crescer a raiz quando a
+    # imagem de 4 GB e' gravada num disco maior.
     chroot_exec "$rootfs" "apk add --no-cache \
-        alpine-base bash ca-certificates curl gcompat linux-lts \
-        openssh-server openrc python3 py3-pip rsync sqlite sudo syslinux \
-        tzdata util-linux"
+        alpine-base bash ca-certificates curl e2fsprogs e2fsprogs-extra \
+        gcompat linux-lts openssh-server openrc python3 py3-pip rsync \
+        sqlite sudo syslinux tzdata util-linux"
 
     # Fallback documentado: se gcompat nao bastar, o operador precisa do
     # pacote glibc da comunidade. Nao instalamos por padrao porque ele
@@ -1546,6 +1609,7 @@ build_alpine() {
 
     run_install_in_chroot "$rootfs"
     set_image_accounts "$rootfs" "$password"
+    install_growroot_openrc "$rootfs"
 
     # --- disco cru ---------------------------------------------------------
     local model_mb=0

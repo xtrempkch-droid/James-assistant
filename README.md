@@ -197,23 +197,60 @@ instalado por `install.sh`. Dispare em Actions > build-image > Run workflow.
 #### O que acontece ao dar boot em cada uma
 
 As três **não são iguais**, e a diferença importa para quem não é técnico.
-Nenhuma delas pede senha de instalação, resposta de pergunta ou escolha de
-partição no caminho padrão.
 
-| Imagem | Ao ligar a máquina | Instala no disco? | Passos humanos |
+Antes da tabela, o ponto que mais confunde: **nenhuma imagem copia a si mesma
+para o HD**. Um `.img` gravado num pendrive é um sistema completo que roda *do
+pendrive* — não é um instalador. Se você gravar no pendrive e der boot, o
+sistema funciona, mas nada vai para o disco interno da máquina.
+
+| Imagem | Ao ligar | Onde o sistema roda | Grava no HD interno? |
 |---|---|---|---|
-| `james-assistant-alpine-*.img` (4 GB) | inicia sozinha, sem menu | **sim, já está instalado** — é um disco pronto | nenhum |
-| `james-assistant-ubuntu-*.img` (823 MB) | inicia sozinha, sem menu | **não** — roda ao vivo da mídia | nenhum |
-| `james-assistant-debian-*.iso` (1,3 GB) | menu por 5 s; sem tocar, entra no sistema ao vivo | **não** por padrão; há uma entrada "Start installer" no menu | nenhum (padrão) ou escolher o instalador |
+| `james-assistant-alpine-*.img` (4 GB) | inicia sozinha, sem menu | de onde a imagem foi gravada | **não** — só se você gravar a imagem no HD |
+| `james-assistant-ubuntu-*.img` (823 MB) | inicia sozinha, sem menu | de onde a imagem foi gravada (ao vivo) | não |
+| `james-assistant-debian-*.iso` (1,3 GB) | menu por 5 s | de onde a imagem foi gravada (ao vivo) | só pela opção "Start installer" do menu |
 
-O Alpine é o único que instala sozinho no sentido literal: a imagem é um disco
-inteiro, já com sistema de arquivos, serviços habilitados e o Hub pronto. Você
-grava no pendrive, dá boot e em ~30 s o Hub responde em `:8080`.
+Nenhuma pergunta nada no caminho padrão e nenhuma pede senha de instalação.
 
-Debian e Ubuntu são **sistemas ao vivo**: sobem da mídia e funcionam, mas nada
-é gravado no disco da máquina. Toda alteração se perde no desligamento. No
-Debian existe a opção "Start installer" no menu, que aí sim grava no disco; esse
-caminho (particionamento + preseed) é o que menos foi testado.
+#### Colocar o sistema no HD
+
+Há dois jeitos, e o segundo é o que funciona com um pendrive já em uso.
+
+**A. Gravar direto no HD** (apaga o disco inteiro — use só em disco vazio):
+
+```bash
+lsblk                      # identifique o disco INTERNO, ex. /dev/sda
+sudo dd if=james-assistant-alpine-gpu-simples.img of=/dev/sda bs=8M \
+  status=progress oflag=sync
+sync
+```
+
+**B. Copiar do pendrive para o HD, com o sistema já rodando**
+
+Dá boot pelo pendrive, entra como `hub` e copia o disco inteiro:
+
+```bash
+lsblk                      # pendrive = ex. /dev/sdb, HD interno = /dev/sda
+sudo dd if=/dev/sdb of=/dev/sda bs=8M           # ~7 min; sem status=progress no busybox
+sync
+```
+
+Depois **desligue, remova o pendrive e ligue de novo** — o sistema sobe do HD.
+
+A imagem de 4 GB cria uma raiz de 3,5 GB. Num disco maior que isso, o resto fica
+sem uso até você crescer a partição e o filesystem:
+
+```bash
+# com a raiz JÁ no HD e o sistema rodando (ou de um livecd)
+sudo sfdisk -N 2 --force /dev/sda <<< ",+"   # particao 2 vai ate' o fim do disco
+sudo blockdev --rereadpt /dev/sda            # ou reinicie
+sudo e2fsck -f /dev/sda2                     # conferir (responda sim)
+sudo resize2fs /dev/sda2                     # crescer o filesystem
+df -h /                                      # conferir o novo tamanho
+```
+
+Essas duas ferramentas (`sfdisk`, `e2fsck`, `resize2fs`) existem na imagem
+Alpine. Se a copia foi feita com o sistema em uso, o `e2fsck` pode corrigir
+contadores — é esperado.
 
 #### Gravar o pendrive
 
