@@ -68,10 +68,18 @@ O instalador (fora deste repositório) precisa providenciar:
 | Modelos GGUF | `/models/*.gguf` | Um por modelo declarado em `models.json`. |
 | Schemas | `/usr/share/james-assistant/schemas` | `sessions.sql` + `*.schema.json`. |
 
-Os três binários podem ser instalados depois, pelo painel (**Voz e
-componentes**) ou por `sudo james-install-component --component kokoro`. Nesse
-caso eles vêm de um pacote local em `/opt/james-assistant/packages/<id>/`; o
-sistema nunca baixa nada. Detalhes em
+Os binários podem ser instalados depois, pelo painel (**Voz e componentes**) ou
+por `sudo james-install-component --component llama`. O repositório já traz dois
+deles prontos, para funcionar **sem internet nenhuma**:
+
+| Pasta | O que traz | Tamanho |
+|---|---|---|
+| `packages/llama/` | `llama-server` estático, roda em glibc **e** musl | 19 MB |
+| `packages/wakeword/` | `sherpa-onnx-keyword-spotter` + onnxruntime | 32 MB |
+
+Os modelos da voz (Kokoro, 354 MB) não cabem no repositório: o painel baixa ou
+recebe pelo navegador. Detalhes e procedência em
+[`packages/README.md`](packages/README.md) e no
 [`tutorial-usuario.md`](tutorial-usuario.md), seção 9.
 
 `rocm-smi` (AMD) ou `nvidia-smi` (NVIDIA) fazem a detecção de GPU. `blkid` é

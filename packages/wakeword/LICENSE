@@ -1,0 +1,12 @@
+sherpa-onnx -- https://github.com/k2-fsa/sherpa-onnx
+Licenca: Apache License 2.0 (texto completo em
+https://github.com/k2-fsa/sherpa-onnx/blob/master/LICENSE)
+
+Arquivos redistribuidos aqui (recorte de
+sherpa-onnx-v2.0.3-linux-x64-shared-no-tts.tar.bz2):
+  sherpa-onnx-keyword-spotter
+  libsherpa-onnx-c-api.so
+  libsherpa-onnx-cxx-api.so
+  libonnxruntime.so   (Microsoft onnxruntime, MIT)
+
+O binario e' o oficial da release v2.0.3, sem modificacao.

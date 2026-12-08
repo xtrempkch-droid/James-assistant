@@ -28,6 +28,7 @@ TABS_COMMON = (
     ("senha", "Minha senha", "Trocar a sua senha de acesso"),
 )
 TABS_ADMIN = (
+    ("modelo", "Modelo", "Baixar o arquivo que faz o assistente responder"),
     ("contas", "Contas", "Quem pode entrar no painel e com qual poder"),
     ("sistema", "Sistema", "Modelos, prioridades e rede"),
 )
@@ -113,6 +114,15 @@ button.small { font-size:0.8rem; padding:0.25rem 0.55rem; }
 .item input { flex:1; }
 .muted { color:var(--muted); font-size:0.82rem; }
 .hidden { display:none !important; }
+.dl { margin:0.5rem 0 0; }
+.bar { background:#e6e6ea; border-radius:999px; height:9px; overflow:hidden;
+       margin-top:0.35rem; }
+.bar > span { display:block; height:100%; background:var(--accent);
+              transition:width 0.4s ease; }
+.badge.ok { color:#0a7f3f; border-color:#bfe3cd; background:#eef8f2; }
+.badge.warn { color:#8a6100; border-color:#f0d99a; background:var(--warnbg); }
+.badge.err { color:var(--err); border-color:#e8bdba; background:#fdf1f0; }
+.badge.muted { color:var(--muted); }
 """
 
 
@@ -256,71 +266,197 @@ const STATE_STYLE = {
   partial: ['warn', 'incompleto'],
 };
 
+function humanBytes(n) {
+  n = Number(n) || 0;
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i += 1; }
+  return n.toFixed(i === 0 ? 0 : 1) + ' ' + u[i];
+}
+
+function downloadFor(id) {
+  return (BOOT.downloads || []).find(d => d.job_id === id) || null;
+}
+
+function downloadBar(job) {
+  if (!job) return '';
+  const total = job.total_bytes || 0;
+  const done = job.done_bytes || 0;
+  const pct = total ? Math.min(100, Math.round(done * 100 / total)) : 0;
+  const speed = job.speed_bps ? humanBytes(job.speed_bps) + '/s' : '';
+  let eta = '';
+  if (job.eta_s) {
+    const m = Math.floor(job.eta_s / 60), s = job.eta_s % 60;
+    eta = m ? m + ' min ' + s + ' s restantes' : s + ' s restantes';
+  }
+  const label = {running: 'Baixando', queued: 'Na fila', done: 'Baixado',
+                 failed: 'Falhou', cancelled: 'Cancelado'}[job.state] || job.state;
+  const cancel = (job.state === 'running' || job.state === 'queued')
+    ? '<button class="small" onclick="cancelDownload(\'' + job.job_id + '\')">Cancelar</button>'
+    : '';
+  return '<div class="dl"><div class="row"><b>' + esc(label) + '</b>'
+    + '<span class="muted">' + humanBytes(done) + (total ? ' de ' + humanBytes(total) : '')
+    + (speed ? ' — ' + speed : '') + (eta ? ' — ' + eta : '') + '</span>'
+    + '<div class="right">' + cancel + '</div></div>'
+    + '<div class="bar"><span style="width:' + pct + '%"></span></div>'
+    + (job.message && job.state !== 'done'
+        ? '<p class="muted" style="margin:0.3rem 0 0">' + esc(job.message) + '</p>' : '')
+    + '</div>';
+}
+
 function renderComponents(list) {
   const box = document.getElementById('components-body');
   if (!box) return;
   BOOT.components = list;
   box.innerHTML = list.map(c => {
     const style = STATE_STYLE[c.state] || ['muted', c.state_label || c.state];
+    const dl = downloadFor(c.id);
     let action = '';
-    if (c.state === 'queued') {
+    if (dl && (dl.state === 'running' || dl.state === 'queued')) {
+      action = '';
+    } else if (c.state === 'queued') {
       action = '<button class="small" onclick="viewLog(\'' + c.id
         + '\')">Ver andamento</button>';
-    } else if (IS_ADMIN && c.can_install) {
-      action = '<button class="small primary" onclick="installComponent(\''
-        + c.id + '\')">Instalar agora</button>';
-    } else if (IS_ADMIN && (c.state === 'failed' || c.state === 'stopped')) {
+    } else if (IS_ADMIN && c.state !== 'installed') {
+      // O Kokoro tem o caminho de 1 clique: o servidor vem do repositorio e os
+      // modelos sao baixados. Sem pacote local nao ha' bloqueio.
+      if (c.id === 'kokoro') {
+        action = kokoroBlocked()
+          ? '<span class="badge err">indisponível aqui</span>'
+          : '<button class="small primary" onclick="installKokoro()">'
+            + 'Instalar agora</button>';
+      } else if (c.can_install) {
+        action = '<button class="small primary" onclick="installComponent(\''
+          + c.id + '\')">Instalar agora</button>';
+      } else {
+        action = '<button class="small" onclick="viewLog(\'' + c.id
+          + '\')">Ver o que aconteceu</button>';
+      }
+    } else if (c.state === 'failed' || c.state === 'stopped') {
       action = '<button class="small" onclick="viewLog(\'' + c.id
         + '\')">Ver o que aconteceu</button>';
     }
-    const hint = (IS_ADMIN && !c.can_install
-      && (c.state === 'absent' || c.state === 'partial'))
+
+    let extra = '';
+    if (c.id === 'kokoro') extra = kokoroDetail();
+    const hint = (IS_ADMIN && !c.can_install && c.id !== 'kokoro'
+        && (c.state === 'absent' || c.state === 'partial'))
       ? '<div class="note" style="margin:0.5rem 0 0">O pacote ainda não está no '
         + 'servidor. Copie por pendrive ou <code>scp</code> e recarregue esta '
         + 'página. Veja o item correspondente no tutorial.</div>' : '';
+
     return '<div class="card"><div class="row"><h3 style="margin:0">'
       + esc(c.name) + '</h3><span class="badge ' + style[0] + '">'
       + esc(style[1]) + '</span><div class="right">' + action + '</div></div>'
       + '<p class="hint" style="margin:0.4rem 0 0">' + esc(c.purpose) + '</p>'
       + (c.detail ? '<p class="muted">' + esc(c.detail) + '</p>' : '')
-      + hint + '</div>';
+      + extra + hint + '</div>';
   }).join('') || '<p class="muted">Nada a mostrar.</p>';
+}
+
+function kokoroBlocked() {
+  const offer = BOOT.kokoro || {};
+  return offer.blocked_reason || '';
+}
+
+function kokoroDetail() {
+  const offer = BOOT.kokoro;
+  if (!offer) return '';
+  if (offer.blocked_reason) {
+    // Nao adianta baixar nem enviar: este ambiente nao roda o motor da voz.
+    // Dizer isso AQUI evita 356 MB de transferencia inutil.
+    return '<div class="note" style="margin-top:0.5rem"><b>Não é possível '
+      + 'instalar a voz nesta instalação.</b><br>' + esc(offer.blocked_reason)
+      + '<br><br>O assistente continua funcionando por texto; sem a voz ele '
+      + 'não fala as respostas.</div>';
+  }
+  if (!offer.items || !offer.items.length) return '';
+  const dl = downloadFor('kokoro');
+  if (dl && dl.state !== 'done') return downloadBar(dl);
+  const quando = {github: 'versão mais recente (consultada agora)',
+                  cache: 'versão mais recente (verificada nas últimas 6 h)',
+                  fallback: 'versão fixa de reserva'}[offer.source] || offer.source;
+  const linhas = offer.items.map(it => '<li class="muted">' + esc(it.name)
+    + ' — ' + humanBytes(it.size_bytes) + '</li>').join('');
+  const avisos = (offer.notes || []).map(n => '<p class="muted">' + esc(n) + '</p>').join('');
+  const refresh = IS_ADMIN
+    ? '<button class="small" onclick="refreshKokoro()">Verificar de novo</button>' : '';
+  const py = offer.python_ok ? '' : '<div class="note">Este servidor usa Python '
+    + esc(offer.python_version) + ', e a voz precisa de 3.10 ou mais novo.</div>';
+  return '<div style="margin-top:0.6rem"><p class="muted">' + esc(quando)
+    + (offer.tag ? ' — <code>' + esc(offer.tag) + '</code>' : '') + '</p>'
+    + '<ul style="margin:0.3rem 0;padding-left:1.2rem">' + linhas + '</ul>'
+    + '<p class="muted">Total: ' + humanBytes(offer.total_bytes)
+    + '. O programa da voz vem do próprio servidor (não é baixado).</p>'
+    + avisos + py + refresh + '</div>';
 }
 
 async function refreshComponents() {
   const data = await api('GET', '/admin/api/components');
+  const dl = await api('GET', '/admin/api/downloads');
+  BOOT.downloads = dl.downloads || [];
   renderComponents(data.components);
 }
 
-async function installComponent(id) {
-  if (!confirm('Instalar agora? Isso copia arquivos e inicia o serviço. '
-               + 'Pode levar alguns minutos.')) return;
-  msg('components-status', 'Pedindo a instalação...', true);
+async function refreshKokoro() {
+  msg('components-status', 'Consultando a versão mais recente...', true);
   try {
-    await api('POST', '/admin/api/components/' + encodeURIComponent(id) + '/install');
-    msg('components-status', 'Instalação pedida. O sistema está instalando; '
-        + 'esta página se atualiza sozinha.', true);
-    await refreshComponents();
-    watchComponent(id);
+    BOOT.kokoro = await api('POST', '/admin/api/components/kokoro/refresh');
+    renderComponents(BOOT.components || []);
+    msg('components-status', 'Versão consultada.', true);
   } catch (err) { msg('components-status', String(err.message || err), false); }
 }
 
-let watchTimer = null;
-function watchComponent(id) {
-  if (watchTimer) clearInterval(watchTimer);
-  let tries = 0;
-  watchTimer = setInterval(async () => {
-    tries += 1;
-    try { await refreshComponents(); } catch (err) { /* sessão caiu */ }
-    const list = BOOT.components || [];
-    const mine = list.find(c => c.id === id);
-    if (!mine || (mine.state !== 'queued' && tries > 2) || tries > 150) {
-      clearInterval(watchTimer); watchTimer = null;
-      if (mine) msg('components-status', mine.name + ': ' + (mine.state_label
-        || mine.state) + (mine.detail ? ' — ' + mine.detail : ''),
-        mine.state === 'installed');
-    }
-  }, 4000);
+async function installKokoro() {
+  if (kokoroBlocked()) {
+    msg('components-status', kokoroBlocked(), false);
+    return;
+  }
+  const total = humanBytes((BOOT.kokoro && BOOT.kokoro.total_bytes) || 0);
+  if (!confirm('Baixar os modelos da voz (' + total + ') e instalar?\n\n'
+      + 'Depois do download a instalação continua sozinha: copia o programa, '
+      + 'instala a dependência e gera os áudios das saudações.\n\n'
+      + 'Pode fechar esta página; o servidor continua trabalhando.')) return;
+  msg('components-status', 'Preparando o download...', true);
+  try {
+    await api('POST', '/admin/api/components/kokoro/download');
+    msg('components-status', 'Baixando. Pode fechar a página.', true);
+    startPolling();
+  } catch (err) { msg('components-status', String(err.message || err), false); }
+}
+
+async function cancelDownload(id) {
+  if (!confirm('Cancelar o download? O que já foi baixado fica guardado para '
+      + 'continuar depois.')) return;
+  try {
+    await api('POST', '/admin/api/downloads/' + encodeURIComponent(id) + '/cancel');
+    msg('components-status', 'Download cancelado.', true);
+    await refreshComponents();
+  } catch (err) { msg('components-status', String(err.message || err), false); }
+}
+
+let pollTimer = null;
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(async () => {
+    try {
+      const dl = await api('GET', '/admin/api/downloads');
+      BOOT.downloads = dl.downloads || [];
+      const ativos = BOOT.downloads.filter(d =>
+        d.state === 'running' || d.state === 'queued');
+      if (document.getElementById('components-body')) {
+        renderComponents(BOOT.components || []);
+      }
+      if (document.getElementById('model-download')) {
+        renderModelDownload();
+      }
+      if (!ativos.length) {
+        clearInterval(pollTimer); pollTimer = null;
+        if (document.getElementById('components-body')) await refreshComponents();
+        if (document.getElementById('model-download')) await refreshModels();
+      }
+    } catch (err) { /* sessão expirou ou rede caiu: o próximo ciclo tenta */ }
+  }, 2000);
 }
 
 async function viewLog(id) {
@@ -337,7 +473,136 @@ async function viewLog(id) {
   } catch (err) { msg('components-status', String(err.message || err), false); }
 }
 
-// ------------------------------ aparelhos --------------------------------
+// -------------------------------- envio ---------------------------------
+// fetch() nao informa progresso de ENVIO; XHR informa. Como o arquivo pode ter
+// 5 GB, sem barra o usuario acharia que travou.
+function uploadFile(jobId, file, statusId, onDone) {
+  if (!file) { msg(statusId, 'Escolha um arquivo primeiro.', false); return; }
+  const alvo = jobId === 'kokoro' ? 'da voz' : 'do modelo';
+  if (!confirm('Enviar "' + file.name + '" (' + humanBytes(file.size) + ') para o '
+      + 'servidor?\n\nO arquivo vai pela rede local; pode levar alguns minutos. '
+      + 'Não feche esta aba durante o envio.')) return;
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('PUT', '/admin/api/uploads/' + encodeURIComponent(jobId));
+  xhr.setRequestHeader('X-CSRF-Token', CSRF);
+  xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+  const box = document.getElementById(statusId + '-bar');
+  if (box) box.classList.remove('hidden');
+  const bar = box ? box.querySelector('span') : null;
+  const label = document.getElementById(statusId + '-info');
+
+  xhr.upload.onprogress = (ev) => {
+    if (!ev.lengthComputable) return;
+    const pct = Math.round(ev.loaded * 100 / ev.total);
+    if (bar) bar.style.width = pct + '%';
+    if (label) label.textContent = humanBytes(ev.loaded) + ' de '
+      + humanBytes(ev.total) + ' — ' + pct + '%';
+  };
+  xhr.onload = () => {
+    if (xhr.status === 200) {
+      msg(statusId, 'Enviado. O servidor está instalando.', true);
+      if (onDone) onDone();
+      startPolling();
+    } else {
+      let erro = 'erro ' + xhr.status;
+      try { erro = JSON.parse(xhr.responseText).error || erro; } catch (e) {}
+      msg(statusId, 'Falhou: ' + erro, false);
+    }
+    if (box) box.classList.add('hidden');
+  };
+  xhr.onerror = () => {
+    msg(statusId, 'Falha de rede durante o envio. Tente de novo.', false);
+    if (box) box.classList.add('hidden');
+  };
+  xhr.send(file);
+}
+
+function uploadFileSection() {
+  const input = document.getElementById('model-file');
+  uploadFile('model', input && input.files && input.files[0],
+             'model-status', () => refreshModels());
+}
+
+function installKokoroFromFile() {
+  if (kokoroBlocked()) { msg('components-status', kokoroBlocked(), false); return; }
+  const input = document.getElementById('kokoro-file');
+  uploadFile('kokoro', input && input.files && input.files[0],
+             'components-status', () => refreshComponents());
+}
+
+// --------------------------- modelo de linguagem -------------------------
+function renderModelDownload() {
+  const box = document.getElementById('model-download');
+  if (!box) return;
+  const dl = downloadFor('model');
+  if (dl) { box.innerHTML = downloadBar(dl); return; }
+  box.innerHTML = '';
+}
+
+function renderModels() {
+  const sel = document.getElementById('model-choice');
+  if (!sel) return;
+  const lista = BOOT.model_catalog || [];
+  sel.innerHTML = lista.map(m => '<option value="' + esc(m.name) + '"'
+    + (m.recommended ? ' selected' : '') + '>' + esc(m.name)
+    + (m.recommended ? ' (recomendado)' : '')
+    + (m.size_bytes ? ' — ' + humanBytes(m.size_bytes) : '') + '</option>').join('');
+  const rec = BOOT.recommended_model;
+  const info = document.getElementById('model-recommended');
+  if (info) {
+    info.textContent = rec
+      ? rec.save_as + ' — ' + humanBytes(rec.size_bytes) + ' — vai para /models'
+      : 'sem modelo recomendado no manifesto';
+  }
+  const dica = document.getElementById('model-link-hint');
+  if (dica && rec) dica.placeholder = rec.url;
+}
+
+async function refreshModels() {
+  try {
+    const cat = await api('GET', '/admin/api/models/catalog');
+    BOOT.model_catalog = cat.models || [];
+    renderModels();
+    renderModelDownload();
+  } catch (err) { /* aba nao visivel para este papel */ }
+}
+
+function switchModelSource(origem) {
+  const link = document.getElementById('model-link-block');
+  if (!link) return;
+  link.classList.toggle('hidden', origem !== 'link');
+}
+
+async function downloadModel(origem) {
+  const corpo = {};
+  if (origem === 'link') {
+    const url = (document.getElementById('model-link') || {}).value || '';
+    if (!url.trim()) { msg('model-status', 'Cole o link do arquivo .gguf.', false); return; }
+    corpo.url = url.trim();
+    const nome = (document.getElementById('model-name') || {}).value || '';
+    if (nome.trim()) corpo.save_as = nome.trim();
+    if (!confirm('Baixar de ' + url.trim() + '?\n\nO arquivo só é aceito se vier '
+        + 'por https:// de um endereço público, e vai para /models depois de '
+        + 'verificado.')) return;
+  } else {
+    const rec = BOOT.recommended_model;
+    if (!rec) { msg('model-status', 'Não há modelo recomendado no manifesto.', false); return; }
+    if (!confirm('Baixar o modelo recomendado (' + humanBytes(rec.size_bytes)
+        + ')?\n\n' + rec.save_as + '\n\nDepois do download ele é movido para '
+        + '/models automaticamente. Pode fechar a página.')) return;
+  }
+  msg('model-status', 'Preparando o download...', true);
+  try {
+    const out = await api('POST', '/admin/api/models/download', corpo);
+    msg('model-status', 'Baixando ' + out.save_as + '. Pode fechar a página.', true);
+    startPolling();
+  } catch (err) { msg('model-status', String(err.message || err), false); }
+}
+
+// ------------------------------ aparelhos --------------------------------// ------------------------------ aparelhos --------------------------------
 function deviceRow(d) {
   const types = BOOT.output_types.slice();
   if (types.indexOf(d.output_type) === -1) types.push(d.output_type);
@@ -639,6 +904,13 @@ document.addEventListener('DOMContentLoaded', () => {
   if (BOOT.greetings) renderGreetings(BOOT.greetings);
   if (document.getElementById('accounts-body')) renderAccounts(BOOT.accounts || []);
   if (document.getElementById('components-body')) renderComponents(BOOT.components || []);
+  if (document.getElementById('model-choice')) renderModels();
+  if (document.getElementById('model-download')) renderModelDownload();
+  // Se ja' havia download rodando (abriu a pagina depois de comecar), retoma o
+  // acompanhamento em vez de mostrar a barra congelada.
+  if ((BOOT.downloads || []).some(d => d.state === 'running' || d.state === 'queued')) {
+    startPolling();
+  }
   loadMetrics();
 
   // Delegacao: as linhas de conta sao recriadas a cada refresh, entao um
@@ -648,6 +920,23 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 """
+
+
+def _html_upload_card() -> str:
+    """Cartao "enviar arquivo do computador" (o caminho que funciona offline)."""
+    return (
+        '<div class="card"><h3>Enviar um arquivo do seu computador</h3>'
+        '<p class="hint">Use quando o servidor <b>não tem internet</b> (o caso '
+        "normal): o arquivo sai do seu computador e vai pela rede local. É o "
+        "mesmo que copiar por pendrive, sem sair da cadeira.</p>"
+        '<label class="field"><span>Arquivo (.onnx, .bin ou .gguf)</span>'
+        '<input type="file" id="kokoro-file" accept=".onnx,.bin,.gguf"></label>'
+        '<button class="primary" onclick="installKokoroFromFile()">'
+        "Enviar e instalar</button>"
+        '<span id="components-status-bar" class="hidden" style="margin-top:0.5rem">'
+        '<div class="bar"><span style="width:0"></span></div>'
+        '<p class="muted" id="components-status-info" style="margin:0.2rem 0 0">'
+        "</p></span></div>")
 
 
 def _html_tab_panels(data: dict, role: str) -> str:
@@ -683,7 +972,56 @@ def _html_tab_panels(data: dict, role: str) -> str:
         '<span id="components-status" class="msg"></span></div>'
         '<div class="card hidden" id="component-log-card"><h3>Detalhes</h3>'
         '<pre class="mono" id="component-log"></pre></div>'
+        f"{_html_upload_card() if role == ROLE_ADMIN and not data['kokoro'].get('blocked_reason') else ''}"
         "</section>")
+
+    # -- modelo de linguagem (so' admin) --------------------------------
+    if role == ROLE_ADMIN:
+        panels.append(
+            '<section class="tab-panel" id="tab-modelo">'
+            "<h2>Modelo de linguagem</h2>"
+            '<p class="hint">É o arquivo <code>.gguf</code> que faz o assistente '
+            "responder. Sem ele o Hub devolve 503 e não conversa.</p>"
+            '<div class="card"><h3>Baixar</h3>'
+            '<p class="hint">O download é opcional: se preferir, copie o arquivo '
+            "por pendrive ou <code>scp</code> para <code>/models</code>.</p>"
+            '<div class="row" style="margin-bottom:0.7rem">'
+            "<button class=\"primary\" onclick=\"downloadModel('recomendado')\">"
+            "Baixar o recomendado</button>"
+            '<span class="muted" id="model-recommended">carregando...</span></div>'
+            '<h3 style="margin-top:1.1rem">Ou cole um link</h3>'
+            '<p class="hint">Aceita apenas <code>https://</code> de endereço '
+            "público. Um link da rede local é recusado de propósito: o painel "
+            "não pode ser usado para acessar outras máquinas de dentro de casa.</p>"
+            '<div class="grid">'
+            '<label class="field"><span>Link do arquivo .gguf</span>'
+            '<input type="text" id="model-link" placeholder="https://..."></label>'
+            '<label class="field"><span>Nome para salvar (opcional)</span>'
+            '<input type="text" id="model-name" placeholder="modelo.gguf"></label>'
+            "</div>"
+            "<button onclick=\"downloadModel('link')\">Baixar pelo link</button>"
+            '<span id="model-status" class="msg"></span>'
+            '<div id="model-download" style="margin-top:0.6rem"></div>'
+            "</div>"
+            '<div class="card"><h3>Enviar o arquivo do seu computador</h3>'
+            '<p class="hint">Funciona <b>sem internet</b> no servidor: o .gguf do '
+            "seu computador vai pela rede local.</p>"
+            '<label class="field"><span>Arquivo .gguf</span>'
+            '<input type="file" id="model-file" accept=".gguf"></label>'
+            '<button class="primary" onclick="uploadFileSection()">'
+            "Enviar e instalar</button>"
+            '<span id="model-status-bar" class="hidden" style="margin-top:0.5rem">'
+            '<div class="bar"><span style="width:0"></span></div>'
+            '<p class="muted" id="model-status-info" style="margin:0.2rem 0 0"></p>'
+            "</span></div>"
+            '<div class="card"><h3>Modelos conhecidos</h3>'
+            '<p class="hint">Catálogo do manifesto do servidor. O recomendado é '
+            "o que o instalador usa por padrão.</p>"
+            '<select id="model-choice"></select>'
+            '<p class="hint" style="margin-top:0.6rem">Depois de baixar, confira '
+            'na aba <b>Sistema</b> se <code>models.json</code> aponta para o '
+            "arquivo em <code>/models</code> e reinicie o Hub.</p></div>"
+            "</section>")
 
     # -- aparelhos ------------------------------------------------------
     add_form = ""

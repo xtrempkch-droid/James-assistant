@@ -40,14 +40,19 @@ import json
 import logging
 import os
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from hub import __version__
 from hub.admin_ui import html_dashboard, html_login
-from hub.components import ComponentManager, describe_state
+from hub.catalog import Catalog, DownloadItem
+from hub.components import (STATE_ABSENT, STATE_INSTALLED, STATE_QUEUED,
+                            ComponentManager, describe_state,
+                            libc_flavour, python_env_problem)
+from hub.downloader import DownloadManager, DownloadError
 from hub.device_editor import OUTPUT_TYPES, DeviceEditor
 from hub.greeting_editor import GreetingEditor
 from hub.schema import validate_json_schema
@@ -76,6 +81,28 @@ BANNER = ("Alteracoes em models.json/priorities.json exigem restart do Hub "
 # Rota de escrita -> onde guardar o resultado, para o log nao precisar de
 # if/elif por handler.
 SESSION_COOKIE_NAME = SESSION_COOKIE
+
+def _ready_to_install(component_id: str, files: list[Path]) -> bool:
+    """``True`` quando os arquivos bastam para aquele destino.
+
+    O Kokoro precisa de um modelo (``.onnx``) e do pacote de vozes (``.bin``).
+    Sem essa checagem o painel pediria a instalacao logo apos o primeiro envio e
+    o instalador falharia dizendo que falta o outro arquivo -- um erro que
+    parece defeito do sistema, mas e' so' ordem de chegada.
+    """
+    if component_id == "model":
+        return any(path.suffix == ".gguf" for path in files)
+    if component_id == "kokoro":
+        suffixes = {path.suffix for path in files}
+        return ".onnx" in suffixes and ".bin" in suffixes
+    return bool(files)
+
+
+def _component(component_id: str):
+    """Componente do catalogo pelo id (atalho para leitura)."""
+    from hub.components import get_component
+    return get_component(component_id)
+
 
 def _is_local_host(host: str) -> bool:
     """``True`` para loopback, wildcard de LAN ou endereco RFC1918.
@@ -156,6 +183,15 @@ class AdminState:
         self.devices = DeviceEditor(self._config_dir / "devices.json")
         self.greetings = GreetingEditor(self._config_dir / "greetings.yaml")
         self.components = ComponentManager(state_dir=components_dir)  # None = padrao
+        state_root = (Path(components_dir) if components_dir is not None
+                      else Path("/var/lib/hub/components"))
+        self.catalog = Catalog(self._config_dir, state_root)
+        self.downloads = DownloadManager(state_root / "downloads")
+        # Intencao "instalar quando o download terminar", por componente.
+        self._pending_install: dict[str, str] = {}
+        self._watcher = threading.Thread(target=self._watch_downloads,
+                                         name="admin-downloads", daemon=True)
+        self._watcher.start()
 
     # -- configuracao ------------------------------------------------------
 
@@ -712,6 +748,226 @@ class AdminState:
         """Log da ultima instalacao de um componente."""
         return self.components.log(component_id)
 
+    # -- Kokoro: baixar e instalar ----------------------------------------
+
+    def kokoro_offer(self, refresh: bool = False) -> dict:
+        """O que o painel oferece para instalar a voz.
+
+        A resolucao da versao e' feita aqui (com cache) para a aba abrir rapido;
+        uma falha de rede nunca derruba a tela -- vira ``notes`` e a versao fixa.
+
+        O ``server_source`` tem um papel importante: quando ``None`` significaria
+        "nao ha' de onde instalar", o campo diz que o servidor vem do proprio
+        repositorio, entao o botao aparece mesmo sem pacote e sem internet.
+        """
+        resolution = self.catalog.resolve_component("kokoro", refresh=refresh)
+        block = self.catalog.component_sources().get("components", {}).get("kokoro", {})
+        return {
+            "component_id": "kokoro",
+            "tag": resolution.tag,
+            "source": resolution.source,
+            "notes": resolution.notes,
+            "total_bytes": resolution.total_bytes,
+            "items": [item.as_dict() for item in resolution.items],
+            "defaults": block.get("defaults") or {},
+            "server_from_repo": True,
+            # Checado aqui para o painel desabilitar o botao ANTES de o usuario
+            # enviar 356 MB que nao teriam como rodar.
+            "blocked_reason": python_env_problem(),
+            "libc": libc_flavour(),
+            "python_ok": sys.version_info[:2] >= (3, 10),
+            "python_version": "%d.%d" % sys.version_info[:2],
+        }
+
+    def download_state(self, job_id: str) -> dict:
+        """Estado de um download, com o arquivo e as acoes possiveis."""
+        job = self.downloads.status(job_id)
+        if job is None:
+            raise LookupError(f"download {job_id!r} nao existe")
+        return dict(job)
+
+    def downloads_overview(self) -> list[dict]:
+        """Todos os downloads conhecidos, o mais novo primeiro."""
+        jobs = self.downloads.all()
+        jobs.sort(key=lambda job: float(job.get("started_ts") or 0), reverse=True)
+        return jobs
+
+    def start_kokoro_download(self, username: str) -> dict:
+        """Baixa os modelos da voz (versao mais atual) e pede a instalacao.
+
+        Dois estagios de proposito: baixar precisa de rede e nenhum privilegio;
+        instalar precisa de root e e' feito pela unit de sistema. O vinculo entre
+        eles fica em ``_pending_install`` -- quando o ultimo arquivo termina, o
+        pedido e' gravado e o instalador assume.
+        """
+        if self.components.status(_component("kokoro")).state in (STATE_INSTALLED,
+                                                                 STATE_QUEUED):
+            raise ValueError("a voz ja' esta' instalada ou sendo instalada")
+        if self.downloads.status("kokoro") and \
+                self.downloads.status("kokoro").get("state") in ("queued", "running"):
+            raise ValueError("ja' existe um download da voz em andamento")
+
+        offer = self.kokoro_offer()
+        items = [item for item in offer["items"] if item["url"]]
+        if not items:
+            raise ValueError("nao consegui descobrir de onde baixar os modelos da voz; "
+                             "use o caminho local do pacote")
+        blocked = python_env_problem()
+        if blocked:
+            raise ValueError(blocked)
+
+        # Todos os arquivos num trabalho so': a voz precisa do .onnx E do .bin,
+        # e a instalacao so' pode comecar quando os dois estiverem no disco.
+        job = self.downloads.start(
+            "kokoro",
+            [{"url": item["url"],
+              "filename": PurePosixPath(item["save_as"] or item["name"]).name,
+              "sha256": item["sha256"], "size_bytes": item["size_bytes"]}
+             for item in items],
+            label="modelos da voz")
+        with self._lock:
+            self._pending_install["kokoro"] = username
+        logger.info("download da voz iniciado por %s (%s, %d arquivo(s))",
+                    username, offer["tag"], len(items))
+        return {"download": job, "tag": offer["tag"], "files": len(items)}
+
+    def _watch_downloads(self) -> None:
+        """Vigia downloads concluidos e dispara a instalacao pedida.
+
+        Fica numa thread porque o download roda no servidor HTTP do painel, que
+        nao tem laco de eventos; e porque a transicao "baixou -> instala" precisa
+        acontecer sem o usuario manter a pagina aberta.
+        """
+        while True:
+            time.sleep(2.0)
+            try:
+                self._advance_downloads()
+            except Exception:  # pragma: no cover - defensivo
+                logger.exception("falha ao avancar downloads")
+
+    def _advance_downloads(self) -> None:
+        """Para cada intencao pendente, enfileira o proximo passo.
+
+        Quando o trabalho termina, os arquivos do diretorio sao passados para o
+        instalador privilegiado -- mas so' quando o conjunto esta' completo. O
+        Kokoro precisa do ``.onnx`` e do ``.bin``; pedir a instalacao com apenas
+        um deles faria o instalador falhar por um motivo que nao e' defeito.
+        """
+        with self._lock:
+            pending = dict(self._pending_install)
+        for component_id, entry in pending.items():
+            username = entry[0] if isinstance(entry, tuple) else entry
+            job = self.downloads.status(component_id)
+            if job is None:
+                with self._lock:
+                    self._pending_install.pop(component_id, None)
+                continue
+            if job.get("state") in ("failed", "cancelled"):
+                with self._lock:
+                    self._pending_install.pop(component_id, None)
+                logger.warning("download de %s terminou em %s; instalacao cancelada",
+                               component_id, job.get("state"))
+                continue
+            if job.get("install_queued"):
+                continue
+            if job.get("state") != "done":
+                continue
+
+            # O disco e' a verdade, nao o estado: envios de arquivos diferentes
+            # chegam em momentos diferentes e o estado de cada um e' reescrito.
+            files = self.downloads.files_on_disk(component_id)
+            if not files:
+                with self._lock:
+                    self._pending_install.pop(component_id, None)
+                logger.warning("download de %s concluiu sem arquivo; nada a instalar",
+                               component_id)
+                continue
+            if not _ready_to_install(component_id, files):
+                # Falta uma parte (ex.: o .bin da voz). Espera o proximo envio em
+                # vez de pedir uma instalacao que vai falhar por arquivo ausente.
+                logger.info("%s: aguardando os arquivos restantes para instalar "
+                            "(tem %s)", component_id,
+                            ", ".join(path.name for path in files))
+                continue
+            try:
+                if component_id == "model":
+                    request = self.components.request_model_promotion(
+                        username, files, str(job.get("filename") or ""))
+                else:
+                    request = self.components.request_install_files(
+                        component_id, username, files)
+            except ValueError as exc:
+                logger.warning("nao consegui pedir a instalacao de %s: %s",
+                               component_id, exc)
+                with self._lock:
+                    self._pending_install.pop(component_id, None)
+                continue
+            self.downloads.mark_install_queued(component_id)
+            with self._lock:
+                self._pending_install.pop(component_id, None)
+            logger.info("instalacao de %s pedida apos o download: %s",
+                        component_id, request)
+
+    def start_model_download(self, username: str, url: str | None = None,
+                             save_as: str | None = None) -> dict:
+        """Baixa um `.gguf` pelo link colado ou pelo botao "recomendado"."""
+        if url:
+            item = DownloadItem(name=url.rsplit("/", 1)[-1], url=url, save_as="")
+        else:
+            item = self.catalog.recommended_model()
+            if item is None:
+                raise ValueError("nao ha' modelo recomendado no manifesto; "
+                                 "cole o link do arquivo .gguf")
+        target_name = save_as or item.save_as or item.name
+        if not target_name.endswith(".gguf"):
+            target_name = target_name + ".gguf"
+        job = self.downloads.start(
+            "model",
+            [{"url": item.url, "filename": target_name,
+              "sha256": item.sha256, "size_bytes": item.size_bytes}],
+            label="modelo de linguagem")
+        with self._lock:
+            self._pending_install["model"] = username
+        logger.info("download do modelo iniciado por %s (%s)", username, item.url)
+        return {"download": job, "save_as": target_name}
+
+    def receive_upload(self, username: str, job_id: str, filename: str,
+                       reader, length: int) -> dict:
+        """Recebe um arquivo enviado pelo navegador e pede a instalacao.
+
+        O ``job_id`` decide o destino: ``model`` vai para ``/models``; ``kokoro``
+        vai para os modelos da voz.
+        """
+        if job_id not in ("model", "kokoro"):
+            raise ValueError("destino invalido para o envio")
+        if job_id == "model" and Path(filename).suffix != ".gguf":
+            raise ValueError("o modelo de linguagem precisa ser um arquivo .gguf")
+        if job_id == "kokoro" and Path(filename).suffix not in (".onnx", ".bin"):
+            raise ValueError("os modelos da voz sao .onnx e .bin")
+        if job_id == "kokoro":
+            blocked = python_env_problem()
+            if blocked:
+                raise ValueError(blocked)
+        job = self.downloads.receive_upload(job_id, filename, reader, length,
+                                           label=Path(filename).name)
+        with self._lock:
+            self._pending_install[job_id] = username
+        logger.info("envio de %s (%d bytes) concluido por %s", filename, length,
+                    username)
+        return job
+
+    def cancel_download(self, job_id: str) -> None:
+        """Cancela um download e desfaz a intencao de instalar."""
+        with self._lock:
+            self._pending_install.pop(job_id, None)
+        self.downloads.cancel(job_id)
+
+    def remove_download(self, job_id: str) -> None:
+        """Apaga os arquivos de um download (libera espaco)."""
+        with self._lock:
+            self._pending_install.pop(job_id, None)
+        self.downloads.remove(job_id)
+
     # -- dados do painel ---------------------------------------------------
 
     def dashboard_data(self, username: str, role: str, csrf: str) -> dict:
@@ -738,8 +994,26 @@ class AdminState:
             data["greetings_error"] = str(exc)
 
         data["components"] = self.components_status()
+        # Downloads e oferta da voz: qualquer conta pode ver o estado (e' o que
+        # explica por que o assistente esta' mudo); so' o admin dispara.
+        try:
+            data["downloads"] = self.downloads_overview()
+        except OSError as exc:
+            logger.warning("nao consegui listar downloads: %s", exc)
+            data["downloads"] = []
+        try:
+            data["kokoro"] = self.kokoro_offer()
+        except (OSError, ValueError) as exc:
+            logger.warning("nao consegui resolver a versao da voz: %s", exc)
+            data["kokoro"] = {"component_id": "kokoro", "items": [],
+                              "notes": ["nao consegui consultar a versao; "
+                                        "use o pacote local"], "total_bytes": 0}
 
         if role_at_least(role, ROLE_ADMIN):
+            data["model_catalog"] = self.catalog.model_catalog()
+            recommended = self.catalog.recommended_model()
+            data["recommended_model"] = (recommended.as_dict()
+                                         if recommended is not None else None)
             data["accounts"] = self.accounts()
             data["models"] = self.read_models()
             data["priorities"] = self.read_priorities()
@@ -925,6 +1199,11 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
          "_get_component_log"),
         ("POST", ("admin", "api", "components", ":component_id", "install"),
          "_post_component_install"),
+        ("GET", ("admin", "api", "downloads", ":job_id"), "_get_download"),
+        ("DELETE", ("admin", "api", "downloads", ":job_id"), "_delete_download"),
+        ("POST", ("admin", "api", "downloads", ":job_id", "cancel"),
+         "_post_download_cancel"),
+        ("PUT", ("admin", "api", "uploads", ":job_id"), "_put_upload"),
     )
 
     def _match_dynamic(self, method: str, route: str
@@ -959,6 +1238,10 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/greetings": self._get_greetings,
             "/admin/api/accounts": self._get_accounts,
             "/admin/api/components": self._get_components,
+            "/admin/api/components/kokoro/offer": self._get_kokoro_offer,
+            "/admin/api/components/kokoro/refresh": self._post_kokoro_refresh,
+            "/admin/api/downloads": self._get_downloads,
+            "/admin/api/models/catalog": self._get_model_catalog,
         })
 
     def do_POST(self) -> None:
@@ -971,6 +1254,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/accounts": self._post_account,
             "/admin/api/password": self._post_own_password,
             "/admin/api/sessions/revoke": self._post_revoke_sessions,
+            "/admin/api/components/kokoro/download": self._post_kokoro_download,
+            "/admin/api/models/download": self._post_model_download,
         })
 
     def do_PUT(self) -> None:
@@ -1403,6 +1688,150 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         logger.info("instalacao de %s pedida por %s", component_id, session[0])
         self._send_json(202, {"ok": True, **request})
+
+    # -- downloads ---------------------------------------------------------
+
+    def _get_kokoro_offer(self) -> None:
+        """O que o painel oferece para instalar a voz (versao mais atual)."""
+        if self._require_auth() is None:
+            return
+        refresh = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.path).query).get("refresh") == ["1"]
+        try:
+            self._send_json(200, self.admin_state.kokoro_offer(refresh=refresh))
+        except (OSError, ValueError) as exc:
+            self._send_json(503, {"ok": False,
+                                  "error": "nao consegui consultar a versao da voz",
+                                  "detail": str(exc)})
+
+    def _get_downloads(self) -> None:
+        """Lista de downloads (para a barra de progresso)."""
+        if self._require_auth() is None:
+            return
+        self._send_json(200, {"downloads": self.admin_state.downloads_overview()})
+
+    def _get_download(self, job_id: str) -> None:
+        """Estado de um download."""
+        if self._require_auth() is None:
+            return
+        try:
+            self._send_json(200, self.admin_state.download_state(job_id))
+        except LookupError as exc:
+            self._send_json(404, {"ok": False, "error": str(exc.args[0])})
+
+    def _delete_download(self, job_id: str) -> None:
+        """Apaga os arquivos de um download (so' admin)."""
+        if self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN) is None:
+            return
+        self.admin_state.remove_download(job_id)
+        self._send_json(200, {"ok": True})
+
+    def _put_upload(self, job_id: str) -> None:
+        """Recebe um arquivo pelo corpo cru da requisicao (so' admin).
+
+        Corpo cru em vez de ``multipart/form-data``: o navegador envia o proprio
+        ``File`` como body, sem montar formulario, e do lado do servidor basta
+        ler ``Content-Length`` bytes. Nada de parser de multipart, nada de
+        carregar 5 GB em memoria.
+
+        O nome vem do cabecalho ``X-Filename`` (a rota so' carrega o destino).
+        """
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "Content-Length invalido"})
+            return
+        if length <= 0:
+            self._send_json(400, {"ok": False, "error": "arquivo vazio"})
+            return
+        raw_name = urllib.parse.unquote(str(self.headers.get("X-Filename") or ""))
+        if not raw_name:
+            self._send_json(400, {"ok": False, "error": "cabecalho X-Filename ausente"})
+            return
+        try:
+            job = self.admin_state.receive_upload(
+                session[0], job_id, raw_name, self.rfile.read, length)
+        except ValueError as exc:
+            self.close_connection = True
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except DownloadError as exc:
+            self.close_connection = True
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        logger.info("envio de %s concluido por %s (%d bytes)", raw_name,
+                    session[0], length)
+        self._send_json(200, {"ok": True, "job": job})
+
+    def _post_download_cancel(self, job_id: str) -> None:
+        """Cancela um download em andamento (so' admin).
+
+        Um download e' um trabalho do servidor: cancelar apaga a intencao de
+        instalar e interrompe a transferencia. O morador pode *ver* o progresso
+        (e' o que explica por que o assistente esta' mudo), mas nao desfazer o
+        que o administrador pediu.
+        """
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        self.admin_state.cancel_download(job_id)
+        logger.info("download %s cancelado por %s", job_id, session[0])
+        self._send_json(200, {"ok": True})
+
+    def _post_kokoro_refresh(self) -> None:
+        """Reconsulta a API de releases (ignora o cache de 6 h)."""
+        if self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN) is None:
+            return
+        try:
+            self._send_json(200, self.admin_state.kokoro_offer(refresh=True))
+        except (OSError, ValueError) as exc:
+            self._send_json(503, {"ok": False,
+                                  "error": "nao consegui consultar a versao da voz",
+                                  "detail": str(exc)})
+
+    def _post_kokoro_download(self) -> None:
+        """Baixa os modelos da voz e pede a instalacao ao terminar."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        try:
+            result = self.admin_state.start_kokoro_download(session[0])
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        logger.info("download da voz pedido por %s", session[0])
+        self._send_json(202, {"ok": True, **result})
+
+    def _get_model_catalog(self) -> None:
+        """Modelos do manifesto (para o seletor)."""
+        if self._require_auth() is None:
+            return
+        self._send_json(200, {"models": self.admin_state.catalog.model_catalog()})
+
+    def _post_model_download(self) -> None:
+        """Baixa um `.gguf`: link colado ou o recomendado (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        url = payload.get("url")
+        save_as = payload.get("save_as")
+        try:
+            result = self.admin_state.start_model_download(
+                session[0],
+                str(url).strip() if isinstance(url, str) and url.strip() else None,
+                str(save_as).strip() if isinstance(save_as, str) and save_as.strip()
+                else None)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        logger.info("download de modelo pedido por %s", session[0])
+        self._send_json(202, {"ok": True, **result})
 
     def _post_rebuild(self) -> None:
         """Reconstroi o ``sessions.db`` e responde com as contagens."""

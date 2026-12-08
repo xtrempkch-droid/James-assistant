@@ -110,8 +110,10 @@ cache:
   tmpfs_dir: "/tmp/greetings"
   # Localização persistente (sobrevive a reboot)
   persistent_dir: "/var/cache/greetings"
-  # Voz Kokoro (id definido no config do Kokoro)
-  voice: "pt-br-female-1"
+  # Voz Kokoro. Precisa ser um id que exista no voices-v1.0.bin:
+  # pf_dora, pm_alex, pm_santa (portugues), af_heart, am_michael (ingles), ...
+  # Lista completa: GET http://127.0.0.1:8880/v1/voices
+  voice: "pf_dora"
   # Velocidade
   speed: 1.0
 

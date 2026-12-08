@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import shutil
 import sys
@@ -20,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -272,6 +275,40 @@ def _sync_tmpfs(persistent_dir: Path, tmpfs_dir: Path, *, dry_run: bool) -> int:
     return copied
 
 
+def _beep_wav(duration_ms: int = 100, frequency_hz: float = 880.0,
+              sample_rate: int = 24000, volume: float = 0.25) -> bytes:
+    """Gera um bipe curto em WAV PCM 16 bits mono.
+
+    O config descreve o chime como 100 ms e "sintetizado de um som, nao de
+    texto", mas o codigo so' sabia sintetizar texto -- entao o chime nunca
+    existia e o aviso antes de ouvir ficava mudo. Um tom puro resolve isso sem
+    depender do Kokoro (e sem `numpy`).
+
+    O envelope de 10% no inicio e no fim evita o "clique" seco de cortar uma
+    senoide no meio.
+    """
+    frames = max(int(sample_rate * duration_ms / 1000), 1)
+    fade = max(frames // 10, 1)
+    amplitude = int(32767 * max(min(volume, 1.0), 0.0))
+    data = bytearray()
+    for index in range(frames):
+        envelope = 1.0
+        if index < fade:
+            envelope = index / fade
+        elif index > frames - fade:
+            envelope = (frames - index) / fade
+        value = int(amplitude * envelope * math.sin(
+            2.0 * math.pi * frequency_hz * index / sample_rate))
+        data += int(value).to_bytes(2, "little", signed=True)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(bytes(data))
+    return buffer.getvalue()
+
+
 def _ensure_chime(config: dict, *, url: str, voice: str, speed: float, timeout: int,
                   mode: str, allow_synthesis: bool) -> str:
     """Confere (e talvez sintetize) o chime.
@@ -294,9 +331,21 @@ def _ensure_chime(config: dict, *, url: str, voice: str, speed: float, timeout: 
 
     text = chime.get("text")
     if not isinstance(text, str) or not text.strip():
-        logger.warning("chime ausente em %s e sem 'text'; o instalador deve prover",
-                       chime_path)
-        return "missing"
+        # Sem texto: bipe. Ver a docstring de _beep_wav.
+        if mode == "dry-run":
+            logger.info("[dry-run] geraria o bipe do chime em %s", chime_path)
+            return "would-synthesize"
+        if not allow_synthesis:
+            logger.warning("chime ausente em %s; geracao desabilitada", chime_path)
+            return "missing"
+        try:
+            duration = int(chime.get("duration_ms") or 100)
+            _write_atomic(chime_path, _beep_wav(duration_ms=duration))
+        except OSError as exc:
+            logger.warning("nao consegui gravar o chime em %s: %s", chime_path, exc)
+            return "missing"
+        logger.info("bipe do chime gerado em %s (%d ms)", chime_path, duration)
+        return "synthesized"
     if mode == "dry-run":
         logger.info("[dry-run] sintetizaria o chime em %s", chime_path)
         return "would-synthesize"

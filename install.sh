@@ -274,7 +274,7 @@ ensure_dirs() {
         # Estado e fila do instalador de componentes (botao "Instalar" do
         # painel). O admin.service escreve em requests/; james-installer.path
         # observa esse diretorio e dispara a unit privilegiada.
-        "$COMPONENTS_DIR" "$COMPONENTS_DIR/requests"
+        "$COMPONENTS_DIR" "$COMPONENTS_DIR/requests" "$COMPONENTS_DIR/downloads"
         "$PACKAGES_DIR"
         /usr/share/james-assistant
         /usr/local/bin
@@ -296,8 +296,13 @@ ensure_dirs() {
     # "outros" fora.
     chown root:hub "$COMPONENTS_DIR" 2>/dev/null || true
     chmod 0755 "$COMPONENTS_DIR" 2>/dev/null || true
-    chown hub:hub "$COMPONENTS_DIR/requests" 2>/dev/null || true
-    chmod 0750 "$COMPONENTS_DIR/requests" 2>/dev/null || true
+    # requests/ e downloads/ sao escritos pelo painel (usuario hub); o pai fica
+    # com root para o painel nao poder criar outros diretorios nem trocar os
+    # arquivos de estado que o instalador grava.
+    for sub in requests downloads; do
+        chown hub:hub "$COMPONENTS_DIR/$sub" 2>/dev/null || true
+        chmod 0750 "$COMPONENTS_DIR/$sub" 2>/dev/null || true
+    done
     # O pacote offline pode vir do usuario; root:hub com leitura para o grupo
     # evita que o painel — que roda como hub — precise de root para ler.
     chown -R root:hub "$PACKAGES_DIR" 2>/dev/null || true
@@ -825,8 +830,11 @@ INIT
 #!/sbin/openrc-run
 # Gerado por install.sh - detector de palavra-gatilho na CPU.
 description="James-assistant wake word"
-command="/usr/local/bin/sherpa-onnx-wake"
-command_args="--model /models/wakeword_pt.onnx --sensitivity 0.6 --output-pipe /run/wake-word/event.pipe"
+# Um binario do sherpa-onnx (sherpa-onnx-keyword-spotter) nao aceita estas
+# opcoes: precisa de encoder/decoder/joiner e de palavras-chave em tokens BPE.
+# james-wake-word traduz, lendo a palavra de /config/wake_word.yaml.
+command="/usr/local/bin/james-wake-word"
+command_args="--model /models/wakeword --output-pipe /run/wake-word/event.pipe"
 command_user="hub:hub"
 supervisor=supervise-daemon
 respawn_delay=5
@@ -937,6 +945,7 @@ install_helper_scripts() {
         $OPT_DIR/scripts/install-to-disk.sh:/usr/local/bin/james-install-to-disk.sh
         $OPT_DIR/scripts/reset_admin_password.py:/usr/local/bin/james-reset-admin-password
         $OPT_DIR/scripts/install_component.py:/usr/local/bin/james-install-component
+        $OPT_DIR/scripts/sherpa_wake.py:/usr/local/bin/james-wake-word
     "
     local entry
     for entry in $pairs; do

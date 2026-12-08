@@ -32,9 +32,12 @@ Group=hub
 # scripts/apply_affinity.py, via james-affinity.service, rodando no
 # hardware real -- nunca no host de build, que tem outra contagem de CPUs.
 
-ExecStart=/usr/local/bin/sherpa-onnx-wake \
-    --model /models/wakeword_pt.onnx \
-    --sensitivity 0.6 \
+# O binario do sherpa-onnx (sherpa-onnx-keyword-spotter) nao tem estas opcoes:
+# ele precisa de encoder/decoder/joiner e de um arquivo de palavras-chave em
+# tokens BPE. james-wake-word faz a traducao -- le a palavra de
+# /config/wake_word.yaml (nunca fixa no codigo) e publica JSON no FIFO.
+ExecStart=/usr/local/bin/james-wake-word \
+    --model /models/wakeword \
     --output-pipe /run/wake-word/event.pipe
 
 # FIFO precisa existir antes do exec. RuntimeDirectory cria /run/wake-word

@@ -1,0 +1,8 @@
+llama.cpp -- https://github.com/ggml-org/llama.cpp
+Licenca: MIT
+
+Arquivos: llama-server (binario) + bibliotecas .so, compilados deste repositorio
+dentro de alpine:3.20 com CMake:
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_CURL=OFF
+  -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
+Nenhuma modificacao no codigo-fonte.

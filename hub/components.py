@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -111,6 +112,54 @@ COMPONENTS: tuple[Component, ...] = (
 _BY_ID = {component.component_id: component for component in COMPONENTS}
 
 
+def libc_flavour() -> str:
+    """``"glibc"``, ``"musl"`` ou ``"desconhecido"``.
+
+    Importa porque o ``onnxruntime`` (motor da voz) **so' publica wheels para
+    glibc**. Em Alpine (musl) nao ha' como instalar por pip: verificado com
+    ``pip download --platform musllinux_1_2_x86_64``, que responde "No matching
+    distribution found".
+    """
+    try:
+        import platform as _platform
+        name = (_platform.libc_ver()[0] or "").lower()
+    except (ImportError, OSError):
+        name = ""
+    if name:
+        return "glibc" if "glibc" in name else ("musl" if "musl" in name else name)
+    # libc_ver() devolve ("", "") no musl; o loader denuncia.
+    import glob
+    if glob.glob("/lib/ld-musl-*.so.1"):
+        return "musl"
+    if glob.glob("/lib*/ld-linux*.so*") or glob.glob("/lib/*/ld-linux*.so*"):
+        return "glibc"
+    return "desconhecido"
+
+
+def python_env_problem(need_gpu_runtime: bool = False) -> str | None:
+    """Motivo pelo qual a voz nao pode rodar aqui, ou ``None`` quando pode.
+
+    Checado **antes** de baixar ou aceitar um envio de 356 MB: descobrir o
+    problema depois de transferir tudo seria desrespeito com quem esta'
+    esperando.
+    """
+    import sys
+    if sys.version_info[:2] < (3, 10):
+        return ("a voz precisa de Python 3.10 ou mais novo (kokoro-onnx exige "
+                "numpy>=2) e esta maquina tem %d.%d"
+                % tuple(sys.version_info[:2]))
+    flavour = libc_flavour()
+    if flavour == "musl":
+        return ("esta instalacao usa Alpine (musl) e o motor da voz "
+                "(onnxruntime) so' e' publicado compilado para glibc -- nao ha' "
+                "wheel para musl e as de glibc nao carregam no Alpine "
+                "(verificado). Para ter voz, use a imagem Debian ou Ubuntu "
+                "(james-assistant-debian-*.iso / james-assistant-ubuntu-*.iso). "
+                "O resto do sistema -- Hub, painel, memoria -- funciona igual "
+                "no Alpine; so' a fala depende disso.")
+    return None
+
+
 def get_component(component_id: str) -> Component:
     """Componente pelo id; ``KeyError`` quando desconhecido."""
     try:
@@ -178,7 +227,10 @@ class ComponentManager:
 
     def _request_path(self, component_id: str) -> Path:
         """Pedido pendente do painel."""
-        return self.requests_dir / f"{component_id}.request"
+        # O nome vem do codigo (nunca do usuario), mas sanitizamos de qualquer
+        # forma: um request com ".." escreveria fora de requests/.
+        safe = re.sub(r"[^a-z0-9_-]", "", component_id.lower()) or "job"
+        return self.requests_dir / f"{safe}.request"
 
     def ensure_dirs(self) -> None:
         """Cria os diretorios de trabalho (idempotente)."""
@@ -200,10 +252,20 @@ class ComponentManager:
                 candidates.append(entry / "james-packages" / component.component_id)
                 candidates.append(entry / "packages" / component.component_id)
                 candidates.append(entry / component.component_id)
+        # O pacote pode trazer o binario com o nome do James
+        # (sherpa-onnx-wake) ou o oficial da release
+        # (sherpa-onnx-keyword-spotter). A pasta e' a mesma; o instalador
+        # renomeia.
         binary_name = Path(component.binary).name
+        also = {"sherpa-onnx-wake": ("sherpa-onnx-keyword-spotter",),
+                "llama-server": ("llama-server-musl",),
+                "kokoro-server": ("kokoro_server.py",)}.get(binary_name, ())
         for candidate in candidates:
-            if (candidate / binary_name).is_file() or \
-                    (candidate / "models").is_dir():
+            if (candidate / binary_name).is_file():
+                return candidate
+            if any((candidate / name).is_file() for name in also):
+                return candidate
+            if (candidate / "models").is_dir():
                 return candidate
         return None
 
@@ -338,15 +400,51 @@ class ComponentManager:
                    "requested_by": username,
                    "requested_ts": int(time.time()),
                    "bundle": str(bundle)}
-        tmp = self._request_path(component_id).with_suffix(".tmp")
+        self._write_request(component_id, payload)
+        return {"component_id": component_id, "state": STATE_QUEUED,
+                "bundle": str(bundle)}
+
+    def request_install_files(self, component_id: str, username: str,
+                              files: list[Path],
+                              wheelhouse: Path | None = None) -> dict:
+        """Pede instalacao a partir de arquivos ja' baixados pelo painel.
+
+        Diferente de ``request_install``: aqui nao precisa de "pacote" no disco,
+        porque os modelos vieram da rede (ou de uma copia local) e estao em
+        ``<state>/downloads/<id>/``. O instalador recebe a lista exata -- nao
+        adivinha o que pegar no diretorio.
+        """
+        component = get_component(component_id)
+        self.ensure_dirs()
+        payload = {"component_id": component.component_id,
+                   "requested_by": username,
+                   "requested_ts": int(time.time()),
+                   "downloaded": [str(path) for path in files],
+                   "wheelhouse": str(wheelhouse) if wheelhouse else ""}
+        return self._write_request(component_id, payload)
+
+    def request_model_promotion(self, username: str, files: list[Path],
+                                save_as: str) -> dict:
+        """Pede a instalacao de um ``.gguf`` baixado em ``/models``."""
+        if not files:
+            raise ValueError("nenhum arquivo baixado para instalar")
+        self.ensure_dirs()
+        payload = {"component_id": "model", "requested_by": username,
+                   "requested_ts": int(time.time()),
+                   "downloaded": [str(path) for path in files],
+                   "save_as": save_as}
+        return self._write_request("model", payload)
+
+    def _write_request(self, job_id: str, payload: dict) -> dict:
+        """Grava o pedido de forma atomica e devolve o conteudo."""
+        path = self._request_path(job_id)
+        tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                        encoding="utf-8")
         os.chmod(tmp, 0o600)
-        os.replace(tmp, self._request_path(component_id))
-        logger.info("pedido de instalacao de %s por %s (pacote %s)",
-                    component_id, username, bundle)
-        return {"component_id": component_id, "state": STATE_QUEUED,
-                "bundle": str(bundle)}
+        os.replace(tmp, path)
+        logger.info("pedido de instalacao de %s gravado em %s", job_id, path)
+        return payload
 
     def log(self, component_id: str) -> dict:
         """Status gravado + ultimas linhas do log de instalacao."""

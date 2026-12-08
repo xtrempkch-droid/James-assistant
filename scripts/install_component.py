@@ -38,13 +38,20 @@ if str(_REPO_ROOT) not in sys.path:
 
 from hub.components import (COMPONENTS, DEFAULT_PACKAGES_DIR, DEFAULT_STATE_DIR,
                             REQUEST_TTL_S, STATE_FAILED, STATE_INSTALLED,
-                            Component, ComponentManager, get_component)
+                            Component, ComponentManager, get_component,
+                            python_env_problem)
 
 logger = logging.getLogger("scripts.install_component")
 
 BIN_DIR = Path("/usr/local/bin")
 MODELS_DIR = Path("/models")
 CACHE_DIR = Path("/var/cache/kokoro")
+KOKORO_MODELS_DIR = Path("/models/kokoro")
+# Pacote Python que o servidor da voz importa. Instalado aqui porque o servico
+# roda com o python do sistema; numa maquina offline use --wheelhouse.
+KOKORO_PY_PACKAGE = "kokoro-onnx"
+KOKORO_MIN_PYTHON = (3, 10)
+SERVER_SOURCE = _REPO_ROOT / "scripts" / "kokoro_server.py"
 OWNER = "hub:hub"
 # Depois de instalar o Kokoro, os audios das saudacoes precisam ser gerados. A
 # unit faz isso e e' idempotente (so' sintetiza o que falta).
@@ -159,83 +166,352 @@ def service_start(unit: str, check: bool = True) -> None:
 # --------------------------- instaladores ---------------------------------
 
 
-def install_kokoro(bundle: Path) -> None:
-    """Instala o Kokoro-82M a partir de ``bundle``."""
-    binary = bundle / "kokoro-server"
-    if not binary.is_file():
-        # Aceita o nome com sufixo de arquitetura, comum em releases.
-        alternatives = list(bundle.glob("kokoro-server*"))
-        if not alternatives:
-            raise RuntimeError(f"{bundle}: kokoro-server nao encontrado")
-        binary = alternatives[0]
-    _copy(binary, BIN_DIR / "kokoro-server", mode=0o755)
+def _python_ok() -> tuple[bool, str]:
+    """Confere se o python do sistema roda o servidor da voz."""
+    if sys.version_info < KOKORO_MIN_PYTHON:
+        return False, ("python %d.%d e' antigo demais: kokoro-onnx exige numpy>=2, "
+                       "que nao existe antes do %d.%d"
+                       % (*sys.version_info[:2], *KOKORO_MIN_PYTHON))
+    return True, ""
 
-    models_src = bundle / "models"
-    if not models_src.is_dir():
-        models_src = bundle / "voices"
-    if not models_src.is_dir():
-        raise RuntimeError(f"{bundle}: pasta de modelos (models/ ou voices/) "
-                           "nao encontrada")
-    destination = MODELS_DIR / "kokoro"
-    destination.mkdir(parents=True, exist_ok=True)
-    for source in sorted(models_src.iterdir()):
-        if source.is_file():
-            _copy(source, destination / source.name)
-    _log(f"  modelos em {destination}: "
-         f"{len(list(destination.iterdir()))} arquivo(s)")
+
+def _kokoro_importable() -> bool:
+    """``True`` quando a biblioteca da voz ja' pode ser importada."""
+    result = subprocess.run([sys.executable, "-c", "import kokoro_onnx"],
+                            capture_output=True, text=True, check=False)
+    return result.returncode == 0
+
+
+def _install_kokoro_package(wheelhouse: Path | None) -> None:
+    """Instala ``kokoro-onnx`` (online) ou a partir de uma pasta de wheels."""
+    ok, reason = _python_ok()
+    if not ok:
+        raise RuntimeError(reason)
+    # Sem wheelhouse o unico caminho e' pip pela rede. Em musl nem existe wheel,
+    # entao avisar antes evita 44 s de tentativas e um erro confuso.
+    blocked = python_env_problem() if wheelhouse is None else None
+    if blocked:
+        raise RuntimeError(blocked)
+    if _kokoro_importable():
+        _log(f"  {KOKORO_PY_PACKAGE} ja' instalado")
+        return
+
+    command = [sys.executable, "-m", "pip", "install", "--no-input",
+               KOKORO_PY_PACKAGE]
+    if wheelhouse is not None:
+        if not wheelhouse.is_dir():
+            raise RuntimeError(f"{wheelhouse}: pasta de wheels nao existe")
+        command += ["--no-index", "--find-links", str(wheelhouse)]
+        _log(f"  instalando {KOKORO_PY_PACKAGE} de {wheelhouse} (offline)")
+    else:
+        _log(f"  instalando {KOKORO_PY_PACKAGE} do indice Python (precisa de internet)")
+
+    # PEP 668 (Debian/Ubuntu recentes) recusa pip no python do sistema sem
+    # esta flag; sem ela a instalacao falha com "externally-managed-environment".
+    result = subprocess.run(command + ["--break-system-packages"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0 and "unrecognized arguments" in result.stderr:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"nao consegui instalar {KOKORO_PY_PACKAGE}: {result.stderr.strip()[:400]}\n"
+            "Numa maquina sem internet, baixe os wheels em outra maquina e rode:\n"
+            f"  install_component.py --component kokoro --wheelhouse /caminho/dos/wheels")
+    if not _kokoro_importable():
+        raise RuntimeError(f"{KOKORO_PY_PACKAGE} instalado mas nao importa")
+    _log(f"  {KOKORO_PY_PACKAGE} instalado")
+
+
+def _collect_kokoro_models(bundle: Path | None, downloaded: list[Path]) -> list[Path]:
+    """Descobre os arquivos de modelo, da pasta do pacote ou dos downloads."""
+    found: list[Path] = []
+    if bundle is not None:
+        for sub in ("models", "voices", ""):
+            directory = bundle / sub if sub else bundle
+            if not directory.is_dir():
+                continue
+            found.extend(sorted(path for path in directory.iterdir()
+                                if path.is_file()
+                                and path.suffix in (".onnx", ".bin")))
+    found.extend(path for path in downloaded if path.is_file())
+    # Um .onnx (modelo) e um .bin (vozes) sao o minimo para falar.
+    unique: dict[str, Path] = {}
+    for path in found:
+        unique.setdefault(path.name, path)
+    return list(unique.values())
+
+
+def install_kokoro(bundle: Path | None, downloaded: list[Path] | None = None,
+                   wheelhouse: Path | None = None) -> None:
+    """Instala a voz: servidor (do repositorio), modelos e dependencia Python.
+
+    O servidor **nao** e' baixado: e' o ``scripts/kokoro_server.py`` deste
+    repositorio, porque o projeto de referencia distribui so' os modelos ONNX e
+    uma biblioteca, nunca um executavel pronto.
+    """
+    if not SERVER_SOURCE.is_file():
+        raise RuntimeError(f"{SERVER_SOURCE}: servidor da voz ausente no repositorio")
+    _copy(SERVER_SOURCE, BIN_DIR / "kokoro-server", mode=0o755)
+
+    models = _collect_kokoro_models(bundle, downloaded or [])
+    has_model = any(path.suffix == ".onnx" for path in models)
+    has_voices = any(path.suffix == ".bin" for path in models)
+    if not (has_model and has_voices):
+        raise RuntimeError(
+            "faltam os modelos da voz (precisa de um .onnx e um .bin). "
+            "Use o botao 'Instalar' do painel ou copie para "
+            f"{KOKORO_MODELS_DIR}/")
+
+    KOKORO_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    for source in models:
+        _copy(source, KOKORO_MODELS_DIR / source.name)
+    _log(f"  modelos em {KOKORO_MODELS_DIR}: "
+         f"{len(list(KOKORO_MODELS_DIR.iterdir()))} arquivo(s)")
+
+    _install_kokoro_package(wheelhouse)
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _chown(CACHE_DIR)
+    Path("/var/cache/chime").mkdir(parents=True, exist_ok=True)
+    _chown(Path("/var/cache/chime"))
 
     service_reload()
     service_enable_start("kokoro.service")
-    if not _wait_health("http://127.0.0.1:8880/health", 60.0):
+    if not _wait_health("http://127.0.0.1:8880/health", 90.0):
         raise RuntimeError("o Kokoro subiu mas nao respondeu em "
-                           "http://127.0.0.1:8880/health em 60 s; veja o log do "
+                           "http://127.0.0.1:8880/health em 90 s; veja o log do "
                            "servico (journalctl -u kokoro.service ou "
                            "/var/log/kokoro.log no Alpine)")
 
     # Sem os audios prontos o assistente fica mudo mesmo com o TTS de pe'.
-    # Chamamos o script direto em vez de uma unit: no Alpine nao existe
-    # prerender-greetings.service, e o script funciona igual nas duas bases.
     _log("gerando os audios das saudacoes (pode levar alguns minutos)")
     _run([sys.executable, str(_REPO_ROOT / "scripts" / "prerender_greetings.py"),
           "--config", str(Path("/config/greetings.yaml"))], check=False)
 
 
-def install_llama(bundle: Path) -> None:
-    """Instala o ``llama-server`` a partir de ``bundle``."""
-    binary = bundle / "llama-server"
-    if not binary.is_file():
-        alternatives = list(bundle.glob("llama-server*"))
-        if not alternatives:
-            raise RuntimeError(f"{bundle}: llama-server nao encontrado")
-        binary = alternatives[0]
-    _copy(binary, BIN_DIR / "llama-server", mode=0o755)
+# Diretorio das bibliotecas que acompanham os binarios do llama.cpp. Fica
+# separado de /usr/local/bin para nao misturar executavel com .so.
+LLAMA_LIB_DIR = Path("/usr/local/lib/james-llama")
+# Bibliotecas do sherpa-onnx (libonnxruntime.so e as libsherpa-*).
+WAKE_LIB_DIR = Path("/usr/local/lib/james-wakeword")
+
+
+def _is_static_binary(path: Path) -> bool:
+    """``True`` quando o ELF nao depende de bibliotecas alem da libc.
+
+    Um binario estatico ou ligado so' em musl pode ser copiado sozinho. O build
+    modular do llama.cpp precisa das ``.so`` ao lado.
+    """
+    # objdump nao existe no Alpine (binutils nao vem por padrao). A presenca de
+    # .so na pasta ja' distingue os dois formatos -- e' o proprio criterio que
+    # o processo de copia usa.
+    if not list(path.parent.glob("*.so*")):
+        return True
+    try:
+        result = subprocess.run(["objdump", "-p", str(path)],
+                                capture_output=True, text=True, check=False)
+    except (FileNotFoundError, OSError):
+        return False
+    if result.returncode != 0:
+        return False
+    needed = [line.split()[-1] for line in result.stdout.splitlines()
+              if "NEEDED" in line]
+    return all(name.startswith(("libc.so", "libm.so", "libdl.so", "librt.so",
+                                "libpthread.so", "ld-musl", "libgcc_s", "libstdc++"))
+               for name in needed)
+
+
+def install_llama(bundle: Path, downloaded: list[Path] | None = None,
+                  wheelhouse: Path | None = None) -> None:
+    """Instala o ``llama-server`` a partir de ``bundle``.
+
+    Dois formatos possiveis e o pacote decide sozinho qual e':
+
+    **estatico** (o que vem em ``packages/llama/``): um arquivo so',
+    compilado para musl. Copia para ``/usr/local/bin`` e pronto -- e' o que
+    funciona no Alpine, onde os binarios glibc oficiais nao carregam.
+
+    **modular** (release oficial do llama.cpp): ``llama-server`` e' um wrapper de
+    30 KB que precisa de ``libllama-server-impl.so``, ``libggml*.so`` e os
+    backends de CPU ao lado. Copiar so' o executavel produz um comando que falha
+    com "error while loading shared libraries".
+    """
+    if bundle is None:
+        raise RuntimeError("pacote do llama-server nao informado")
+
+    candidates = [bundle / "llama-server", *sorted(bundle.glob("llama-server*"))]
+    binary = next((path for path in candidates if path.is_file()
+                   and not path.name.endswith((".so", ".txt", ".md"))), None)
+    if binary is None:
+        raise RuntimeError(f"{bundle}: llama-server nao encontrado")
+
+    shared = sorted(path for path in bundle.glob("*.so*") if path.is_file() or
+                    path.is_symlink())
+    static = _is_static_binary(binary) and not shared
+
+    if static:
+        _copy(binary, BIN_DIR / "llama-server", mode=0o755)
+        _log("  llama-server estatico instalado (1 arquivo, sem dependencias)")
+    else:
+        LLAMA_LIB_DIR.mkdir(parents=True, exist_ok=True)
+        for lib in shared:
+            target = LLAMA_LIB_DIR / lib.name
+            target.unlink(missing_ok=True)
+            if lib.is_symlink():
+                target.symlink_to(os.readlink(lib))
+            else:
+                _copy(lib, target, mode=0o755)
+        _copy(binary, LLAMA_LIB_DIR / "llama-server", mode=0o755)
+        _log(f"  {len(shared)} biblioteca(s) em {LLAMA_LIB_DIR}")
+
+        # Sem RPATH o binario so' acha as .so se o LD_LIBRARY_PATH existir; a
+        # unit do systemd nao exporta nada. `patchelf` nao esta' no Alpine, e um
+        # wrapper de shell resolve sem dependencia externa.
+        wrapper = BIN_DIR / "llama-server"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "# Gerado por james-install-component. O llama.cpp oficial e' modular:\n"
+            "# o executavel real vive junto das bibliotecas em {lib}.\n"
+            "export LD_LIBRARY_PATH=\"{lib}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n"
+            "exec {real} \"$@\"\n".format(lib=LLAMA_LIB_DIR,
+                                           real=LLAMA_LIB_DIR / "llama-server"),
+            encoding="utf-8")
+        os.chmod(wrapper, 0o755)
+        _log(f"  wrapper em {wrapper} (aponta para {LLAMA_LIB_DIR})")
+
+    # Prova que o binario carrega de verdade. Sem esta checagem, uma biblioteca
+    # faltando so' apareceria quando o Hub tentasse falar com ele.
+    check = subprocess.run([str(BIN_DIR / "llama-server"), "--version"],
+                           capture_output=True, text=True, check=False)
+    if check.returncode != 0:
+        raise RuntimeError(
+            "o llama-server foi copiado mas nao executa: "
+            + (check.stderr.strip() or check.stdout.strip())[:300])
+    version = (check.stdout or check.stderr).strip().splitlines()[0] if (
+        check.stdout or check.stderr) else "?"
+    _log(f"  verificado: {version}")
+
     service_reload()
-    _log("llama-server instalado. O modelo .gguf vai em /models; veja o README.")
+    _log("llama-server instalado. O .gguf vai em /models; veja o README.")
 
 
-def install_wakeword(bundle: Path) -> None:
+def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
+                     wheelhouse: Path | None = None) -> None:
     """Instala o ``sherpa-onnx-wake`` e o modelo acustico."""
-    binary = bundle / "sherpa-onnx-wake"
-    if not binary.is_file():
-        alternatives = list(bundle.glob("sherpa-onnx-wake*"))
-        if not alternatives:
-            raise RuntimeError(f"{bundle}: sherpa-onnx-wake nao encontrado")
-        binary = alternatives[0]
-    _copy(binary, BIN_DIR / "sherpa-onnx-wake", mode=0o755)
+    if bundle is None:
+        raise RuntimeError("pacote do wake word nao informado")
+    # Aceita os dois nomes: o do James (sherpa-onnx-wake) e o oficial da release
+    # (sherpa-onnx-keyword-spotter). O pacote em packages/wakeword/ traz o
+    # oficial, com as .so do onnxruntime ao lado.
+    candidates = [bundle / "sherpa-onnx-wake",
+                  bundle / "sherpa-onnx-keyword-spotter",
+                  *sorted(bundle.glob("sherpa-onnx-*"))]
+    binary = next((path for path in candidates if path.is_file()
+                   and not path.name.endswith((".so", ".txt", ".md"))), None)
+    if binary is None:
+        raise RuntimeError(f"{bundle}: sherpa-onnx-keyword-spotter nao encontrado")
+
+    shared = sorted(path for path in bundle.glob("*.so*") if path.is_file())
+    if shared:
+        WAKE_LIB_DIR.mkdir(parents=True, exist_ok=True)
+        for lib in shared:
+            _copy(lib, WAKE_LIB_DIR / lib.name, mode=0o755)
+        _log(f"  {len(shared)} biblioteca(s) em {WAKE_LIB_DIR}")
+        _copy(binary, WAKE_LIB_DIR / "sherpa-onnx-wake", mode=0o755)
+        wrapper = BIN_DIR / "sherpa-onnx-wake"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "# Gerado por james-install-component: carrega o onnxruntime que vem\n"
+            "# junto do sherpa-onnx (ver {lib}).\n"
+            "export LD_LIBRARY_PATH=\"{lib}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n"
+            "exec {real} \"$@\"\n".format(lib=WAKE_LIB_DIR,
+                                           real=WAKE_LIB_DIR / "sherpa-onnx-wake"),
+            encoding="utf-8")
+        os.chmod(wrapper, 0o755)
+    else:
+        _copy(binary, BIN_DIR / "sherpa-onnx-wake", mode=0o755)
+
+    # O binario do sherpa nao aceita as opcoes que as units passam (--model,
+    # --sensitivity, --output-pipe) nem le a palavra-gatilho do yaml. Quem faz
+    # essa traducao e' o wrapper do repositorio.
+    wrapper_source = _REPO_ROOT / "scripts" / "sherpa_wake.py"
+    if wrapper_source.is_file():
+        _copy(wrapper_source, BIN_DIR / "james-wake-word", mode=0o755)
+        _log(f"  wrapper instalado em {BIN_DIR / 'james-wake-word'}")
 
     model = bundle / "wakeword_pt.onnx"
     if not model.is_file():
         alternatives = list(bundle.glob("*.onnx"))
-        if not alternatives:
-            raise RuntimeError(f"{bundle}: modelo .onnx nao encontrado")
-        model = alternatives[0]
-    _copy(model, MODELS_DIR / "wakeword_pt.onnx")
+        if alternatives:
+            model = alternatives[0]
+    if model.is_file():
+        _copy(model, MODELS_DIR / "wakeword_pt.onnx")
+    else:
+        # O binario funciona sem o modelo, mas nao detecta nada. Avisar e' melhor
+        # que falhar: o usuario pode copiar o .onnx depois.
+        _log(f"  aviso: nenhum .onnx em {bundle}; copie o modelo para "
+             f"{MODELS_DIR}/wakeword_pt.onnx")
 
     service_reload()
     service_enable_start("wake-word.service", check=False)
+
+
+def promote_model(downloaded: list[Path], save_as: str) -> str:
+    """Move um `.gguf` baixado para ``/models`` e confere o registry.
+
+    O download acontece sem privilegio (o painel roda como ``hub``), mas
+    ``/models`` e' ``root:hub``: por isso a copia para ca' e' feita aqui. Devolve
+    uma mensagem com o resultado da conferencia contra ``models.json``.
+    """
+    if not downloaded:
+        raise RuntimeError("nenhum arquivo para promover")
+    source = downloaded[0]
+    if not source.is_file():
+        raise RuntimeError(f"{source}: arquivo baixado sumiu")
+    if source.suffix != ".gguf":
+        raise RuntimeError(f"{source.name}: nao parece um .gguf")
+
+    target = Path("/models") / (save_as or source.name)
+    if target.name != (save_as or source.name):
+        raise RuntimeError(f"nome invalido para /models: {target.name!r}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    # Se ja' existe com o mesmo tamanho, nao recopia 5 GB.
+    if target.is_file() and target.stat().st_size == source.stat().st_size:
+        _log(f"  {target} ja' existe com o mesmo tamanho; nada a copiar")
+    else:
+        tmp = target.with_name(target.name + ".installing")
+        _log(f"  {source} -> {target}")
+        shutil.copyfile(source, tmp)
+        os.replace(tmp, target)
+    os.chmod(target, 0o644)
+    _chown(target)
+
+    message = f"{target.name} em /models"
+    registry = _registry_reference(target.name)
+    if registry is None:
+        message += ("; nenhum modelo em models.json usa este arquivo -- "
+                    "ajuste o campo model_file na aba Sistema do painel")
+        _log(f"  aviso: {target.name} nao e' referenciado por models.json")
+    else:
+        message += f"; models.json espera exatamente este arquivo ({registry})"
+        _log(f"  models.json referencia {registry}")
+    return message
+
+
+def _registry_reference(filename: str) -> str | None:
+    """Nome do modelo em ``models.json`` cujo ``model_file`` e' ``filename``."""
+    try:
+        payload = json.loads((Path("/config/models.json")).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    for model in payload.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        declared = str(model.get("model_file") or "")
+        if declared and Path(declared).name == filename:
+            return str(model.get("name") or "?")
+    return None
 
 
 INSTALLERS = {"kokoro": install_kokoro,
@@ -260,8 +536,9 @@ def _write_status(state_dir: Path, component_id: str, state: str,
     os.replace(tmp, path)
 
 
-def install_one(component: Component, bundle: Path, by: str,
-                state_dir: Path) -> bool:
+def install_one(component: Component, bundle: Path | None, by: str,
+                state_dir: Path, downloaded: list[Path] | None = None,
+                wheelhouse: Path | None = None) -> bool:
     """Executa o instalador de ``component``; devolve ``True`` no sucesso.
 
     Enquanto roda, um handler extra grava o log daquele componente em
@@ -282,7 +559,7 @@ def install_one(component: Component, bundle: Path, by: str,
     try:
         if installer is None:
             raise RuntimeError(f"sem instalador para {component.component_id}")
-        installer(bundle)
+        installer(bundle, downloaded or [], wheelhouse)
     except Exception as exc:
         _log(f"FALHOU: {exc}")
         _write_status(state_dir, component.component_id, STATE_FAILED, str(exc), by)
@@ -326,6 +603,27 @@ def process_requests(state_dir: Path) -> int:
             request_path.unlink(missing_ok=True)
             continue
 
+        by = str(request.get("requested_by") or "?")
+        downloaded = [Path(str(item)) for item in request.get("downloaded") or []]
+        downloaded = [path for path in downloaded if path.is_file()]
+        wheelhouse = request.get("wheelhouse")
+        wheelhouse = Path(str(wheelhouse)) if wheelhouse else None
+
+        # O modelo de linguagem nao e' um "componente" com binario: e' um
+        # arquivo grande que precisa ir para /models.
+        if component_id == "model":
+            try:
+                message = promote_model(downloaded, str(request.get("save_as") or ""))
+            except Exception as exc:
+                _log(f"FALHOU ao promover o modelo: {exc}")
+                _write_status(state_dir, "model", STATE_FAILED, str(exc), by)
+                request_path.unlink(missing_ok=True)
+                failures += 1
+                continue
+            _write_status(state_dir, "model", STATE_INSTALLED, message, by)
+            request_path.unlink(missing_ok=True)
+            continue
+
         try:
             component = get_component(component_id)
         except KeyError as exc:
@@ -338,18 +636,17 @@ def process_requests(state_dir: Path) -> int:
         bundle = Path(str(request.get("bundle") or ""))
         if not bundle.is_dir():
             found = ComponentManager(state_dir).find_bundle(component)
-            if found is None:
-                _log(f"{component_id}: pacote desapareceu; pedido cancelado")
+            if found is None and not downloaded:
+                _log(f"{component_id}: nem pacote nem download; pedido cancelado")
                 _write_status(state_dir, component_id, STATE_FAILED,
-                              "pacote local nao encontrado",
-                              str(request.get("requested_by")))
+                              "pacote local nao encontrado e nada foi baixado", by)
                 request_path.unlink(missing_ok=True)
                 failures += 1
                 continue
             bundle = found
 
-        if not install_one(component, bundle, str(request.get("requested_by") or "?"),
-                           state_dir):
+        if not install_one(component, bundle, by, state_dir, downloaded,
+                           wheelhouse):
             failures += 1
         request_path.unlink(missing_ok=True)
     return failures
@@ -362,13 +659,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--all-pending", action="store_true",
                        help="processa todos os pedidos do painel (usado pela unit)")
-    group.add_argument("--component", choices=sorted(INSTALLERS),
+    group.add_argument("--component", choices=sorted(INSTALLERS) + ["model"],
                        help="instala um componente agora, sem esperar pedido")
     group.add_argument("--status", action="store_true",
                        help="mostra o estado dos componentes")
     parser.add_argument("--bundle", default=None,
                         help="pasta do pacote (default: procura em "
                              f"{DEFAULT_PACKAGES_DIR})")
+    parser.add_argument("--wheelhouse", default=None,
+                        help="pasta com wheels do kokoro-onnx (instalacao offline)")
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     parser.add_argument("--verbose", action="store_true")
     return parser.parse_args(argv)
@@ -395,13 +694,22 @@ def main(argv: list[str] | None = None) -> int:
         failures = process_requests(state_dir)
         return 0 if failures == 0 else 1
 
+    wheelhouse = Path(args.wheelhouse) if args.wheelhouse else None
+    if args.component == "model":
+        logger.error("--component model precisa de um pedido do painel "
+                     "(o arquivo .gguf vem do download)")
+        return 2
+
     component = get_component(args.component)
     bundle = Path(args.bundle) if args.bundle else manager.find_bundle(component)
-    if bundle is None or not bundle.is_dir():
+    # O Kokoro pode ser instalado so' com os modelos vindos do painel; os outros
+    # componentes precisam do pacote com o binario.
+    if (bundle is None or not bundle.is_dir()) and component.component_id != "kokoro":
         logger.error("pacote do %s nao encontrado. %s", component.name,
                      component.bundle_hint)
         return 2
-    return 0 if install_one(component, bundle, "manual", state_dir) else 1
+    return 0 if install_one(component, bundle if bundle and bundle.is_dir() else None,
+                            "manual", state_dir, [], wheelhouse) else 1
 
 
 if __name__ == "__main__":

@@ -12,14 +12,22 @@ Roda com::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from hub.admin import AdminState
+from hub.catalog import Catalog
+from hub.components import libc_flavour, python_env_problem
+from hub.downloader import (DownloadError, DownloadManager, STATE_CANCELLED,
+                            STATE_DONE, STATE_FAILED, filename_from_url,
+                            safe_filename, validate_url)
 from hub.components import (STATE_ABSENT, STATE_INSTALLED, STATE_QUEUED,
                             ComponentManager, get_component)
 from hub.device_editor import DeviceEditor
@@ -531,6 +539,198 @@ class ComponentManagerTests(unittest.TestCase):
         self.assertNotEqual(status.state, STATE_QUEUED)
 
 
+# --------------------------- download / catalogo --------------------------
+
+
+class UrlValidationTests(unittest.TestCase):
+    """A barreira de SSRF: o link vem do usuario e o servidor esta' na rede."""
+
+    def test_rejects_non_https(self) -> None:
+        for url in ("http://exemplo.com/x.gguf", "file:///etc/passwd",
+                    "ftp://exemplo.com/x"):
+            with self.assertRaises(ValueError, msg=url):
+                validate_url(url)
+
+    def test_rejects_local_and_private_addresses(self) -> None:
+        """Sem isso o painel viraria um proxy para dentro da rede."""
+        for url in ("https://127.0.0.1:8080/v1/ask", "https://localhost/x",
+                    "https://192.168.0.3:8090/admin", "https://10.0.0.1/x",
+                    "https://172.16.5.4/x", "https://169.254.169.254/latest"):
+            with self.assertRaises(ValueError, msg=url):
+                validate_url(url)
+
+    def test_accepts_local_path(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".gguf") as handle:
+            self.assertEqual(validate_url(handle.name), handle.name)
+
+    def test_rejects_missing_local_path(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_url("/nao/existe.gguf")
+
+    def test_filename_rules(self) -> None:
+        self.assertEqual(safe_filename("modelo.gguf"), "modelo.gguf")
+        for bad in ("../etc/passwd", "a/b", "", "  "):
+            with self.assertRaises(ValueError, msg=bad):
+                safe_filename(bad)
+
+    def test_filename_from_url(self) -> None:
+        self.assertEqual(
+            filename_from_url("https://h.co/a/b/Qwen2.5-7B.Q4_K_M.gguf?x=1"),
+            "Qwen2.5-7B.Q4_K_M.gguf")
+
+
+class DownloadManagerTests(unittest.TestCase):
+    """Grava, verifica hash e sobrevive a restart -- sem depender de rede."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-dl-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.manager = DownloadManager(self.dir)
+        self.source = self.dir / "origem.gguf"
+        self.source.write_bytes(b"GGUF" + b"\x00" * 200_000)
+        self.sha = hashlib.sha256(self.source.read_bytes()).hexdigest()
+
+    def _wait(self, job_id: str, timeout: float = 30.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = self.manager.status(job_id) or {}
+            if job.get("state") in (STATE_DONE, STATE_FAILED, STATE_CANCELLED):
+                return job
+            time.sleep(0.05)
+        return self.manager.status(job_id) or {}
+
+    def test_local_copy_with_hash(self) -> None:
+        self.manager.start("m", [{"url": str(self.source), "filename": "copiado.gguf",
+                                  "sha256": self.sha, "size_bytes": 200_004}])
+        job = self._wait("m")
+        self.assertEqual(job["state"], STATE_DONE)
+        self.assertEqual(job["done_bytes"], 200_004)
+        self.assertTrue(self.manager.file_path("m").is_file())
+
+    def test_hash_mismatch_discards_file(self) -> None:
+        """Um arquivo trocado nao pode ser aceito calado."""
+        self.manager.start("m", [{"url": str(self.source), "filename": "x.gguf",
+                                  "sha256": "0" * 64}])
+        job = self._wait("m")
+        self.assertEqual(job["state"], STATE_FAILED)
+        self.assertIn("nao confere", job["message"])
+        self.assertIsNone(self.manager.file_path("m"))
+
+    def test_second_file_is_not_skipped(self) -> None:
+        """A voz precisa de dois arquivos: um nao pode engolir o outro."""
+        outro = self.dir / "vozes.bin"
+        outro.write_bytes(b"VOZ" * 1000)
+        self.manager.start("k", [
+            {"url": str(self.source), "filename": "a.onnx",
+             "sha256": self.sha, "size_bytes": 200_004},
+            {"url": str(outro), "filename": "b.bin",
+             "sha256": hashlib.sha256(outro.read_bytes()).hexdigest(),
+             "size_bytes": 3000}])
+        job = self._wait("k")
+        self.assertEqual(job["state"], STATE_DONE)
+        self.assertEqual(len(self.manager.completed_files("k")), 2)
+        self.assertEqual(job["done_bytes"], 203_004)
+
+    @staticmethod
+    def _reader(data: bytes):
+        """Devolve um ``reader`` no formato que o handler passa (como rfile)."""
+        remaining = [data]
+
+        def read(count: int) -> bytes:
+            chunk = remaining[0][:count]
+            remaining[0] = remaining[0][count:]
+            return chunk
+
+        return read
+
+    def test_upload_accumulates_files(self) -> None:
+        """Enviar o .bin depois do .onnx nao pode apagar o primeiro.
+
+        Era o bug que fazia a instalacao falhar com "faltam os modelos": cada
+        envio substituia a lista do trabalho pelo arquivo recem-chegado.
+        """
+        for name, data in (("modelo.onnx", b"O" * 5000), ("vozes.bin", b"V" * 3000)):
+            job = self.manager.receive_upload("k", name, self._reader(data), len(data))
+            self.assertEqual(job["state"], STATE_DONE)
+        files = self.manager.files_on_disk("k")
+        self.assertEqual({path.name for path in files}, {"modelo.onnx", "vozes.bin"})
+        self.assertEqual({path.stat().st_size for path in files}, {5000, 3000})
+
+    def test_upload_truncated_is_failure(self) -> None:
+        """Se o navegador cair no meio, nao pode ficar um arquivo pela metade."""
+        with self.assertRaises(DownloadError):
+            self.manager.receive_upload("m", "x.gguf", lambda n: b"", 1000)
+        self.assertEqual(self.manager.status("m")["state"], STATE_FAILED)
+
+    def test_state_survives_reload(self) -> None:
+        self.manager.start("m", [{"url": str(self.source), "filename": "c.gguf",
+                                  "sha256": self.sha, "size_bytes": 200_004}])
+        self._wait("m")
+        reopened = DownloadManager(self.dir)
+        self.assertEqual(reopened.status("m")["state"], STATE_DONE)
+
+    def test_install_queued_is_idempotent(self) -> None:
+        """Sem a marca, o vigia pediria a instalacao a cada 2 segundos."""
+        self.manager.start("m", [{"url": str(self.source), "filename": "d.gguf",
+                                  "sha256": self.sha, "size_bytes": 200_004}])
+        self._wait("m")
+        self.assertFalse(self.manager.status("m")["install_queued"])
+        self.manager.mark_install_queued("m")
+        self.assertTrue(self.manager.status("m")["install_queued"])
+
+
+class CatalogTests(unittest.TestCase):
+    """Resolucao do que baixar, sem rede (usa o manifesto local)."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-cat-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.catalog = Catalog(REPO / "config", self.dir)
+
+    def test_recommended_model_exists(self) -> None:
+        model = self.catalog.recommended_model()
+        self.assertIsNotNone(model)
+        self.assertTrue(model.save_as.endswith(".gguf"))
+        self.assertTrue(model.sha256)
+        self.assertTrue(model.url.startswith("https://"))
+
+    def test_catalog_marks_recommended(self) -> None:
+        items = self.catalog.model_catalog()
+        self.assertTrue(items)
+        self.assertTrue(any(item["recommended"] for item in items))
+
+    def test_kokoro_falls_back_without_network(self) -> None:
+        """Sem internet a resolucao tem que devolver algo, nao explodir."""
+        catalog = Catalog(REPO / "config", self.dir, timeout=0.001)
+        resolution = catalog.resolve_component("kokoro")
+        self.assertIn(resolution.source, ("fallback", "github", "cache"))
+        if resolution.source == "fallback":
+            self.assertTrue(resolution.items)
+            self.assertTrue(all(item.url for item in resolution.items))
+
+
+# ------------------------- ambiente da voz --------------------------------
+
+
+class KokoroEnvironmentTests(unittest.TestCase):
+    """O painel precisa saber ANTES que a voz nao roda neste ambiente."""
+
+    def test_libc_is_known(self) -> None:
+        self.assertIn(libc_flavour(), ("glibc", "musl", "desconhecido"))
+
+    def test_old_python_is_reported(self) -> None:
+        if sys.version_info[:2] >= (3, 10):
+            self.skipTest("este interpretador ja' e' novo o bastante")
+        self.assertIn("3.10", python_env_problem() or "")
+
+    def test_musl_is_reported(self) -> None:
+        """onnxruntime nao tem wheel para musl: precisa dizer, nao falhar depois."""
+        if libc_flavour() != "musl":
+            self.skipTest("este host nao e' musl")
+        problem = python_env_problem() or ""
+        self.assertIn("musl", problem)
+
+
 # ------------------------- reset de senha (CLI) ---------------------------
 
 
@@ -590,6 +790,81 @@ class ResetPasswordCliTests(unittest.TestCase):
             "--password", "curta",
         ])
         self.assertNotEqual(code, 0)
+
+
+# --------------------------- palavra-gatilho ------------------------------
+
+
+class WakeWordWrapperTests(unittest.TestCase):
+    """O wrapper traduz o yaml para as opcoes reais do sherpa-onnx.
+
+    O binario ``sherpa-onnx-wake`` que as units pediam nunca existiu: o sherpa
+    exige encoder/decoder/joiner e palavras-chave em tokens BPE. Estes testes
+    cobrem a traducao, que e' a parte que pode falhar em silencio.
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-wake-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _tokens(self) -> Path:
+        path = self.dir / "tokens.txt"
+        path.write_text("\u2581 0\na 1\ns 2\ni 3\nt 4\ne 5\nn 6\n\u2581as 7\n",
+                        encoding="utf-8")
+        return path
+
+    def test_keyword_becomes_bpe_tokens(self) -> None:
+        """A palavra nao vai crua: o spotter quer tokens separados por espaco."""
+        from scripts.sherpa_wake import build_keyword_line
+        line = build_keyword_line("assistente", self._tokens())
+        self.assertTrue(line.startswith("\u2581"))
+        self.assertIn(" ", line)
+        self.assertNotIn("assistente", line)
+
+    def test_full_word_token_is_preferred(self) -> None:
+        from scripts.sherpa_wake import build_keyword_line
+        tokens = self.dir / "t2.txt"
+        tokens.write_text("\u2581assistente 1\n\u2581 0\n", encoding="utf-8")
+        self.assertEqual(build_keyword_line("assistente", tokens), "\u2581assistente")
+
+    def test_model_parts_found_by_prefix(self) -> None:
+        """As releases trazem 'encoder-epoch-...onnx', nao 'encoder.onnx'."""
+        from scripts.sherpa_wake import find_model_parts
+        for name in ("encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                     "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                     "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+                     "tokens.txt"):
+            (self.dir / name).write_text("x", encoding="utf-8")
+        family, parts, tokens = find_model_parts(self.dir)
+        self.assertEqual(family, "zipformer")
+        self.assertEqual(tokens.name, "tokens.txt")
+        self.assertTrue(parts["encoder"].name.endswith(".int8.onnx"))
+        self.assertIn("encoder", parts)
+
+    def test_missing_model_is_reported(self) -> None:
+        from scripts.sherpa_wake import ConfigurationError, find_model_parts
+        with self.assertRaises(ConfigurationError):
+            find_model_parts(self.dir / "nao-existe")
+
+    def test_keywords_file_format(self) -> None:
+        from scripts.sherpa_wake import build_keywords_file
+        destination = self.dir / "keywords.txt"
+        build_keywords_file(destination, "assistente", self._tokens(), 0.6, {})
+        content = destination.read_text(encoding="utf-8").strip()
+        self.assertIn(":0.6", content)
+        self.assertIn("#assistente", content)
+
+    def test_missing_word_is_configuration_error(self) -> None:
+        """A palavra-gatilho nunca e' fixa no codigo: o yaml manda."""
+        from scripts.sherpa_wake import ConfigurationError, load_wake_config
+        path = self.dir / "wake.yaml"
+        path.write_text("sensitivity: 0.6\n", encoding="utf-8")
+        config = load_wake_config(path)
+        self.assertNotIn("word", config)
+        # quem valida e' main(); aqui garantimos que o yaml foi lido
+        self.assertEqual(config["sensitivity"], 0.6)
+        with self.assertRaises(ConfigurationError):
+            load_wake_config(self.dir / "nao-existe.yaml")
 
 
 if __name__ == "__main__":
