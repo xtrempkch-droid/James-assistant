@@ -475,6 +475,17 @@ stage_admin_credentials() {
     local path="$CONFIG_DIR/admin.json"
     if [ -f "$path" ]; then
         log "$path ja' existe; preservando"
+
+        # O arquivo tem o HASH; a senha em claro so' existe no $CRED_FILE.
+        # Se a linha do admin sumiu (ex.: alguem reescreveu as chaves e
+        # perdeu o resto do arquivo), a senha do painel e' irrecuperavel --
+        # e' preciso resetar. Avisar aqui evita o operador descobrir isso
+        # so' quando tentar entrar no admin.
+        if [ -f "$CRED_FILE" ] && ! grep -q '^admin ' "$CRED_FILE"; then
+            warn "a senha do admin nao esta' em $CRED_FILE (so' o hash em $path)"
+            warn "para definir uma nova senha, rode como root:"
+            warn "  python3 $OPT_DIR/scripts/reset_admin_password.py"
+        fi
         return 0
     fi
 
@@ -527,7 +538,7 @@ write_profile_marker() {
 # "Permission denied: /config/devices.json".
 #
 # Este passo normaliza tudo depois que o init_db terminou. Roda no fim de
-# propósito: qualquer arquivo criado por um passo anterior (root) e' coberto.
+# proposito: qualquer arquivo criado por um passo anterior (root) e' coberto.
 finalize_config_perms() {
     [ -d "$CONFIG_DIR" ] || return 0
 
@@ -675,29 +686,34 @@ enable_openrc() {
     log "servicos habilitados (openrc): james-hub james-admin"
 }
 
-# A raiz pode estar menor que o disco (imagem de 4 GB gravada em disco de
-# 120 GB). Isso e' invisivel para o operador ate' o disco encher. O script
-# cresce particao + filesystem uma vez por boot e sai em silencio quando nao
-# ha o que crescer.
-install_growroot() {
-    local src="$OPT_DIR/scripts/growroot.sh"
-    local copy_script="$OPT_DIR/scripts/install-to-disk.sh"
+# Ferramentas que o operador usa no dia a dia ficam em /usr/local/bin, para
+# nao depender de lembrar o caminho dentro de /opt/james-assistant/scripts.
+#
+#   growroot.sh                  cresce a raiz no boot (init abaixo)
+#   james-install-to-disk.sh     copia o sistema para o disco interno
+#   james-reset-admin-password   redefine a senha do painel admin
+install_helper_scripts() {
+    local src dest
+    local pairs="
+        $OPT_DIR/scripts/growroot.sh:/usr/local/bin/growroot.sh
+        $OPT_DIR/scripts/install-to-disk.sh:/usr/local/bin/james-install-to-disk.sh
+        $OPT_DIR/scripts/reset_admin_password.py:/usr/local/bin/james-reset-admin-password
+    "
+    local entry
+    for entry in $pairs; do
+        src="${entry%%:*}"
+        dest="${entry##*:}"
+        [ -f "$src" ] || continue
+        # `cp` + `chmod` em vez de `install -m`: o `install` do busybox nao
+        # tem -m.
+        cp "$src" "$dest" || warn "nao consegui copiar $src para $dest"
+        chmod 0755 "$dest" 2>/dev/null || true
+    done
 
-    # `cp` + `chmod` em vez de `install -m`: o `install` do busybox nao tem
-    # -m, e a forma `a || b && c` deixava o cp sem chmod quando o `a` falhava
-    # por outro motivo.
-    if [ -f "$src" ]; then
-        cp "$src" /usr/local/bin/growroot.sh \
-            || die "$EXIT_FAIL" "nao consegui copiar growroot.sh para /usr/local/bin"
-        chmod 0755 /usr/local/bin/growroot.sh
-    fi
-
-    # O instalador de disco fica no PATH para o operador nao precisar
-    # descobrir que ele existe em /opt/james-assistant/scripts/.
-    if [ -f "$copy_script" ]; then
-        cp "$copy_script" /usr/local/bin/james-install-to-disk.sh \
-            || warn "nao consegui copiar install-to-disk.sh para /usr/local/bin"
-        chmod 0755 /usr/local/bin/james-install-to-disk.sh 2>/dev/null || true
+    # A raiz pode estar menor que o disco (imagem de 4 GB gravada num disco de
+    # 120 GB) e isso e' invisivel para o operador ate' o disco encher.
+    if [ ! -f /usr/local/bin/growroot.sh ]; then
+        warn "growroot.sh ausente; a raiz nao vai crescer sozinha no boot"
     fi
 
     if [ "$BASE" = "alpine" ]; then
@@ -752,7 +768,7 @@ install_services() {
         return 0
     fi
 
-    install_growroot
+    install_helper_scripts
 
     case "$BASE" in
         alpine)

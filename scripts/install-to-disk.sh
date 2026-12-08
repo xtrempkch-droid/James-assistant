@@ -1,7 +1,7 @@
 #!/bin/bash
 # James-assistant -- instala o sistema que esta rodando num disco interno.
 #
-# Por que existe: as imagens distribuídas sao um sistema COMPLETO que roda de
+# Por que existe: as imagens distribuidas sao um sistema COMPLETO que roda de
 # onde foi gravado. Gravar o .img num pendrive nao instala nada no HD - so'
 # faz o sistema rodar do pendrive. O operador precisa copiar o sistema para o
 # disco, e fazer isso na mao exige dd + saber recriar no' de device (nao ha
@@ -19,7 +19,7 @@
 #   2. confere o alvo: disco inteiro, nao montado, grande o suficiente
 #   3. pede confirmacao digitada (o disco de destino sera' APAGADO)
 #   4. dd do disco de origem para o alvo
-#   5. relê a tabela, recria o no' da particao (sem udev), e2fsck no destino
+#   5. rele a tabela, recria o no' da particao (sem udev), e2fsck no destino
 #   6. cresce particao + filesystem para ocupar o disco todo
 #   7. confere o boot (MBR, ldlinux, ESP) e mostra o que fazer depois
 #

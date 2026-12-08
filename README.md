@@ -471,6 +471,14 @@ de 3.10 exige mudanças em todo o `hub/` e está fora do escopo da v1.0.
 
 ## Documentação
 
+Para quem vai **usar** a máquina no dia a dia (entrar nela, ver se está tudo
+funcionando, ler logs, enviar modelo), comece por
+[`tutorial-usuario.md`](tutorial-usuario.md). Ele não presume conhecimento de
+Linux.
+
+Para quem vai operar ou desenvolver:
+
+- [`tutorial.md`](tutorial.md) - uso técnico: API, admin, memória, timers.
 - [`doc/GDS.md`](doc/GDS.md) - especificação completa (perfis, Hub, memória,
   segurança, boot sequencial).
 - [`doc/DECISIONS.md`](doc/DECISIONS.md) - log de decisões que afetam contrato.
