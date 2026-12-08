@@ -211,46 +211,69 @@ sistema funciona, mas nada vai para o disco interno da máquina.
 
 Nenhuma pergunta nada no caminho padrão e nenhuma pede senha de instalação.
 
-#### Colocar o sistema no HD
+#### Colocar o sistema no HD: `james-install-to-disk`
 
-Há dois jeitos, e o segundo é o que funciona com um pendrive já em uso.
-
-**A. Gravar direto no HD** (apaga o disco inteiro — use só em disco vazio):
+A imagem Alpine traz um instalador de disco. Dá boot pelo pendrive, entra como
+`hub` e roda:
 
 ```bash
-lsblk                      # identifique o disco INTERNO, ex. /dev/sda
-sudo dd if=james-assistant-alpine-gpu-simples.img of=/dev/sda bs=8M \
-  status=progress oflag=sync
+sudo james-install-to-disk.sh
+```
+
+O script mostra os discos da máquina, pede o destino e exige que você digite
+`APAGAR` para continuar. Ele se recusa a escrever no disco que está rodando, em
+partição montada, em loop/raid/rom e em disco menor que a origem.
+
+Depois de copiar, ele **cresce a partição e o filesystem** para ocupar o disco
+todo, e verifica se o que foi escrito realmente inicia (MBR, kernel, ESP).
+
+```bash
+# ver os discos antes, sem tocar em nada
+sudo james-install-to-disk.sh --list
+
+# alvo explicito, sem perguntas (automação)
+sudo james-install-to-disk.sh --target /dev/sda --yes
+
+# ver o que faria, sem escrever
+sudo james-install-to-disk.sh --target /dev/sda --dry-run
+```
+
+Saída resumida de uma execução real (pendrive de 4 GB → disco de 64 GB):
+
+```
+copia concluida
+e2fsck em /dev/sdb2 (a copia foi feita com o sistema em uso)
+crescendo a particao 2 (+60.1 GB)
+resize2fs em /dev/sdb2 -> 15597312 blocks
+MBR ok (assinatura 55aa)
+conteudo da raiz ok (kernel, extlinux, james-hub)
+```
+
+Ao terminar: **desligue, remova o pendrive, ligue de novo**. O pendrive não é
+alterado e serve de reserva. Se quiser que o script reinicie sozinho, use
+`--reboot` (ele avisa antes de remover o pendrive).
+
+O script está em `/usr/local/bin/james-install-to-disk.sh` e também em
+`scripts/install-to-disk.sh` no repositório.
+
+<details>
+<summary>Fazer o mesmo à mão (sem o script)</summary>
+
+```bash
+lsblk                                            # pendrive = sdb, HD = sda
+sudo dd if=/dev/sdb of=/dev/sda bs=8M            # ~7 min
 sync
+sudo sfdisk -N 2 --force /dev/sda <<< ",+"       # particao 2 ate' o fim
+sudo blockdev --rereadpt /dev/sda                # ou reinicie
+sudo e2fsck -f /dev/sda2                         # responda sim
+sudo resize2fs /dev/sda2
 ```
 
-**B. Copiar do pendrive para o HD, com o sistema já rodando**
+Num disco maior, `sfdisk` + `e2fsck` + `resize2fs` são necessários; os três
+existem na imagem Alpine. Se a cópia foi feita com o sistema em uso, o
+`e2fsck` corrige contadores — isso é esperado.
 
-Dá boot pelo pendrive, entra como `hub` e copia o disco inteiro:
-
-```bash
-lsblk                      # pendrive = ex. /dev/sdb, HD interno = /dev/sda
-sudo dd if=/dev/sdb of=/dev/sda bs=8M           # ~7 min; sem status=progress no busybox
-sync
-```
-
-Depois **desligue, remova o pendrive e ligue de novo** — o sistema sobe do HD.
-
-A imagem de 4 GB cria uma raiz de 3,5 GB. Num disco maior que isso, o resto fica
-sem uso até você crescer a partição e o filesystem:
-
-```bash
-# com a raiz JÁ no HD e o sistema rodando (ou de um livecd)
-sudo sfdisk -N 2 --force /dev/sda <<< ",+"   # particao 2 vai ate' o fim do disco
-sudo blockdev --rereadpt /dev/sda            # ou reinicie
-sudo e2fsck -f /dev/sda2                     # conferir (responda sim)
-sudo resize2fs /dev/sda2                     # crescer o filesystem
-df -h /                                      # conferir o novo tamanho
-```
-
-Essas duas ferramentas (`sfdisk`, `e2fsck`, `resize2fs`) existem na imagem
-Alpine. Se a copia foi feita com o sistema em uso, o `e2fsck` pode corrigir
-contadores — é esperado.
+</details>
 
 #### Gravar o pendrive
 
@@ -289,6 +312,86 @@ O que **não** funciona sem configuração adicional: as respostas do assistente
 (`POST /v1/ask` devolve `503 modelo indisponivel`). O sistema sobe completo,
 mas os binários externos e os `.gguf` não estão na imagem por padrão. Para
 embutir o modelo, use `include_model` ao disparar o workflow.
+
+#### Enviar o modelo `.gguf` por SSH
+
+Se você instalou sem o modelo embutido (o caso normal — o `.gguf` tem 2 a 5 GB
+e não caberia confortavelmente no pendrive), envie depois pela rede. O
+servidor não precisa de internet para isso: a transferência é entre a sua
+máquina e ele.
+
+```bash
+# Na sua maquina: descubra o IP do servidor (no console dele: ip addr)
+scp Phi-3-mini-4k-instruct-q4.gguf hub@192.168.0.3:/tmp/
+
+# Confira a integridade (o sha256 tem que bater com o da sua maquina)
+sha256sum Phi-3-mini-4k-instruct-q4.gguf
+ssh hub@192.168.0.3 'sha256sum /tmp/Phi-3-mini-4k-instruct-q4.gguf'
+
+# No servidor: mover para /models e ajustar dono
+ssh hub@192.168.0.3 '
+  sudo mv /tmp/*.gguf /models/ &&
+  sudo chown root:hub /models/*.gguf &&
+  sudo chmod 0644 /models/*.gguf &&
+  ls -lh /models/
+'
+```
+
+O `/models` é lido pelo Hub mas não é gravável por ele (as units montam
+`ReadOnlyPaths=/models`); por isso os arquivos ficam `root:hub`.
+
+Depois aponte o registry para o arquivo enviado. O nome tem que ser **exato**,
+porque o `llama-server` procura o caminho declarado:
+
+```bash
+ssh hub@192.168.0.3 'sudo -n python3 - <<PY
+import json
+p = "/config/models.json"
+d = json.load(open(p))
+for m in d["models"]:
+    if m["name"] == "assistente-principal":
+        m["model_file"] = "/models/Phi-3-mini-4k-instruct-q4.gguf"
+json.dump(d, open(p, "w"), indent=2)
+PY
+sudo chown hub:hub /config/models.json
+sudo rc-service james-hub restart     # ou: sudo systemctl restart hub.service
+'
+```
+
+Três conferências que valem a pena:
+
+```bash
+# 1. O header GGUF e' legivel (n_layer, n_head_kv, n_ctx_train)
+ssh hub@192.168.0.3 'cd /opt/james-assistant && sudo python3 -c "
+from hub.budget import read_gguf_header
+print(read_gguf_header("/models/Phi-3-mini-4k-instruct-q4.gguf"))"'
+
+# 2. O Hub carregou o registry sem erro
+ssh hub@192.168.0.3 'sudo tail -5 /var/log/james-hub.log'
+
+# 3. A Regra de Ouro de VRAM: o modelo nao pode passar de 70% da placa
+ssh hub@192.168.0.3 'cd /opt/james-assistant && sudo python3 -m scripts.detect_gpu --config-dir /config'
+```
+
+Se o `detect_gpu` disser `modelo > 70% da VRAM`, troque por uma quantização
+menor em vez de forçar — carregar acima do limite faz o `llama-server` fazer
+*offload* silencioso e a resposta ficar lentíssima.
+
+**Alternativas ao `scp`**, todas pelo mesmo canal:
+
+```bash
+# rsync: retoma de onde parou se a conexao cair (melhor para 4-5 GB)
+rsync -avP --partial Phi-3-mini-4k-instruct-q4.gguf hub@192.168.0.3:/tmp/
+
+# sem senha: instale a chave publica uma vez
+ssh-copy-id hub@192.168.0.3
+
+# se a maquina so aceitar chave, use scp com -i
+scp -i ~/.ssh/id_ed25519 modelo.gguf hub@192.168.0.3:/tmp/
+```
+
+O `rsync` é a opção mais segura para modelos grandes: se a rede cair no meio de
+um arquivo de 5 GB, `--partial` continua de onde parou em vez de recomeçar.
 
 Para embutir o modelo, marque `include_model`. O `model` aceita `recommended`
 (padrão) e o workflow resolve URL, nome do arquivo e sha256 sozinho a partir de

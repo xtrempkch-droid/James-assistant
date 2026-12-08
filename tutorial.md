@@ -40,35 +40,102 @@ interno da máquina fica intocado.
 
 ### Quero o sistema no HD, não no pendrive
 
-Nenhuma das imagens se copia sozinha para o HD. Faça assim, com o sistema já
-rodando pelo pendrive:
+Nenhuma das imagens se copia sozinha para o HD. Use o instalador que já vem
+na imagem:
 
 ```bash
-lsblk                              # pendrive = ex. /dev/sdb; HD = /dev/sda
-sudo dd if=/dev/sdb of=/dev/sda bs=8M
-sync
+sudo james-install-to-disk.sh --list     # ver os discos, sem tocar em nada
+sudo james-install-to-disk.sh            # modo interativo
 ```
 
-Depois desligue, **remova o pendrive** e ligue de novo. Confira que subiu do
-HD:
+Ele mostra os discos, pede o destino e exige digitar `APAGAR`. Recusa o disco
+em uso, partição montada, loop/raid e disco menor que a origem. Depois de
+copiar, cresce a partição e o filesystem e confere o boot.
 
 ```bash
-findmnt -no SOURCE /               # deve mostrar /dev/sda2, nao /dev/sdb2
-df -h /                            # se ainda mostrar ~3,5G, veja abaixo
+# automação, sem perguntas
+sudo james-install-to-disk.sh --target /dev/sda --yes
+
+# só ver o que faria
+sudo james-install-to-disk.sh --target /dev/sda --dry-run
 ```
 
-Se o HD for maior que 4 GB (quase sempre), cresça a raiz para usar o resto:
+Ao terminar: desligue, **remova o pendrive**, ligue de novo. Confira que subiu
+do HD:
+
+```bash
+findmnt -no SOURCE /               # /dev/sda2, nao /dev/sdb2
+df -h /                            # ~tamanho do disco, nao 3,5G
+```
+
+Se a raiz ainda mostrar ~3,5 GB, o crescimento não rodou; rode à mão:
 
 ```bash
 sudo sfdisk -N 2 --force /dev/sda <<< ",+"
 sudo blockdev --rereadpt /dev/sda  # se reclamar, reinicie e continue
 sudo e2fsck -f /dev/sda2           # responda "y"
 sudo resize2fs /dev/sda2
-df -h /
 ```
 
-Cuidado: `dd` apaga o disco de destino por inteiro. Confirme o device com
+Cuidado: o disco de destino é apagado por inteiro. Confirme o device com
 `lsblk` e pelo tamanho antes de rodar.
+
+## 0-B. Enviar o modelo (`.gguf`) por SSH
+
+A imagem não traz o modelo — ele tem 2 a 5 GB. Se você instalou sem
+`include_model`, envie depois pela rede local. O servidor **não precisa de
+internet** para isso.
+
+```bash
+# na sua maquina
+scp Phi-3-mini-4k-instruct-q4.gguf hub@192.168.0.3:/tmp/
+
+# conferir a integridade (o sha256 precisa bater)
+sha256sum Phi-3-mini-4k-instruct-q4.gguf
+ssh hub@192.168.0.3 'sha256sum /tmp/Phi-3-mini-4k-instruct-q4.gguf'
+```
+
+Para arquivos grandes, `rsync` é melhor: se a conexão cair, continua de onde
+parou.
+
+```bash
+rsync -avP --partial Phi-3-mini-4k-instruct-q4.gguf hub@192.168.0.3:/tmp/
+```
+
+Instale no lugar certo e aponte o registry:
+
+```bash
+ssh hub@192.168.0.3 '
+  sudo mv /tmp/*.gguf /models/ &&
+  sudo chown root:hub /models/*.gguf &&
+  sudo chmod 0644 /models/*.gguf
+'
+```
+
+O `model_file` em `/config/models.json` tem que ser **exatamente** o caminho do
+arquivo enviado, senão o `llama-server` não o encontra:
+
+```bash
+ssh hub@192.168.0.3 'sudo python3 - <<PY
+import json
+p = "/config/models.json"
+d = json.load(open(p))
+for m in d["models"]:
+    if m["name"] == "assistente-principal":
+        m["model_file"] = "/models/Phi-3-mini-4k-instruct-q4.gguf"
+json.dump(d, open(p, "w"), indent=2)
+PY
+sudo chown hub:hub /config/models.json && sudo rc-service james-hub restart'
+```
+
+Confira que o Hub entendeu:
+
+```bash
+curl -s http://192.168.0.3:8080/v1/health    # "available": true no modelo
+```
+
+Se continuar `false`, o `.gguf` está lá mas o `llama-server` (binário externo)
+não está instalado — veja `sudo tail -20 /var/log/james-hub.log`.
 
 ## 0. Instalar ou reinstalar
 
@@ -345,7 +412,9 @@ job no próximo boot.
 | hub em restart loop | erro de config ou segredo ausente | `journalctl -u hub.service -n 100` |
 | hub em loop com `Permission denied: /config/devices.json` | arquivo ficou `root:root` (init_db roda como root) | `sudo chown -R hub:hub /config` e reiniciar o hub |
 | `/v1/ask` dá `401` com a chave do papel | chave ainda e o `CHANGE_ME_*` do exemplo | `sudo grep -c CHANGE_ME /config/devices.json`; se >0, rode o `install.sh` de novo |
-| raiz com 3,5 GB num disco maior | imagem de 4 GB gravada em disco maior | crescer partição + `resize2fs` (seção "Quero o sistema no HD") |
+| raiz com 3,5 GB num disco maior | crescimento não rodou no boot | `sudo sfdisk -N 2 --force /dev/sda <<< ",+"` + `e2fsck` + `resize2fs` (seção "Quero o sistema no HD") |
+| `james-install-to-disk` recusa o alvo | disco em uso, partição montada ou menor que a origem | ler a mensagem; `--list` mostra qual é o disco do sistema |
+| `/v1/health` mostra `available: false` com o `.gguf` em `/models` | `llama-server` ausente, ou `model_file` não bate com o nome do arquivo | `tail /var/log/james-hub.log`; conferir `model_file` em `/config/models.json` |
 | `rc-service james-hub start` falha no Alpine | falta `python3` ou usuário `hub` | `apk add python3` e rodar `install.sh` de novo |
 | `install.sh` parou com exit 2 | falta python3 ou root | `sudo apt install python3` / `sudo` |
 | `install.sh` parou com exit 3 | falha de cópia, `chown` ou `init_db` | a mensagem indica a linha; rode de novo para ver o erro |

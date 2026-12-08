@@ -681,14 +681,24 @@ enable_openrc() {
 # ha o que crescer.
 install_growroot() {
     local src="$OPT_DIR/scripts/growroot.sh"
-    [ -f "$src" ] || return 0
+    local copy_script="$OPT_DIR/scripts/install-to-disk.sh"
 
     # `cp` + `chmod` em vez de `install -m`: o `install` do busybox nao tem
-    # -m, e a forma `a || b && c` acima deixava o cp sem chmod quando o
-    # `a` falhava por outro motivo.
-    cp "$src" /usr/local/bin/growroot.sh \
-        || die "$EXIT_FAIL" "nao consegui copiar growroot.sh para /usr/local/bin"
-    chmod 0755 /usr/local/bin/growroot.sh
+    # -m, e a forma `a || b && c` deixava o cp sem chmod quando o `a` falhava
+    # por outro motivo.
+    if [ -f "$src" ]; then
+        cp "$src" /usr/local/bin/growroot.sh \
+            || die "$EXIT_FAIL" "nao consegui copiar growroot.sh para /usr/local/bin"
+        chmod 0755 /usr/local/bin/growroot.sh
+    fi
+
+    # O instalador de disco fica no PATH para o operador nao precisar
+    # descobrir que ele existe em /opt/james-assistant/scripts/.
+    if [ -f "$copy_script" ]; then
+        cp "$copy_script" /usr/local/bin/james-install-to-disk.sh \
+            || warn "nao consegui copiar install-to-disk.sh para /usr/local/bin"
+        chmod 0755 /usr/local/bin/james-install-to-disk.sh 2>/dev/null || true
+    fi
 
     if [ "$BASE" = "alpine" ]; then
         cat > /etc/init.d/james-growroot <<'INIT'
