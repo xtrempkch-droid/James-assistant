@@ -1,0 +1,55 @@
+# James-assistant -- instalador de componentes externos (Kokoro, llama-server,
+# wake word).
+#
+# Existe por separacao de privilegio: o painel (admin.service) roda como `hub`,
+# com NoNewPrivileges=yes e ProtectSystem=strict, e NAO pode escrever em
+# /usr/local/bin nem chamar systemctl. Ele apenas grava um arquivo em
+# /var/lib/hub/components/requests/; james-installer.path ve o arquivo e
+# dispara esta unit, que e' a unica coisa do sistema que instala binarios.
+#
+# Instalacao 100% offline: o pacote vem de /opt/james-assistant/packages/<id>/
+# ou de um pendrive. Nada e' baixado da internet.
+#
+# Uso manual (sem painel):
+#   sudo /opt/james-assistant/scripts/install_component.py --component kokoro
+
+[Unit]
+Description=James-assistant installer de componentes externos
+Documentation=file:///opt/james-assistant/doc/GDS.md
+
+# Nao e' parte de james-hub.target: so' roda quando ha' um pedido.
+After=local-fs.target
+# O Kokoro precisa de /var/cache/kokoro e de /models montados.
+RequiresMountsFor=/var/lib/hub
+
+[Service]
+Type=oneshot
+# Root e' necessario: escreve em /usr/local/bin, /models e chama systemctl.
+# E' o unico processo do projeto que roda como root em tempo de operacao.
+User=root
+Group=root
+
+# --all-pending processa todos os pedidos que estiverem na fila e limpa cada
+# arquivo. Um pedido velho (mais de 15 min) e' descartado pelo proprio script:
+# instalar horas depois surpreenderia quem pediu.
+ExecStart=/usr/bin/python3 /opt/james-assistant/scripts/install_component.py --all-pending
+
+# Instalar pode demorar: copiar modelos e sintetizar as saudacoes leva minutos
+# em disco mecanico. Sem limite curto para nao ser morto no meio da copia.
+TimeoutStartSec=1800
+TimeoutStopSec=30
+
+# O log fica junto do estado, para o painel mostrar ao usuario.
+StandardOutput=append:/var/lib/hub/components/installer.log
+StandardError=append:/var/lib/hub/components/installer.log
+
+# hardening: sem /home, /tmp privado e sem acesso a dispositivos brutos. Nao
+# usamos ProtectSystem=strict porque precisamos escrever em /usr/local/bin.
+NoNewPrivileges=no
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+
+[Install]
+WantedBy=multi-user.target

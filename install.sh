@@ -40,6 +40,10 @@ MODELS_DIR="/models"
 SCHEMA_DIR="/usr/share/james-assistant/schemas"
 ETC_HUB_DIR="/etc/hub"
 STATE_DIR="/var/lib/hub"
+# Componentes externos: onde o instalador grava o estado e onde o usuario deixa
+# o pacote offline (pendrive copiado a mao ou por scp).
+COMPONENTS_DIR="$STATE_DIR/components"
+PACKAGES_DIR="$OPT_DIR/packages"
 CACHE_DIRS=(
     "/var/cache/greetings"
     "/var/cache/chime"
@@ -63,6 +67,7 @@ PROFILE="gpu-simples"
 BASE=""
 NON_INTERACTIVE=0
 SKIP_SERVICES=0
+SERVICES_ONLY=0
 
 EXIT_OK=0
 EXIT_USAGE=1
@@ -108,6 +113,8 @@ Opcoes:
   --base <nome>       debian | alpine | ubuntu (default: detectado)
   --non-interactive   nao pergunta nada (usado pelo build de imagens)
   --skip-services     instala arquivos mas nao habilita servicos
+  --services-only     so' reaplica unidades/init scripts (maquina ja'
+                      instalada; nao toca em config nem em dados)
   --version           mostra a versao
   --help              esta ajuda
 
@@ -133,6 +140,12 @@ parse_args() {
                 NON_INTERACTIVE=1; shift ;;
             --skip-services)
                 SKIP_SERVICES=1; shift ;;
+            --services-only)
+                # Reaplica SO' unidades/init scripts numa instalacao existente.
+                # Necessario quando o repositorio ganha uma unit nova (foi o
+                # caso de james-installer e dos init scripts do Kokoro) e
+                # reinstalar tudo seria lento e arriscado.
+                SERVICES_ONLY=1; shift ;;
             --version|-V)
                 printf '%s\n' "$SCRIPT_VERSION"; exit "$EXIT_OK" ;;
             --help|-h)
@@ -258,6 +271,11 @@ ensure_dirs() {
         "$MEMORIA_DIR" "$MEMORIA_DIR/raw" "$MEMORIA_DIR/windows"
         "$MEMORIA_DIR/daily" "$MEMORIA_DIR/weekly"
         "$MODELS_DIR" "$STATE_DIR" "$ETC_HUB_DIR" "$SCHEMA_DIR"
+        # Estado e fila do instalador de componentes (botao "Instalar" do
+        # painel). O admin.service escreve em requests/; james-installer.path
+        # observa esse diretorio e dispara a unit privilegiada.
+        "$COMPONENTS_DIR" "$COMPONENTS_DIR/requests"
+        "$PACKAGES_DIR"
         /usr/share/james-assistant
         /usr/local/bin
     )
@@ -273,6 +291,17 @@ ensure_dirs() {
     # fica com root para que um comprometimento do Hub nao troque o .gguf.
     chown -R hub:hub "$MEMORIA_DIR" "$STATE_DIR" "$CONFIG_DIR" "$ETC_HUB_DIR" \
         || die "$EXIT_FAIL" "chown hub:hub falhou (usuario/grupo hub ausente?)"
+    # O painel (User=hub) precisa criar o pedido em requests/; a unit de
+    # instalacao roda como root e le' o mesmo diretorio. 0750 no pai mantem
+    # "outros" fora.
+    chown root:hub "$COMPONENTS_DIR" 2>/dev/null || true
+    chmod 0755 "$COMPONENTS_DIR" 2>/dev/null || true
+    chown hub:hub "$COMPONENTS_DIR/requests" 2>/dev/null || true
+    chmod 0750 "$COMPONENTS_DIR/requests" 2>/dev/null || true
+    # O pacote offline pode vir do usuario; root:hub com leitura para o grupo
+    # evita que o painel — que roda como hub — precise de root para ler.
+    chown -R root:hub "$PACKAGES_DIR" 2>/dev/null || true
+    chmod -R g+rX "$PACKAGES_DIR" 2>/dev/null || true
     for d in "${CACHE_DIRS[@]}" "${RUN_DIRS[@]}"; do
         chown hub:hub "$d" || die "$EXIT_FAIL" "chown hub:hub falhou em $d"
     done
@@ -533,6 +562,65 @@ PY
     log "credencial do admin criada ($path); senha em $CRED_FILE"
 }
 
+# Conta do morador. O painel tem dois papeis: `admin` (a conta raiz acima, que
+# mexe em modelos, contas e rede) e `user` (o morador, que ajusta aparelhos e
+# saudacoes). A conta do morador nasce aqui para o usuario leigo ja' ter um
+# login mais restrito no primeiro dia, sem precisar que o admin a crie.
+#
+# Senha aleatoria e registrada em $CRED_FILE, como a do admin: uma senha
+# padrao publicada na imagem seria uma porta aberta em toda instalacao.
+stage_user_account() {
+    local path="$CONFIG_DIR/users.json"
+    if [ -f "$path" ]; then
+        log "$path ja' existe; preservando as contas"
+        if [ -f "$CRED_FILE" ] && ! grep -q '^morador ' "$CRED_FILE"; then
+            warn "a senha do morador nao esta' em $CRED_FILE"
+            warn "para definir uma nova, use a aba Contas do painel (como admin)"
+        fi
+        return 0
+    fi
+
+    local password
+    password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
+
+    if ! python3 - "$path" "$password" <<'PY'
+import hashlib
+import json
+import secrets
+import sys
+import time
+
+path, password = sys.argv[1:3]
+salt = secrets.token_bytes(16)
+digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600000)
+payload = {"users": [{
+    "username": "morador",
+    "role": "user",
+    "password_hash": "pbkdf2_sha256$600000$%s$%s" % (salt.hex(), digest.hex()),
+    "created_ts": int(time.time()),
+}]}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, ensure_ascii=False, indent=2)
+    handle.write("\n")
+PY
+    then
+        warn "nao consegui criar $path; a conta do morador nao existe"
+        return 0
+    fi
+
+    chown hub:hub "$path"
+    chmod 0640 "$path"
+
+    if [ ! -f "$CRED_FILE" ]; then
+        printf '# James-assistant - credenciais geradas nesta instalacao\n' > "$CRED_FILE"
+        chmod 0600 "$CRED_FILE"
+    fi
+    printf 'morador      usuario morador / senha %s (no painel: apenas aparelhos e saudacoes)\n' \
+        "$password" >> "$CRED_FILE"
+
+    log "conta do morador criada ($path); senha em $CRED_FILE"
+}
+
 # O perfil escolhido nao e' lido em runtime pelo Hub (o registry e' que manda),
 # mas e' o valor certo para os comandos de diagnostico e para conferir depois
 # com qual perfil a imagem saiu.
@@ -620,7 +708,11 @@ enable_systemd() {
     # james-affinity.service e' WantedBy=sysinit.target: sem este enable o
     # drop-in de CPUAffinity nunca e' escrito no boot das imagens live, onde o
     # install.sh rodou num host com outra contagem de nucleos.
-    local units=(james-affinity.service james-hub.target retention.timer consolidate.timer)
+    # james-installer.path fica sempre ativo: e' ele que percebe um pedido de
+    # instalacao feito pelo painel. A unit que ele dispara (james-installer)
+    # NAO e' habilitada -- e' oneshot e so' roda quando ha' pedido.
+    local units=(james-affinity.service james-hub.target retention.timer
+                 consolidate.timer james-installer.path)
     local u rc=0
 
     if ! have systemctl; then
@@ -688,6 +780,136 @@ EOF
         chmod 0755 "/etc/init.d/$svc"
         log "init script escrito: /etc/init.d/$svc"
     done
+
+    # Servicos de componente que no systemd vem das units do repositorio e que
+    # no openrc nao existiam: sem eles o painel instalaria o Kokoro e o
+    # `rc-service kokoro` falharia com "service does not exist".
+    write_openrc_component_scripts
+    write_openrc_installer_trigger
+}
+
+# Equivalente openrc das units kokoro/wake-word. Os nomes batem com o que
+# scripts/install_component.py usa ("kokoro", "wake-word"), para
+# `rc-service kokoro restart` funcionar logo apos a instalacao.
+write_openrc_component_scripts() {
+    cat > /etc/init.d/kokoro <<'INIT'
+#!/sbin/openrc-run
+# Gerado por install.sh - Kokoro TTS na CPU (:8880, loopback).
+description="James-assistant Kokoro TTS"
+command="/usr/local/bin/kokoro-server"
+command_args="--host 127.0.0.1 --port 8880"
+command_user="hub:hub"
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=0
+pidfile="/run/kokoro.pid"
+output_log="/var/log/kokoro.log"
+error_log="/var/log/kokoro.log"
+
+depend() {
+    need net
+    # Sem isto o servico nao sobe no boot: /var/cache/kokoro e /models podem
+    # ainda nao estar montados quando o openrc chega aqui.
+    after localmount
+}
+
+start_pre() {
+    checkpath --directory --owner hub:hub --mode 0750 /var/cache/kokoro
+    touch "$output_log"
+    chown hub:hub "$output_log"
+}
+INIT
+    chmod 0755 /etc/init.d/kokoro
+
+    cat > /etc/init.d/wake-word <<'INIT'
+#!/sbin/openrc-run
+# Gerado por install.sh - detector de palavra-gatilho na CPU.
+description="James-assistant wake word"
+command="/usr/local/bin/sherpa-onnx-wake"
+command_args="--model /models/wakeword_pt.onnx --sensitivity 0.6 --output-pipe /run/wake-word/event.pipe"
+command_user="hub:hub"
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=0
+pidfile="/run/wake-word.pid"
+output_log="/var/log/wake-word.log"
+error_log="/var/log/wake-word.log"
+
+depend() {
+    need net
+    after localmount
+}
+
+start_pre() {
+    # O FIFO precisa existir antes do exec; o systemd faz isso com
+    # RuntimeDirectory=, aqui e' manual.
+    checkpath --directory --owner hub:hub --mode 0750 /run/wake-word
+    checkpath --directory --owner hub:hub --mode 0750 /var/cache/wake-word
+    [ -p /run/wake-word/event.pipe ] || mkfifo -m 0660 /run/wake-word/event.pipe
+    chown hub:hub /run/wake-word/event.pipe
+    touch "$output_log"
+    chown hub:hub "$output_log"
+}
+INIT
+    chmod 0755 /etc/init.d/wake-word
+
+    # NAO habilitados de proposito: kokoro/wake-word so' entram no boot depois
+    # que o binario existe. Quem faz `rc-update add` e' o instalador de
+    # componentes, ao terminar com sucesso.
+    log "init scripts de componente escritos: kokoro, wake-word"
+}
+
+# OpenRC nao tem equivalente ao `.path` do systemd: nao existe um observador de
+# arquivo nativo. O gatilho aqui e' o cron de 1 minuto do busybox, que ja' roda
+# em toda instalacao Alpine. Latencia de ate' 60 s para o botao "Instalar" --
+# aceitavel, e o painel mostra "instalando..." enquanto espera.
+#
+# O script so' faz algo quando existe pedido, entao o custo em repouso e' um
+# teste de glob por minuto.
+write_openrc_installer_trigger() {
+    local dir="/etc/periodic/1min"
+    mkdir -p "$dir"
+    cat > "$dir/james-installer" <<'PERIODIC'
+#!/bin/sh
+# Gerado por install.sh - processa pedidos de instalacao feitos pelo painel.
+# Roda como root (o cron do sistema executa como root) e e' o unico ponto do
+# sistema que instala binarios em tempo de operacao.
+set -e
+REQUESTS="/var/lib/hub/components/requests"
+[ -d "$REQUESTS" ] || exit 0
+# O glob sem casamento fica literal em sh; testar com ls e' o jeito portavel.
+if ! ls "$REQUESTS"/*.request >/dev/null 2>&1; then
+    exit 0
+fi
+exec /usr/bin/python3 /opt/james-assistant/scripts/install_component.py --all-pending
+PERIODIC
+    chmod 0755 "$dir/james-installer"
+    log "gatilho do instalador escrito: $dir/james-installer"
+
+    # O crond do Alpine NAO executa /etc/periodic/1min por padrao: o crontab
+    # de fabrica so' chama 15min/hourly/daily/weekly/monthly. Sem esta linha o
+    # gatilho existiria e nunca rodaria -- o pior tipo de falha, porque o
+    # painel mostraria "instalando" para sempre.
+    local crontab="/etc/crontabs/root"
+    mkdir -p /etc/crontabs
+    touch "$crontab"
+    if ! grep -q 'run-parts /etc/periodic/1min' "$crontab" 2>/dev/null; then
+        printf '* * * * * run-parts /etc/periodic/1min\n' >> "$crontab"
+        chmod 0600 "$crontab"
+        log "crontab atualizado: run-parts /etc/periodic/1min"
+    fi
+
+    # Sem crond rodando o gatilho nunca dispara. Habilitar aqui evita o
+    # sintoma silencioso de "cliquei em instalar e nada aconteceu".
+    if have rc-update; then
+        rc-update add crond default >/dev/null 2>&1 \
+            || warn "nao consegui habilitar o crond (o botao Instalar nao vai funcionar)"
+        # Reiniciar (nao start) para o crond reler o crontab alterado.
+        if have rc-service; then
+            rc-service crond restart >/dev/null 2>&1 \
+                || rc-service crond start >/dev/null 2>&1 || true
+        fi
+    fi
 }
 
 enable_openrc() {
@@ -714,6 +936,7 @@ install_helper_scripts() {
         $OPT_DIR/scripts/growroot.sh:/usr/local/bin/growroot.sh
         $OPT_DIR/scripts/install-to-disk.sh:/usr/local/bin/james-install-to-disk.sh
         $OPT_DIR/scripts/reset_admin_password.py:/usr/local/bin/james-reset-admin-password
+        $OPT_DIR/scripts/install_component.py:/usr/local/bin/james-install-component
     "
     local entry
     for entry in $pairs; do
@@ -848,7 +1071,8 @@ install_services() {
             enable_openrc ;;
         *)
             local unit
-            for unit in "$OPT_DIR"/systemd/*.service "$OPT_DIR"/systemd/*.target "$OPT_DIR"/systemd/*.timer; do
+            for unit in "$OPT_DIR"/systemd/*.service "$OPT_DIR"/systemd/*.target \
+                        "$OPT_DIR"/systemd/*.timer "$OPT_DIR"/systemd/*.path; do
                 [ -f "$unit" ] || continue
                 cp -f "$unit" "/etc/systemd/system/$(basename "$unit")"
                 chmod 0644 "/etc/systemd/system/$(basename "$unit")"
@@ -866,6 +1090,28 @@ verify_install() {
 
     python3 -c "import sys; sys.path.insert(0, '$OPT_DIR'); import hub, hub.api, hub.memory" \
         >/dev/null 2>&1 || { err "imports do Hub falharam (PYTHONPATH=$OPT_DIR)"; problems=1; }
+
+    # Modulos do painel novo. Um import quebrado (ex.: nome errado num import
+    # relativo) so' apareceria quando alguem abrisse o painel - e nesse momento
+    # o admin.service ja' estaria em loop de restart.
+    python3 -c "import sys; sys.path.insert(0, '$OPT_DIR'); import hub.users, hub.components, hub.admin_ui, hub.device_editor, hub.greeting_editor, hub.admin" \
+        >/dev/null 2>&1 || { err "imports do painel falharam (PYTHONPATH=$OPT_DIR)"; problems=1; }
+
+    # A UI e o instalador precisam do proprio script no lugar certo.
+    [ -x /usr/local/bin/james-install-component ] \
+        || { warn "james-install-component ausente; o botao Instalar nao vai funcionar"; }
+
+    # users.json guarda hash de senha: 0640 hub:hub, nunca legivel por outros.
+    if [ -f "$CONFIG_DIR/users.json" ]; then
+        local modo
+        modo=$(stat -c '%a %U' "$CONFIG_DIR/users.json" 2>/dev/null || echo "? ?")
+        case "$modo" in
+            6?0\ hub|640\ hub) : ;;
+            *) warn "$CONFIG_DIR/users.json com permissoes inesperadas ($modo); esperado 640 hub" ;;
+        esac
+    else
+        warn "$CONFIG_DIR/users.json ausente; a conta do morador nao foi criada"
+    fi
 
     [ -f "$MEMORIA_DIR/sessions.db" ] || { err "sessions.db ausente em $MEMORIA_DIR"; problems=1; }
     [ -d "$MEMORIA_DIR/raw" ] || { err "/memoria/raw ausente"; problems=1; }
@@ -944,9 +1190,14 @@ print('%s ... %s' % (devs[0].get('device_id'), devs[0].get('api_key', '')[:8]) i
         echo "   systemctl start james-hub.target"
         echo "   systemctl status hub.service"
     fi
+    echo " contas do painel:"
+    echo "   admin   -> tudo (modelos, contas, rede)"
+    echo "   morador -> aparelhos e saudacoes  (senhas em $CRED_FILE)"
     echo
     echo " antes de esperar resposta do LLM, confira:"
     echo "   - binarios externos: llama-server, kokoro-server, sherpa-onnx-wake"
+    echo "     o que faltar, instale pelo painel (aba Voz e componentes)"
+    echo "     ou: sudo james-install-component --status"
     echo "   - modelos: um .gguf por entrada de $CONFIG_DIR/models.json"
     printf '   - diagnostico: cd %s && python3 -m hub.main --check-only --profile %s\n' "$OPT_DIR" "$PROFILE"
     echo "============================================================"
@@ -971,8 +1222,18 @@ main() {
 
     require_root
     ensure_python
-
     ensure_user
+
+    if [ "$SERVICES_ONLY" -eq 1 ]; then
+        # stage_repo garante que $OPT_DIR tem as units que vamos copiar; sem
+        # ele um --services-only num checkout antigo copiaria nada.
+        stage_repo
+        SKIP_SERVICES=0
+        install_services
+        log "--services-only: unidades aplicadas"
+        return "$EXIT_OK"
+    fi
+
     ensure_dirs
     stage_repo
     stage_config
@@ -992,6 +1253,9 @@ main() {
     rotated="$(rotate_api_keys)" || die "$EXIT_FAIL" "falha ao gerar chaves de API"
     log "chaves de API: ${rotated:-rotated=0}"
     stage_admin_credentials
+    # Depois do admin: a conta do morador e' independente, mas cria-la aqui
+    # deixa as duas senhas registradas juntas em $CRED_FILE.
+    stage_user_account
 
     # Por ultimo: cobre tudo que root criou (init_db, rotacao, admin.json).
     finalize_config_perms

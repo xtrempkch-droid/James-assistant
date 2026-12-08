@@ -1,0 +1,28 @@
+# James-assistant -- gatilho do instalador de componentes.
+#
+# Fica observando /var/lib/hub/components/requests/. Quando o painel grava um
+# pedido (<componente>.request), o systemd inicia james-installer.service.
+#
+# Por que .path e nao um endpoint privilegiado no painel: o painel nao ganha
+# root em momento nenhum. Ele escreve um arquivo num diretorio que ja' e' dele;
+# quem executa como root e' uma unit separada, com escopo fixo. Um bug de
+# injecao no painel no maximo cria um pedido invalido -- nao executa comando.
+#
+# Ativacao (feita pelo install.sh):
+#   systemctl enable --now james-installer.path
+
+[Unit]
+Description=James-assistant gatilho do instalador de componentes
+Documentation=file:///opt/james-assistant/doc/GDS.md
+
+[Path]
+# Dispara quando qualquer pedido aparece. O servico processa a fila inteira,
+# entao varios pedidos simultaneos viram uma execucao so'.
+PathExistsGlob=/var/lib/hub/components/requests/*.request
+Unit=james-installer.service
+
+# Sem DirectoryNotEmpty ou PathChanged: o arquivo e' criado de uma vez
+# (tmp + rename), entao "existe" e' o evento certo e nao perde a criacao.
+
+[Install]
+WantedBy=multi-user.target

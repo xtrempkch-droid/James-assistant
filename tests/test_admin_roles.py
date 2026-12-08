@@ -1,0 +1,596 @@
+"""Testes do painel com dois papeis (``admin`` e ``user``).
+
+O que este arquivo protege: a separacao de poder. Um erro aqui nao quebra o
+programa -- quebra a promessa de que o morador nao mexe em modelo, chave de API
+ou conta de outra pessoa. Por isso os testes chamam o ``AdminState`` de verdade,
+com arquivos de verdade num diretorio temporario, em vez de dublar os EDITORES.
+
+Roda com::
+
+    python3 -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from hub.admin import AdminState
+from hub.components import (STATE_ABSENT, STATE_INSTALLED, STATE_QUEUED,
+                            ComponentManager, get_component)
+from hub.device_editor import DeviceEditor
+from hub.greeting_editor import GreetingEditor, dump_yaml
+from hub.greetings import _parse_yaml_minimal
+from hub.users import (ROLE_ADMIN, ROLE_USER, UserStore, make_password_hash,
+                       role_at_least, validate_password, validate_username,
+                       verify_password)
+
+REPO = Path(__file__).resolve().parent.parent
+ADMIN_PASSWORD = "senhaadmin123"
+
+
+def _copy_if_exists(source: Path, target: Path) -> None:
+    """Copia quando a origem existe (o repo nem sempre tem todos os exemplos)."""
+    if source.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, target)
+
+
+class AdminFixture:
+    """Diretorio temporario com o minimo para o ``AdminState`` subir."""
+
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="james-test-"))
+        self.config = self.root / "config"
+        self.memoria = self.root / "memoria"
+        self.schemas = self.root / "schemas"
+        self.etc = self.root / "etc"
+        for path in (self.config, self.memoria, self.schemas, self.etc,
+                     self.memoria / "raw"):
+            path.mkdir(parents=True, exist_ok=True)
+
+        _copy_if_exists(REPO / "config" / "devices.json", self.config / "devices.json")
+        _copy_if_exists(REPO / "config" / "models.json", self.config / "models.json")
+        _copy_if_exists(REPO / "config" / "priorities.json",
+                        self.config / "priorities.json")
+        _copy_if_exists(REPO / "doc" / "config" / "greetings.yaml",
+                        self.config / "greetings.yaml")
+        _copy_if_exists(REPO / "doc" / "schemas" / "models.schema.json",
+                        self.schemas / "models.schema.json")
+
+        (self.etc / "secret").write_text("ab" * 64 + "\n", encoding="utf-8")
+        (self.config / "admin.json").write_text(json.dumps({
+            "username": "admin",
+            "password_hash": make_password_hash(ADMIN_PASSWORD),
+            "session_ttl_s": 3600,
+            "listen_host": "127.0.0.1",
+            "listen_port": 8090,
+        }), encoding="utf-8")
+
+    def state(self) -> AdminState:
+        """Um ``AdminState`` apontando para este diretorio."""
+        return AdminState(str(self.config), str(self.memoria), str(self.schemas),
+                          secret_path=str(self.etc / "secret"),
+                          components_dir=str(self.root / "components"))
+
+    def cleanup(self) -> None:
+        """Apaga o diretorio temporario."""
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+class FixtureCase(unittest.TestCase):
+    """Caso base que cria e destroi o diretorio temporario."""
+
+    def setUp(self) -> None:
+        self.fx = AdminFixture()
+        self.addCleanup(self.fx.cleanup)
+        self.state = self.fx.state()
+
+
+# ------------------------------- senhas -----------------------------------
+
+
+class PasswordHashTests(unittest.TestCase):
+    """Formato e verificacao do hash usado em admin.json e users.json."""
+
+    def test_round_trip(self) -> None:
+        digest = make_password_hash("senha12345")
+        self.assertTrue(verify_password("senha12345", digest))
+
+    def test_wrong_password_rejected(self) -> None:
+        digest = make_password_hash("senha12345")
+        self.assertFalse(verify_password("senha1234", digest))
+        self.assertFalse(verify_password("", digest))
+
+    def test_salt_is_unique(self) -> None:
+        """Duas senhas iguais nao podem gerar o mesmo hash."""
+        self.assertNotEqual(make_password_hash("senha12345"),
+                            make_password_hash("senha12345"))
+
+    def test_malformed_hash_rejected(self) -> None:
+        for broken in ("", "abc", "pbkdf2_sha256$1$x$y", "md5$1$aa$bb",
+                       "pbkdf2_sha256$0$aabb$ccdd"):
+            self.assertFalse(verify_password("senha12345", broken), broken)
+
+    def test_validation_rules(self) -> None:
+        self.assertIsNotNone(validate_password("curta"))
+        self.assertIsNone(validate_password("boasinha123"))
+        self.assertIsNotNone(validate_password(" com espaco "))
+
+    def test_username_rules(self) -> None:
+        self.assertIsNone(validate_username("maria"))
+        self.assertIsNone(validate_username("maria_2"))
+        for bad in ("Maria", "m", "ma ria", "_maria", "maria!"):
+            self.assertIsNotNone(validate_username(bad), bad)
+
+    def test_role_ranking(self) -> None:
+        self.assertTrue(role_at_least(ROLE_ADMIN, ROLE_ADMIN))
+        self.assertTrue(role_at_least(ROLE_ADMIN, ROLE_USER))
+        self.assertFalse(role_at_least(ROLE_USER, ROLE_ADMIN))
+        self.assertFalse(role_at_least("desconhecido", ROLE_USER))
+
+
+class UserStoreTests(unittest.TestCase):
+    """CRUD de contas em ``users.json``."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-users-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.store = UserStore(self.dir)
+
+    def test_add_and_authenticate(self) -> None:
+        self.store.add("maria", "senhamaria1", ROLE_USER)
+        self.assertEqual(self.store.authenticate("maria", "senhamaria1"), ROLE_USER)
+        self.assertIsNone(self.store.authenticate("maria", "errada"))
+        self.assertIsNone(self.store.authenticate("ninguem", "senhamaria1"))
+
+    def test_duplicate_rejected(self) -> None:
+        self.store.add("maria", "senhamaria1", ROLE_USER)
+        with self.assertRaises(ValueError):
+            self.store.add("maria", "outrasenha1", ROLE_USER)
+
+    def test_invalid_input_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.store.add("Maria", "senhamaria1", ROLE_USER)
+        with self.assertRaises(ValueError):
+            self.store.add("maria", "curta", ROLE_USER)
+        with self.assertRaises(ValueError):
+            self.store.add("maria", "senhamaria1", "chefe")
+
+    def test_password_is_not_stored_in_clear(self) -> None:
+        """O arquivo nao pode conter a senha em texto claro."""
+        self.store.add("maria", "senhamaria1", ROLE_USER)
+        raw = (self.dir / "users.json").read_text(encoding="utf-8")
+        self.assertNotIn("senhamaria1", raw)
+
+    def test_file_permissions(self) -> None:
+        self.store.add("maria", "senhamaria1", ROLE_USER)
+        mode = (self.dir / "users.json").stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_set_password_and_role(self) -> None:
+        self.store.add("maria", "senhamaria1", ROLE_USER)
+        self.store.set_password("maria", "novasenha123")
+        self.assertEqual(self.store.authenticate("maria", "novasenha123"), ROLE_USER)
+        self.store.set_role("maria", ROLE_ADMIN)
+        self.assertEqual(self.store.authenticate("maria", "novasenha123"), ROLE_ADMIN)
+
+    def test_remove(self) -> None:
+        self.store.add("maria", "senhamaria1", ROLE_USER)
+        self.store.remove("maria")
+        self.assertIsNone(self.store.get("maria"))
+        with self.assertRaises(ValueError):
+            self.store.remove("maria")
+
+    def test_ensure_is_idempotent(self) -> None:
+        self.assertTrue(self.store.ensure("morador", "senhamaria1", ROLE_USER))
+        self.assertFalse(self.store.ensure("morador", "senhamaria1", ROLE_USER))
+
+    def test_corrupted_file_starts_empty(self) -> None:
+        """JSON quebrado nao pode impedir o painel de subir."""
+        (self.dir / "users.json").write_text("{nao e json", encoding="utf-8")
+        self.assertEqual(self.store.all(), [])
+
+    def test_invalid_entries_are_skipped(self) -> None:
+        (self.dir / "users.json").write_text(json.dumps({"users": [
+            {"username": "ok", "role": "user",
+             "password_hash": make_password_hash("senha12345")},
+            {"username": "sem_hash", "role": "user"},
+            {"username": "papel_ruim", "role": "chefe",
+             "password_hash": make_password_hash("senha12345")},
+        ]}), encoding="utf-8")
+        self.store.reload()
+        self.assertEqual([user["username"] for user in self.store.all()], ["ok"])
+
+
+# -------------------------------- papeis ----------------------------------
+
+
+class AdminRoleTests(FixtureCase):
+    """Quem consegue entrar e com qual poder."""
+
+    def test_root_account_is_admin(self) -> None:
+        self.assertEqual(self.state.authenticate("admin", ADMIN_PASSWORD), ROLE_ADMIN)
+
+    def test_unknown_account_rejected(self) -> None:
+        self.assertIsNone(self.state.authenticate("ninguem", "senha12345"))
+
+    def test_created_user_gets_user_role(self) -> None:
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        self.assertEqual(self.state.authenticate("maria", "senhamaria1"), ROLE_USER)
+
+    def test_cannot_shadow_root_account(self) -> None:
+        with self.assertRaises(ValueError):
+            self.state.create_account("admin", "outrasenha1", ROLE_USER)
+
+    def test_root_cannot_be_removed_or_demoted(self) -> None:
+        with self.assertRaises(ValueError):
+            self.state.remove_account("admin")
+        with self.assertRaises(ValueError):
+            self.state.update_account("admin", role=ROLE_USER)
+
+    def test_session_records_role(self) -> None:
+        token, _ = self.state.create_session("maria", ROLE_USER)
+        session = self.state.validate_session(token)
+        self.assertEqual(session["role"], ROLE_USER)
+
+    def test_cookie_resolves_with_current_role(self) -> None:
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        token, expires = self.state.create_session("maria", ROLE_USER)
+        cookie = self.state.sign_cookie(token, expires)
+        resolved = self.state.resolve_cookie(cookie)
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved[1], ROLE_USER)
+
+    def test_promotion_invalidates_old_session(self) -> None:
+        """Sessao aberta como morador nao sobrevive a promocao."""
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        token, expires = self.state.create_session("maria", ROLE_USER)
+        cookie = self.state.sign_cookie(token, expires)
+        self.state.update_account("maria", role=ROLE_ADMIN)
+        self.assertIsNone(self.state.resolve_cookie(cookie))
+
+    def test_removed_account_cannot_resolve_cookie(self) -> None:
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        token, expires = self.state.create_session("maria", ROLE_USER)
+        cookie = self.state.sign_cookie(token, expires)
+        self.state.remove_account("maria")
+        self.assertIsNone(self.state.resolve_cookie(cookie))
+
+    def test_tampered_cookie_rejected(self) -> None:
+        token, expires = self.state.create_session("admin", ROLE_ADMIN)
+        cookie = self.state.sign_cookie(token, expires)
+        self.assertIsNone(self.state.resolve_cookie(cookie[:-4] + "0000"))
+        self.assertIsNone(self.state.resolve_cookie(""))
+
+    def test_own_password_change_keeps_current_session(self) -> None:
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        keep, keep_expires = self.state.create_session("maria", ROLE_USER)
+        other, other_expires = self.state.create_session("maria", ROLE_USER)
+        self.state.change_own_password("maria", "senhamaria1", "novasenha123",
+                                       keep_token=keep)
+        self.assertIsNotNone(self.state.validate_session(keep))
+        self.assertIsNone(self.state.validate_session(other))
+        self.assertEqual(self.state.authenticate("maria", "novasenha123"), ROLE_USER)
+
+    def test_own_password_change_requires_current(self) -> None:
+        with self.assertRaises(ValueError):
+            self.state.change_own_password("admin", "errada", "novasenha123")
+
+    def test_root_password_rewrite_preserves_other_keys(self) -> None:
+        """admin.json guarda listen_host/porta: reescrever nao pode perde-los."""
+        self.state.set_root_password("novasenha123")
+        payload = json.loads((self.fx.config / "admin.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["listen_host"], "127.0.0.1")
+        self.assertEqual(payload["listen_port"], 8090)
+        self.assertEqual(payload["session_ttl_s"], 3600)
+        self.assertTrue(verify_password("novasenha123", payload["password_hash"]))
+
+    def test_dashboard_hides_admin_data_from_user(self) -> None:
+        """O JSON do painel do morador nao pode conter dados de admin."""
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        data = self.state.dashboard_data("maria", ROLE_USER, "csrf")
+        for hidden in ("accounts", "models", "priorities", "settings"):
+            self.assertNotIn(hidden, data, hidden)
+        self.assertIn("devices", data)
+        self.assertIn("greetings", data)
+        self.assertIn("components", data)
+
+    def test_dashboard_gives_admin_everything(self) -> None:
+        data = self.state.dashboard_data("admin", ROLE_ADMIN, "csrf")
+        for key in ("accounts", "models", "priorities", "settings",
+                    "devices", "greetings", "components"):
+            self.assertIn(key, data)
+
+    def test_user_dashboard_masks_api_keys(self) -> None:
+        data = self.state.dashboard_data("maria", ROLE_USER, "csrf")
+        for device in data["devices"]:
+            self.assertNotIn("api_key", device)
+            self.assertIn("api_key_masked", device)
+
+    def test_admin_dashboard_includes_api_keys(self) -> None:
+        data = self.state.dashboard_data("admin", ROLE_ADMIN, "csrf")
+        self.assertTrue(any(device.get("api_key") for device in data["devices"]))
+
+
+# ------------------------------- aparelhos --------------------------------
+
+
+class DeviceEditorTests(unittest.TestCase):
+    """Limites do que o morador pode mudar num aparelho."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-devices-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / "devices.json"
+        shutil.copy(REPO / "config" / "devices.json", self.path)
+        self.editor = DeviceEditor(self.path)
+
+    def test_update_allowed_field(self) -> None:
+        self.editor.update("sala", {"display_name": "Sala de TV"})
+        self.assertEqual(self.editor.get("sala")["display_name"], "Sala de TV")
+
+    def test_api_key_is_not_editable(self) -> None:
+        with self.assertRaises(ValueError):
+            self.editor.update("sala", {"api_key": "inventada"})
+
+    def test_device_id_is_not_editable(self) -> None:
+        with self.assertRaises(ValueError):
+            self.editor.update("sala", {"device_id": "outro"})
+
+    def test_unknown_field_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.editor.update("sala", {"campo_novo": True})
+
+    def test_output_type_validated(self) -> None:
+        with self.assertRaises(ValueError):
+            self.editor.update("sala", {"output_type": "telepatia"})
+
+    def test_unknown_device_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.editor.update("nao_existe", {"enabled": False})
+
+    def test_read_masks_keys_unless_admin(self) -> None:
+        masked = self.editor.read()["devices"][0]
+        self.assertNotIn("api_key", masked)
+        self.assertIn("*", masked["api_key_masked"])
+        full = self.editor.read(include_keys=True)["devices"][0]
+        self.assertTrue(full["api_key"])
+
+    def test_create_returns_generated_key(self) -> None:
+        key = self.editor.add("varanda", "Varanda", "pipewire_sink", "alsa_out.x")
+        self.assertGreaterEqual(len(key), 20)
+        self.assertEqual(self.editor.get("varanda")["api_key"], key)
+
+    def test_duplicate_id_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.editor.add("sala", "Outra sala", "pipewire_sink", "x")
+
+    def test_rotate_key_changes_it(self) -> None:
+        before = self.editor.get("sala")["api_key"]
+        after = self.editor.rotate_key("sala")
+        self.assertNotEqual(before, after)
+        self.assertEqual(self.editor.get("sala")["api_key"], after)
+
+    def test_file_stays_loadable_by_hub(self) -> None:
+        """Depois de qualquer edicao, o Hub tem que conseguir carregar."""
+        from hub.auth import DeviceStore
+        self.editor.add("varanda", "Varanda", "pipewire_sink", "alsa_out.x")
+        self.editor.update("varanda", {"display_name": "Varanda 2"})
+        self.editor.remove("varanda")
+        DeviceStore(str(self.path))  # nao pode levantar
+
+    def test_broken_file_is_not_overwritten(self) -> None:
+        """Cadastro quebrado precisa dar erro, nao ser apagado por engano."""
+        self.path.write_text("{quebrado", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.editor.read()
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "{quebrado")
+
+
+# ------------------------------- saudacoes --------------------------------
+
+
+class GreetingEditorTests(unittest.TestCase):
+    """Round-trip do YAML: um texto hostil nao pode corromper o arquivo."""
+
+    HOSTILE = ['Bom dia! "tudo" bem?', "a: b", "tag #nao e comentario", "12",
+               "true", "null", "linha\\com barra", "acentuação: ção!", "[1,2]",
+               "{k: v}", "- item", "it's here", 'aspas \' e " juntas']
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-greet-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / "greetings.yaml"
+        self.editor = GreetingEditor(self.path)
+
+    def test_reads_repository_file(self) -> None:
+        source = REPO / "doc" / "config" / "greetings.yaml"
+        if not source.is_file():
+            self.skipTest("greetings.yaml de exemplo ausente")
+        shutil.copy(source, self.path)
+        data = self.editor.read()
+        self.assertGreater(len(data["categories"]), 0)
+        self.assertIn("version", data["preserved"])
+
+    def test_round_trip_preserves_everything(self) -> None:
+        payload = {"categories": [{
+            "name": "manha", "window": "05:00-12:00",
+            "items": [{"id": f"i{index}", "text": text}
+                      for index, text in enumerate(self.HOSTILE)],
+        }]}
+        self.assertEqual(self.editor.validate(payload), [])
+        self.editor.write(payload)
+        texts = [item["text"] for item in
+                 self.editor.read()["categories"][0]["items"]]
+        self.assertEqual(texts, self.HOSTILE)
+
+    def test_generated_yaml_parses_with_hub_parser(self) -> None:
+        text = dump_yaml({"categories": {"x": {"items": [{"id": "a",
+                                                          "text": "oi"}]}}})
+        self.assertEqual(_parse_yaml_minimal(text)["categories"]["x"]["items"],
+                         [{"id": "a", "text": "oi"}])
+
+    def test_invalid_payload_leaves_file_untouched(self) -> None:
+        self.editor.write({"categories": [{"name": "a", "window": "",
+                                           "items": [{"id": "i", "text": "ok"}]}]})
+        before = self.path.read_text(encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.editor.write({"categories": [{"name": "a", "window": "",
+                                               "items": [{"id": "", "text": ""}]}]})
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+    def test_duplicate_ids_rejected(self) -> None:
+        errors = self.editor.validate({"categories": [{
+            "name": "a", "window": "", "items": [{"id": "x", "text": "1"},
+                                                 {"id": "x", "text": "2"}]}]})
+        self.assertTrue(any("repetido" in error for error in errors))
+
+    def test_newline_rejected(self) -> None:
+        """Quebra de linha no texto quebraria o parser orientado a linhas."""
+        errors = self.editor.validate({"categories": [{
+            "name": "a", "window": "", "items": [{"id": "x", "text": "a\nb"}]}]})
+        self.assertTrue(any("quebra de linha" in error for error in errors))
+
+
+# ------------------------------ componentes -------------------------------
+
+
+class ComponentManagerTests(unittest.TestCase):
+    """Deteccao de estado e fila de instalacao."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-comp-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.packages = self.dir / "packages"
+        self.state_dir = self.dir / "components"
+        self.manager = ComponentManager(packages_dir=self.packages,
+                                        extra_packages_dirs=(),
+                                        state_dir=self.state_dir)
+
+    def _make_bundle(self, component_id: str, binary: str) -> Path:
+        """Cria um pacote falso com o binario esperado."""
+        bundle = self.packages / component_id
+        (bundle / "models").mkdir(parents=True)
+        (bundle / binary).write_text("#!/bin/sh\n", encoding="utf-8")
+        return bundle
+
+    def test_absent_when_nothing_installed(self) -> None:
+        status = self.manager.status(get_component("kokoro"), check_health=False)
+        self.assertEqual(status.state, STATE_ABSENT)
+
+    def test_bundle_detection(self) -> None:
+        self.assertIsNone(self.manager.find_bundle(get_component("llama")))
+        self._make_bundle("llama", "llama-server")
+        self.assertIsNotNone(self.manager.find_bundle(get_component("llama")))
+
+    def test_cannot_install_without_bundle(self) -> None:
+        with self.assertRaises(ValueError):
+            self.manager.request_install("llama", "admin")
+
+    def test_unknown_component_rejected(self) -> None:
+        with self.assertRaises(KeyError):
+            self.manager.request_install("inexistente", "admin")
+
+    def test_request_creates_file_and_queues(self) -> None:
+        self._make_bundle("llama", "llama-server")
+        self.manager.request_install("llama", "admin")
+        self.assertTrue((self.state_dir / "requests" / "llama.request").is_file())
+        status = self.manager.status(get_component("llama"), check_health=False)
+        self.assertEqual(status.state, STATE_QUEUED)
+
+    def test_duplicate_request_rejected(self) -> None:
+        self._make_bundle("llama", "llama-server")
+        self.manager.request_install("llama", "admin")
+        with self.assertRaises(ValueError):
+            self.manager.request_install("llama", "admin")
+
+    def test_recorded_success_is_visible(self) -> None:
+        """O que o instalador grava tem que aparecer no painel."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "llama.json").write_text(json.dumps({
+            "component_id": "llama", "state": STATE_INSTALLED,
+            "message": "ok", "finished_ts": 1,
+        }), encoding="utf-8")
+        result = self.manager.log("llama")
+        self.assertEqual(result["status"]["state"], STATE_INSTALLED)
+
+    def test_stale_request_is_ignored(self) -> None:
+        """Pedido antigo nao pode deixar o painel preso em 'instalando'."""
+        requests = self.state_dir / "requests"
+        requests.mkdir(parents=True)
+        path = requests / "llama.request"
+        path.write_text("{}", encoding="utf-8")
+        old = 1_000_000.0
+        os.utime(path, (old, old))
+        status = self.manager.status(get_component("llama"), check_health=False)
+        self.assertNotEqual(status.state, STATE_QUEUED)
+
+
+# ------------------------- reset de senha (CLI) ---------------------------
+
+
+class ResetPasswordCliTests(unittest.TestCase):
+    """O reset por terminal nao pode destruir o resto do ``admin.json``."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-reset-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.config = self.dir / "config"
+        self.config.mkdir()
+        self.admin = self.config / "admin.json"
+        self.creds = self.dir / "credentials.txt"
+        self.admin.write_text(json.dumps({
+            "username": "admin",
+            "password_hash": make_password_hash("velha12345"),
+            "session_ttl_s": 1800,
+            "listen_host": "0.0.0.0",
+            "listen_port": 8090,
+            "anotacao_do_operador": "preservar",
+        }), encoding="utf-8")
+
+    def _run(self) -> int:
+        from scripts import reset_admin_password
+        return reset_admin_password.main([
+            "--config-dir", str(self.config),
+            "--cred-file", str(self.creds),
+            "--password", "novasenha123",
+        ])
+
+    def test_preserves_unrelated_keys(self) -> None:
+        """Perder listen_host aqui tornaria o painel inacessivel pela rede."""
+        self.assertEqual(self._run(), 0)
+        payload = json.loads(self.admin.read_text(encoding="utf-8"))
+        self.assertEqual(payload["listen_host"], "0.0.0.0")
+        self.assertEqual(payload["listen_port"], 8090)
+        self.assertEqual(payload["session_ttl_s"], 1800)
+        self.assertEqual(payload["anotacao_do_operador"], "preservar")
+
+    def test_password_really_changes(self) -> None:
+        self.assertEqual(self._run(), 0)
+        payload = json.loads(self.admin.read_text(encoding="utf-8"))
+        self.assertTrue(verify_password("novasenha123", payload["password_hash"]))
+        self.assertFalse(verify_password("velha12345", payload["password_hash"]))
+
+    def test_credentials_file_updated(self) -> None:
+        self.assertEqual(self._run(), 0)
+        text = self.creds.read_text(encoding="utf-8")
+        self.assertIn("novasenha123", text)
+        self.assertTrue(text.splitlines()[0].startswith("#"))
+
+    def test_short_password_rejected(self) -> None:
+        from scripts import reset_admin_password
+        code = reset_admin_password.main([
+            "--config-dir", str(self.config),
+            "--cred-file", str(self.creds),
+            "--password", "curta",
+        ])
+        self.assertNotEqual(code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

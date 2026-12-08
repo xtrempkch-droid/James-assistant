@@ -1,26 +1,39 @@
-"""Interface web administrativa do Hub, nao privilegiada (GDS secao 13 e 15).
+"""Interface web administrativa do Hub (GDS secao 13 e 15).
 
-Serve em porta separada do ``hub/api.py`` e trata apenas o que muda sem reboot:
-``models.json``, ``priorities.json`` e o rebuild do ``sessions.db``. Troca de
-perfil de hardware continua sendo boot-time.
+Serve em porta separada do ``hub/api.py`` e trata o que muda sem reboot:
+aparelhos, saudacoes, ``models.json``, ``priorities.json`` e o rebuild do
+``sessions.db``. Troca de perfil de hardware continua sendo boot-time.
 
-Seguranca: senha em PBKDF2-HMAC-SHA256 comparada em tempo constante, sessao em
-cookie HMAC-assinado (``HttpOnly``, ``SameSite=Strict``, ``Path=/admin``),
-token CSRF em todo ``PUT``/``POST`` de escrita, rate limit de login por IP e
+**Dois papeis.** O painel e' usado por duas pessoas diferentes:
+
+``user``   o morador. Aparelhos (nome, ligar/desligar, saudacao, saida de
+           audio), textos das saudacoes, a propria senha, o status e o rebuild.
+           Nunca ve' chave de API, modelo, prioridade, rede ou outras contas.
+
+``admin``  quem administra. Tudo do morador, mais ``models.json``,
+           ``priorities.json``, criar/remover contas e trocar senhas alheias,
+           rotacionar ``api_key`` de aparelho e mudar onde o painel escuta.
+
+A separacao e' aplicada **no servidor**, em ``_require_auth(minimum_role=...)``:
+o HTML das secoes proibidas nem e' enviado ao navegador. Esconder por CSS nao
+seria seguranca.
+
+Onde ficam as contas: ``admin.json`` continua guardando a conta **raiz** (a que
+existe desde a instalacao) junto com ``listen_host``/``listen_port``. As demais
+contas, criadas pelo painel, ficam em ``users.json`` (``hub.users``). Essa conta
+raiz nunca pode ser removida nem rebaixada pelo painel -- e' ela que garante que
+haja sempre um jeito de entrar.
+
+Seguranca: senha em PBKDF2-HMAC-SHA256 (600k iteracoes) comparada em tempo
+constante, sessao em cookie HMAC-assinado (``HttpOnly``, ``SameSite=Strict``,
+``Path=/admin``), token CSRF em toda escrita, rate limit de login por IP e
 recusa de ``listen_host`` fora da rede local.
-
-Hash da senha (formato aceito em ``admin.json``)::
-
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", senha.encode(), salt, 600000)
-    hash_str = f"pbkdf2_sha256$600000${salt.hex()}${digest.hex()}"
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import http.cookies
 import http.server
 import json
@@ -33,7 +46,14 @@ import urllib.parse
 from pathlib import Path
 
 from hub import __version__
+from hub.admin_ui import html_dashboard, html_login
+from hub.components import ComponentManager, describe_state
+from hub.device_editor import OUTPUT_TYPES, DeviceEditor
+from hub.greeting_editor import GreetingEditor
 from hub.schema import validate_json_schema
+from hub.users import (ROLE_ADMIN, ROLE_USER, UserStore, parse_password_hash,
+                       role_at_least, validate_password, validate_username,
+                       verify_password)
 
 logger = logging.getLogger(__name__)
 
@@ -53,58 +73,9 @@ PRIORITY_LEVELS = frozenset({"low", "normal", "high"})
 PRIORITIES_SECTIONS = ("by_model", "by_device", "aging", "retention")
 BANNER = ("Alteracoes em models.json/priorities.json exigem restart do Hub "
           "(systemctl restart hub) para ter efeito.")
-
-_CSS = """
-body { font-family: monospace; max-width: 960px; margin: 2em auto;
-       padding: 0 1em; background: #fafafa; color: #222; }
-textarea { width: 100%; min-height: 300px; font-family: monospace; }
-button { padding: 0.5em 1em; margin: 0.5em 0.5em 0.5em 0; }
-input { padding: 0.4em; margin: 0.2em 0; font-family: monospace; }
-table { border-collapse: collapse; margin: 0.5em 0; }
-td, th { border: 1px solid #ccc; padding: 0.3em 0.6em; text-align: left; }
-.banner { background: #fff3cd; border: 1px solid #ffc107;
-          padding: 1em; margin-bottom: 1em; }
-.error { color: #c00; }
-.ok { color: #070; }
-"""
-
-_JS = """
-const CSRF = document.querySelector('meta[name="csrf-token"]').content;
-function setStatus(id, text, ok) {
-  const el = document.getElementById(id);
-  el.textContent = text;
-  el.className = ok ? 'ok' : 'error';
-}
-async function call(path, opts, statusId, done) {
-  try {
-    const res = await fetch(path, opts);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const extra = (data.errors || []).join('; ');
-      setStatus(statusId, 'Erro: ' + (data.error || res.status) +
-        (extra ? ' - ' + extra : ''), false);
-      return;
-    }
-    setStatus(statusId, done(data), true);
-  } catch (err) {
-    setStatus(statusId, 'Falha: ' + err, false);
-  }
-}
-function saveFile(path, areaId, statusId) {
-  setStatus(statusId, 'Salvando...', true);
-  call(path, {method: 'PUT',
-    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': CSRF},
-    body: document.getElementById(areaId).value}, statusId,
-    () => 'Salvo. Reinicie o Hub para aplicar.');
-}
-function rebuildDb() {
-  if (!confirm('Rebuild pode levar minutos. Continuar?')) return;
-  setStatus('rebuild-status', 'Reconstruindo...', true);
-  call('/admin/api/rebuild', {method: 'POST', headers: {'X-CSRF-Token': CSRF}},
-    'rebuild-status', (d) => 'Rebuild concluido: ' + JSON.stringify(d.counts || {}));
-}
-"""
-
+# Rota de escrita -> onde guardar o resultado, para o log nao precisar de
+# if/elif por handler.
+SESSION_COOKIE_NAME = SESSION_COOKIE
 
 def _is_local_host(host: str) -> bool:
     """``True`` para loopback, wildcard de LAN ou endereco RFC1918.
@@ -137,16 +108,16 @@ def _is_local_host(host: str) -> bool:
 
 
 def _parse_priority_hash(password_hash: str) -> tuple[str, int, bytes, bytes] | None:
-    """Decompoe ``pbkdf2_sha256$iter$salt$hash``; ``None`` se malformado."""
-    parts = password_hash.split("$")
-    if len(parts) != 4 or parts[0] != PBKDF2_PREFIX:
+    """Decompoe ``pbkdf2_sha256$iter$salt$hash``; ``None`` se malformado.
+
+    Mantido como fachada de ``hub.users.parse_password_hash``: o formato de hash
+    e' o mesmo nos dois arquivos (``admin.json`` e ``users.json``) e nao deve
+    existir uma segunda implementacao para divergir.
+    """
+    parsed = parse_password_hash(password_hash)
+    if parsed is None:
         return None
-    try:
-        iterations, salt, digest = int(parts[1]), bytes.fromhex(parts[2]), bytes.fromhex(parts[3])
-    except ValueError:
-        return None
-    if iterations <= 0 or not salt or not digest:
-        return None
+    iterations, salt, digest = parsed
     return PBKDF2_PREFIX, iterations, salt, digest
 
 
@@ -158,19 +129,20 @@ class AdminState:
     """
 
     def __init__(self, config_dir: str, memoria_dir: str, schema_dir: str,
-                 hub_state=None, secret_path: str | None = None) -> None:
+                 hub_state=None, secret_path: str | None = None,
+                 components_dir: str | None = None) -> None:
         """Carrega ``admin.json`` e a chave HMAC; ``ValueError``/``RuntimeError``.
 
-        ``secret_path`` e injetavel para testes, como ``cache_dir`` em
-        ``greetings.GreetingSelector``: ``None`` usa o default de producao,
-        ``/etc/hub/secret`` (GDS secao 13), mas o caller decide o caminho.
+        ``secret_path`` e ``components_dir`` sao injetaveis para testes, como
+        ``cache_dir`` em ``greetings.GreetingSelector``: ``None`` usa os defaults
+        de producao (``/etc/hub/secret`` e ``/var/lib/hub/components``).
         """
         self._config_dir = Path(config_dir)
         self._memoria_dir = Path(memoria_dir)
         self._schema_dir = Path(schema_dir)
         self._secret_path = SECRET_PATH if secret_path is None else Path(secret_path)
         self.hub_state = hub_state
-        self._config = self._load_config()
+        self._config, self._raw_config = self._load_config()
         self._secret = self._load_secret()
         self._sessions: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -179,11 +151,22 @@ class AdminState:
         self._models_path = self._config_dir / "models.json"
         self._priorities_path = self._config_dir / "priorities.json"
         self._models_schema = self._load_models_schema()
+        # Contas que nao sao a raiz e os dois arquivos que o morador edita.
+        self.users = UserStore(self._config_dir)
+        self.devices = DeviceEditor(self._config_dir / "devices.json")
+        self.greetings = GreetingEditor(self._config_dir / "greetings.yaml")
+        self.components = ComponentManager(state_dir=components_dir)  # None = padrao
 
     # -- configuracao ------------------------------------------------------
 
-    def _load_config(self) -> dict:
-        """Le e valida ``admin.json``."""
+    def _load_config(self) -> tuple[dict, dict]:
+        """Le e valida ``admin.json``.
+
+        Devolve ``(config_normalizada, payload_cru)``. O payload cru e' guardado
+        para que trocar a senha da conta raiz ou o endereco de escuta regrave o
+        arquivo **preservando** qualquer chave que nao conhecemos -- um admin.json
+        editado a mao nao pode perder campos a cada gravacao.
+        """
         path = self._config_dir / "admin.json"
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -209,8 +192,11 @@ class AdminState:
         port = payload.get("listen_port", DEFAULT_LISTEN_PORT)
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError(f"{path}: listen_port invalido")
-        return {"username": payload["username"], "password_hash": payload["password_hash"],
-                "session_ttl_s": float(ttl), "listen_host": host, "listen_port": port}
+        return ({"username": payload["username"],
+                 "password_hash": payload["password_hash"],
+                 "session_ttl_s": float(ttl), "listen_host": host,
+                 "listen_port": port},
+                payload)
 
     def _load_secret(self) -> bytes:
         """Le (ou gera) a chave HMAC do cookie em ``self._secret_path``."""
@@ -268,30 +254,60 @@ class AdminState:
 
     # -- autenticacao ------------------------------------------------------
 
-    def check_password(self, username: str, password: str) -> bool:
-        """Compara credenciais em tempo constante (PBKDF2 + ``compare_digest``)."""
-        parsed = _parse_priority_hash(str(self._config["password_hash"]))
-        if parsed is None:
-            return False
-        _, iterations, salt, expected = parsed
-        candidate = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"),
-                                        salt, iterations)
-        password_ok = hmac.compare_digest(candidate, expected)
-        user_ok = hmac.compare_digest((username or "").encode("utf-8"),
-                                      str(self._config["username"]).encode("utf-8"))
-        return bool(password_ok and user_ok)
+    def role_of(self, username: str) -> str | None:
+        """Papel atual de ``username``, ou ``None`` se a conta nao existe.
 
-    def create_session(self, username: str) -> tuple[str, float]:
+        A conta de ``admin.json`` e' sempre ``admin`` -- e' a raiz, criada na
+        instalacao. Ela nao aparece em ``users.json`` e nao pode ser rebaixada
+        nem removida pelo painel, para que nunca falte um jeito de entrar.
+        """
+        name = (username or "").strip()
+        if not name:
+            return None
+        if name == self.config_username:
+            return ROLE_ADMIN
+        account = self.users.get(name)
+        return None if account is None else str(account["role"])
+
+    def authenticate(self, username: str, password: str) -> str | None:
+        """Devolve o papel quando as credenciais conferem, senao ``None``.
+
+        Verifica a conta raiz primeiro e depois ``users.json``. As duas
+        comparacoes usam ``hmac.compare_digest``.
+        """
+        name = (username or "").strip()
+        password = password or ""
+        if not name:
+            return None
+
+        if name == self.config_username:
+            root_ok = verify_password(password, str(self._config["password_hash"]))
+            return ROLE_ADMIN if root_ok else None
+
+        role = self.users.authenticate(name, password)
+        if role is not None:
+            return role
+        # Comparacao extra para nao revelar, pelo tempo, se o nome existe.
+        verify_password(password, str(self._config["password_hash"]))
+        return None
+
+    def check_password(self, username: str, password: str) -> bool:
+        """Compatibilidade: ``True`` quando a conta e a senha conferem."""
+        return self.authenticate(username, password) is not None
+
+    def create_session(self, username: str, role: str | None = None) -> tuple[str, float]:
         """Cria a sessao e devolve ``(token, expires_ts)``."""
         token = secrets.token_urlsafe(32)
         expires = time.time() + float(self._config["session_ttl_s"])
+        resolved = role or self.role_of(username) or ROLE_USER
         with self._lock:
-            self._sessions[token] = {"user": username, "expires_ts": expires}
-        logger.info("sessao admin criada para %s", username)
+            self._sessions[token] = {"user": username, "role": resolved,
+                                     "expires_ts": expires}
+        logger.info("sessao criada para %s (%s)", username, resolved)
         return token, expires
 
-    def validate_session(self, token: str) -> str | None:
-        """Devolve o usuario da sessao valida, ou ``None`` (purgando expiradas)."""
+    def validate_session(self, token: str) -> dict | None:
+        """Sessao valida como ``{"user", "role", "expires_ts"}``, ou ``None``."""
         if not token:
             return None
         now = time.time()
@@ -301,7 +317,35 @@ class AdminState:
             session = self._sessions.get(token)
             if session is None or session["expires_ts"] <= now:
                 return None
-            return str(session["user"])
+            return dict(session)
+
+    def invalidate_user(self, username: str, keep_token: str | None = None) -> int:
+        """Derruba as sessoes de uma conta; devolve quantas caiu.
+
+        Chamado quando a senha muda, o papel muda ou a conta e' removida. Sem
+        isso, um ``user`` promovido continuaria com sessao de ``user`` ate'
+        expirar -- e uma conta removida continuaria navegando.
+
+        ``keep_token`` preserva uma sessao: quando a propria pessoa troca a
+        senha, seria hostil derrubar a aba em que ela acabou de digitar.
+        """
+        name = (username or "").strip()
+        with self._lock:
+            doomed = [k for k, v in self._sessions.items()
+                      if v["user"] == name and k != keep_token]
+            for key in doomed:
+                self._sessions.pop(key, None)
+        if doomed:
+            logger.info("%d sessao(oes) de %s encerrada(s)", len(doomed), name)
+        return len(doomed)
+
+    def invalidate_all(self) -> int:
+        """Derruba todas as sessoes; devolve quantas caiu."""
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+        logger.info("%d sessao(oes) encerrada(s) em massa", count)
+        return count
 
     def delete_session(self, token: str) -> None:
         """Remove a sessao, se existir."""
@@ -315,8 +359,13 @@ class AdminState:
                              hashlib.sha256).hexdigest()
         return f"{payload}:{signature}"
 
-    def resolve_cookie(self, cookie_value: str) -> tuple[str, str] | None:
-        """Valida o cookie e devolve ``(username, token)`` ou ``None``."""
+    def resolve_cookie(self, cookie_value: str) -> tuple[str, str, str] | None:
+        """Valida o cookie e devolve ``(username, role, token)`` ou ``None``.
+
+        O papel e' relido da conta **a cada requisicao**, nao vem do cookie: um
+        administrador rebaixado a morador perde o poder na hora, sem esperar a
+        sessao expirar. Se a conta sumiu, a sessao e' descartada.
+        """
         if not isinstance(cookie_value, str) or not cookie_value:
             return None
         parts = cookie_value.split(":")
@@ -335,8 +384,20 @@ class AdminState:
         if expires_ts <= time.time():
             return None
 
-        username = self.validate_session(token)
-        return None if username is None else (username, token)
+        session = self.validate_session(token)
+        if session is None:
+            return None
+        current_role = self.role_of(session["user"])
+        if current_role is None:
+            self.delete_session(token)
+            return None
+        if current_role != session["role"]:
+            # Papel mudou depois do login: a sessao antiga nao vale mais.
+            self.delete_session(token)
+            logger.info("sessao de %s invalidada: papel mudou de %s para %s",
+                        session["user"], session["role"], current_role)
+            return None
+        return str(session["user"]), current_role, token
 
     def make_csrf_token(self, session_token: str) -> str:
         """Token CSRF ligado a sessao (muda se a sessao for recriada)."""
@@ -486,70 +547,204 @@ class AdminState:
             raise RuntimeError("hub_state nao injetado; rebuild indisponivel")
         return self.hub_state.memory.rebuild_from_jsons()
 
+    # -- contas ------------------------------------------------------------
 
-# ------------------------------- HTML -------------------------------------
+    def accounts(self) -> list[dict]:
+        """Todas as contas, com a raiz primeiro.
 
+        A raiz vem de ``admin.json`` e as demais de ``users.json``. O painel
+        mostra as duas origens numa tabela so'; ``root: True`` marca a que nao
+        pode ser editada por ali.
+        """
+        result = [{"username": self.config_username, "role": ROLE_ADMIN,
+                   "root": True, "created_ts": 0}]
+        for account in self.users.all():
+            if account["username"] == self.config_username:
+                # Colisao impossivel pela validacao de criacao, mas se um
+                # admin.json editado a mao criar uma, a raiz ganha.
+                logger.warning("users.json tem conta %r igual a' raiz; ignorada",
+                               account["username"])
+                continue
+            result.append({"username": account["username"], "role": account["role"],
+                           "root": False, "created_ts": account["created_ts"]})
+        return result
 
-def _page(title: str, body: str, head_extra: str = "") -> str:
-    """Envelopa ``body`` no documento HTML minimo."""
-    return (
-        "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
-        f"<title>{html.escape(title)}</title><style>{_CSS}</style>{head_extra}"
-        f"</head><body>{body}</body></html>"
-    )
+    def create_account(self, username: str, password: str, role: str) -> dict:
+        """Cria uma conta em ``users.json``; ``ValueError`` quando invalida."""
+        name = (username or "").strip()
+        if name == self.config_username:
+            raise ValueError(
+                f"{name!r} e' a conta principal (admin.json); escolha outro nome")
+        error = validate_username(name) or validate_password(password or "")
+        if error:
+            raise ValueError(error)
+        if not role_at_least(role, ROLE_USER) or role not in (ROLE_USER, ROLE_ADMIN):
+            raise ValueError("papel invalido; use 'user' ou 'admin'")
+        self.users.add(name, password, role)
+        return {"username": name, "role": role, "root": False}
 
+    def update_account(self, username: str, password: str | None = None,
+                       role: str | None = None) -> dict:
+        """Troca a senha e/ou o papel de uma conta de ``users.json``.
 
-def _html_login(error: str | None = None) -> str:
-    """Formulario de login; ``error`` aparece em vermelho quando presente."""
-    message = f'<p class="error">{html.escape(error)}</p>' if error else ""
-    body = (
-        "<h1>James-assistant Admin</h1>"
-        f"{message}"
-        '<form method="post" action="/admin/login">'
-        '<label>Usuario<br><input name="username" autocomplete="username" required></label><br>'
-        '<label>Senha<br><input name="password" type="password" '
-        'autocomplete="current-password" required></label><br>'
-        '<button type="submit">Entrar</button></form>'
-    )
-    return _page("Login - James-assistant Admin", body)
+        A conta raiz e' recusada aqui: a senha dela so' muda por
+        ``set_root_password`` (que conhece o formato do ``admin.json``) e o
+        papel dela e' sempre ``admin``.
+        """
+        name = (username or "").strip()
+        if name == self.config_username:
+            raise ValueError("a conta principal nao pode ser alterada por aqui; "
+                             "ela e' gerenciada pelo proprio admin.json")
+        if self.users.get(name) is None:
+            raise ValueError(f"conta {name!r} nao existe")
+        if password is None and role is None:
+            raise ValueError("nada para alterar: envie password ou role")
 
+        if password is not None:
+            self.users.set_password(name, password)
+            self.invalidate_user(name)
+        if role is not None:
+            self.users.set_role(name, role)
+            self.invalidate_user(name)
+        account = self.users.get(name)
+        return {"username": name, "role": account["role"], "root": False}
 
-def _html_dashboard(state: AdminState, username: str, csrf: str) -> str:
-    """Painel autenticado com editores, metricas e manutencao."""
-    models = json.dumps(state.read_models(), ensure_ascii=False, indent=2)
-    priorities = json.dumps(state.read_priorities(), ensure_ascii=False, indent=2)
-    head = (f'<meta name="csrf-token" content="{html.escape(csrf)}">'
-            f"<script>{_JS}</script>")
-    body = (
-        f'<div class="banner">{html.escape(BANNER)}</div>'
-        "<h1>James-assistant Admin</h1>"
-        f"<p>Usuario: <strong>{html.escape(username)}</strong> "
-        '<a href="/admin/logout">Sair</a></p>'
-        "<h2>Models</h2>"
-        f'<textarea id="models-json">{html.escape(models)}</textarea><br>'
-        '<button onclick="saveFile(\'/admin/api/models\', \'models-json\', '
-        '\'models-status\')">Salvar models</button>'
-        '<span id="models-status"></span>'
-        "<h2>Priorities</h2>"
-        f'<textarea id="priorities-json">{html.escape(priorities)}</textarea><br>'
-        '<button onclick="saveFile(\'/admin/api/priorities\', \'priorities-json\', '
-        '\'priorities-status\')">Salvar priorities</button>'
-        '<span id="priorities-status"></span>'
-        "<h2>Metricas</h2><pre id=\"metrics\">carregando...</pre>"
-        "<h2>Manutencao</h2>"
-        '<button onclick="rebuildDb()">Rebuild DB</button>'
-        '<span id="rebuild-status"></span>'
-    )
-    script = """<script>
-(async () => {
-  const box = document.getElementById('metrics');
-  try {
-    const res = await fetch('/admin/api/metrics');
-    box.textContent = JSON.stringify(await res.json(), null, 2);
-  } catch (err) { box.textContent = 'erro: ' + err; }
-})();
-</script>"""
-    return _page("James-assistant Admin", body + script, head)
+    def remove_account(self, username: str) -> None:
+        """Remove uma conta de ``users.json`` e derruba as sessoes dela."""
+        name = (username or "").strip()
+        if name == self.config_username:
+            raise ValueError("a conta principal nao pode ser removida")
+        self.users.remove(name)
+        self.invalidate_user(name)
+
+    def change_own_password(self, username: str, current: str, new: str,
+                            keep_token: str | None = None) -> None:
+        """Troca a senha de quem esta' logado, exigindo a senha atual.
+
+        ``keep_token`` e' a sessao que fez o pedido: ela sobrevive, as outras
+        (outro navegador, celular) caem. Trocar a senha justamente porque
+        alguem entrou na conta nao deve expulsar quem esta' corrigindo.
+        """
+        error = validate_password(new or "")
+        if error:
+            raise ValueError(error)
+        if not self.authenticate(username, current or ""):
+            raise ValueError("a senha atual nao confere")
+        if username == self.config_username:
+            self.set_root_password(new, require_current=False,
+                                   keep_token=keep_token)
+        else:
+            self.users.set_password(username, new)
+            self.invalidate_user(username, keep_token=keep_token)
+        logger.info("senha de %s trocada pelo proprio painel", username)
+
+    def set_root_password(self, new_password: str,
+                          require_current: bool = False,
+                          current: str | None = None,
+                          keep_token: str | None = None) -> None:
+        """Grava a senha da conta raiz em ``admin.json``.
+
+        Reescreve o arquivo preservando todas as outras chaves (inclusive as que
+        este modulo desconhece), porque ``admin.json`` tambem guarda
+        ``listen_host``/``listen_port`` e pode ter anotacoes do instalador.
+        """
+        error = validate_password(new_password or "")
+        if error:
+            raise ValueError(error)
+        if require_current and not verify_password(current or "",
+                                                   str(self._config["password_hash"])):
+            raise ValueError("a senha atual nao confere")
+        from hub.users import make_password_hash
+        payload = dict(self._raw_config)
+        payload["username"] = self.config_username
+        payload["password_hash"] = make_password_hash(new_password)
+        self._write_json(self._config_dir / "admin.json", payload)
+        self._raw_config = payload
+        self._config["password_hash"] = payload["password_hash"]
+        self.invalidate_user(self.config_username, keep_token=keep_token)
+
+    # -- ajustes de rede ---------------------------------------------------
+
+    def settings(self) -> dict:
+        """Endereco de escuta atual (so' o que o painel edita)."""
+        return {"listen_host": self.listen_host, "listen_port": self.listen_port}
+
+    def write_settings(self, listen_host: str, listen_port: int) -> dict:
+        """Grava ``listen_host``/``listen_port`` em ``admin.json``."""
+        host = (listen_host or "").strip()
+        if not _is_local_host(host):
+            raise ValueError(
+                f"endereco {host!r} recusado: use loopback (127.0.0.1), "
+                "todas as interfaces (0.0.0.0) ou um endereco da rede da casa")
+        if isinstance(listen_port, bool) or not isinstance(listen_port, int) \
+                or not 1 <= listen_port <= 65535:
+            raise ValueError("porta invalida: use um numero de 1 a 65535")
+        payload = dict(self._raw_config)
+        payload["listen_host"] = host
+        payload["listen_port"] = listen_port
+        self._write_json(self._config_dir / "admin.json", payload)
+        self._raw_config = payload
+        self._config["listen_host"] = host
+        self._config["listen_port"] = listen_port
+        logger.info("painel configurado para escutar em %s:%d", host, listen_port)
+        return {"listen_host": host, "listen_port": listen_port}
+
+    # -- componentes externos ----------------------------------------------
+
+    def components_status(self) -> list[dict]:
+        """Estado de Kokoro, llama-server e wake word, para o painel."""
+        result = []
+        for status in self.components.all_status():
+            result.append({"id": status.component_id, "name": status.name,
+                           "purpose": status.purpose, "state": status.state,
+                           "state_label": describe_state(status.state),
+                           "detail": status.detail,
+                           "can_install": status.can_install,
+                           "bundle_found": status.bundle_found,
+                           "required_missing": status.required_missing})
+        return result
+
+    def request_component_install(self, component_id: str, username: str) -> dict:
+        """Pede instalacao de um componente; ``KeyError``/``ValueError``."""
+        return self.components.request_install(component_id, username)
+
+    def component_log(self, component_id: str) -> dict:
+        """Log da ultima instalacao de um componente."""
+        return self.components.log(component_id)
+
+    # -- dados do painel ---------------------------------------------------
+
+    def dashboard_data(self, username: str, role: str, csrf: str) -> dict:
+        """Tudo o que a pagina precisa, filtrado pelo papel.
+
+        O que o papel nao pode ver **nao entra no JSON**. Nao e' so' uma questao
+        de nao renderizar: o navegador recebe o JSON inteiro, entao um
+        ``api_key`` incluido "para depois esconder" estaria vazado.
+        """
+        data: dict = {"username": username, "role": role, "csrf": csrf,
+                      "output_types": list(OUTPUT_TYPES)}
+        try:
+            data["devices"] = self.devices.read(
+                include_keys=role_at_least(role, ROLE_ADMIN))["devices"]
+        except ValueError as exc:
+            logger.warning("devices.json ilegivel: %s", exc)
+            data["devices"] = []
+            data["devices_error"] = str(exc)
+        try:
+            data["greetings"] = self.greetings.read()
+        except ValueError as exc:
+            logger.warning("greetings.yaml ilegivel: %s", exc)
+            data["greetings"] = {"categories": [], "preserved": []}
+            data["greetings_error"] = str(exc)
+
+        data["components"] = self.components_status()
+
+        if role_at_least(role, ROLE_ADMIN):
+            data["accounts"] = self.accounts()
+            data["models"] = self.read_models()
+            data["priorities"] = self.read_priorities()
+            data["settings"] = self.settings()
+        return data
 
 
 # ----------------------------- handler ------------------------------------
@@ -586,10 +781,11 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         """Envia HTML UTF-8."""
         self._send_bytes(code, body.encode("utf-8"), "text/html; charset=utf-8")
 
-    def _send_json(self, code: int, data: dict) -> None:
+    def _send_json(self, code: int, data: dict,
+                   extra_headers: dict | None = None) -> None:
         """Envia JSON UTF-8."""
         self._send_bytes(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
-                         "application/json; charset=utf-8")
+                         "application/json; charset=utf-8", extra_headers)
 
     def _send_redirect(self, location: str, headers: dict | None = None) -> None:
         """Envia 302 com ``Location``."""
@@ -647,20 +843,33 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         morsel = cookies.get(SESSION_COOKIE)
         return None if morsel is None else str(morsel.value)
 
-    def _get_session(self) -> tuple[str, str] | None:
-        """Sessao atual como ``(username, token)`` ou ``None``."""
+    def _get_session(self) -> tuple[str, str, str] | None:
+        """Sessao atual como ``(username, role, token)`` ou ``None``."""
         value = self._cookie_value()
         return None if value is None else self.admin_state.resolve_cookie(value)
 
-    def _require_auth(self, need_csrf: bool = False) -> tuple[str, str] | None:
-        """Exige sessao valida (e CSRF, se ``need_csrf``); responde 401/403."""
+    def _require_auth(self, need_csrf: bool = False,
+                      minimum_role: str | None = None) -> tuple[str, str, str] | None:
+        """Exige sessao valida (CSRF e papel); responde 401/403.
+
+        ``minimum_role`` e' a unica barreira de autorizacao do painel: o HTML ja'
+        omite o que o papel nao pode usar, mas o navegador nao e' confiavel, entao
+        cada rota confere de novo. Sem isso, um ``user`` que descobrisse a rota
+        escreveria ``models.json`` com um ``fetch`` a mao.
+        """
         session = self._get_session()
         if session is None:
             self._send_json(401, {"ok": False, "error": "nao autenticado"})
             return None
+        if minimum_role is not None and not role_at_least(session[1], minimum_role):
+            logger.warning("%s (%s) tentou acessar %s que exige %s",
+                           session[0], session[1], self._route(), minimum_role)
+            self._send_json(403, {"ok": False, "error": "sem permissao",
+                                  "detail": "esta acao exige o perfil administrador"})
+            return None
         if need_csrf:
             header = str(self.headers.get("X-CSRF-Token") or "")
-            if not self.admin_state.verify_csrf_token(session[1], header):
+            if not self.admin_state.verify_csrf_token(session[2], header):
                 self._send_json(403, {"ok": False, "error": "CSRF invalido",
                                       "detail": "recarregue a pagina e tente de novo"})
                 return None
@@ -683,12 +892,17 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         route = self._route()
         started = time.monotonic()
         handler = routes.get(route)
+        params: dict[str, str] = {}
         try:
             if handler is None:
-                self._send_json(404, {"ok": False, "error": "rota inexistente",
-                                      "detail": route})
-            else:
-                handler()
+                dynamic = self._match_dynamic(method, route)
+                if dynamic is None:
+                    self._send_json(404, {"ok": False, "error": "rota inexistente",
+                                          "detail": route})
+                    return
+                name, params = dynamic
+                handler = getattr(self, name)
+            handler(**params)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:
@@ -697,6 +911,40 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         finally:
             logger.info("%s %s %.0f ms", method, route,
                         (time.monotonic() - started) * 1000)
+
+    # Rotas com segmento variavel. ":" marca o trecho que casa com qualquer
+    # valor; o valor e' passado como keyword para o handler.
+    _DYNAMIC_ROUTES = (
+        ("PUT", ("admin", "api", "devices", ":device_id"), "_put_device"),
+        ("DELETE", ("admin", "api", "devices", ":device_id"), "_delete_device"),
+        ("POST", ("admin", "api", "devices", ":device_id", "rotate"),
+         "_post_rotate_key"),
+        ("PUT", ("admin", "api", "accounts", ":username"), "_put_account"),
+        ("DELETE", ("admin", "api", "accounts", ":username"), "_delete_account"),
+        ("GET", ("admin", "api", "components", ":component_id", "log"),
+         "_get_component_log"),
+        ("POST", ("admin", "api", "components", ":component_id", "install"),
+         "_post_component_install"),
+    )
+
+    def _match_dynamic(self, method: str, route: str
+                       ) -> tuple[str, dict[str, str]] | None:
+        """Casa ``method``+``route`` contra ``_DYNAMIC_ROUTES``."""
+        parts = [urllib.parse.unquote(part) for part in route.strip("/").split("/")]
+        for route_method, pattern, handler in self._DYNAMIC_ROUTES:
+            if route_method != method or len(pattern) != len(parts):
+                continue
+            params: dict[str, str] = {}
+            for expected, actual in zip(pattern, parts):
+                if expected.startswith(":"):
+                    if not actual or "/" in actual:
+                        break
+                    params[expected[1:]] = actual
+                elif expected != actual:
+                    break
+            else:
+                return handler, params
+        return None
 
     def do_GET(self) -> None:
         """Paginas e APIs de leitura."""
@@ -707,24 +955,36 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/models": self._get_models,
             "/admin/api/priorities": self._get_priorities,
             "/admin/api/metrics": self._get_metrics,
+            "/admin/api/devices": self._get_devices,
+            "/admin/api/greetings": self._get_greetings,
+            "/admin/api/accounts": self._get_accounts,
+            "/admin/api/components": self._get_components,
         })
 
     def do_POST(self) -> None:
-        """Login, logout, rebuild e escrita por POST."""
+        """Login, logout, rebuild e criacoes."""
         self._dispatch("POST", {
             "/admin/login": self._post_login,
             "/admin/logout": self._do_logout,
-            "/admin/api/models": self._put_models,
-            "/admin/api/priorities": self._put_priorities,
             "/admin/api/rebuild": self._post_rebuild,
+            "/admin/api/devices": self._post_device,
+            "/admin/api/accounts": self._post_account,
+            "/admin/api/password": self._post_own_password,
+            "/admin/api/sessions/revoke": self._post_revoke_sessions,
         })
 
     def do_PUT(self) -> None:
-        """Edicao de models/priorities por PUT."""
+        """Edicao de arquivos e de registros."""
         self._dispatch("PUT", {
             "/admin/api/models": self._put_models,
             "/admin/api/priorities": self._put_priorities,
+            "/admin/api/greetings": self._put_greetings,
+            "/admin/api/settings": self._put_settings,
         })
+
+    def do_DELETE(self) -> None:
+        """Remocao de aparelhos e contas."""
+        self._dispatch("DELETE", {})
 
     # -- login/logout ------------------------------------------------------
 
@@ -733,7 +993,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if self._get_session() is not None:
             self._send_redirect("/admin/")
             return
-        self._send_html(200, _html_login())
+        self._send_html(200, html_login())
 
     def _post_login(self) -> None:
         """Valida credenciais, aplica rate limit e abre a sessao."""
@@ -748,18 +1008,18 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if raw is None:
             return
         form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
-        username = (form.get("username") or [""])[0]
+        username = (form.get("username") or [""])[0].strip()
         password = (form.get("password") or [""])[0]
 
-        if not self.admin_state.check_password(username, password):
+        role = self.admin_state.authenticate(username, password)
+        if role is None:
             self.admin_state.note_login_failure(ip)
-            logger.warning("login admin falhou para %r de %s", username, ip)
-            self._send_html(401, _html_login("credenciais invalidas"))
+            logger.warning("login falhou para %r de %s", username, ip)
+            self._send_html(401, html_login("usuario ou senha nao conferem"))
             return
 
         self.admin_state.clear_login_failures(ip)
-        token, expires = self.admin_state.create_session(
-            self.admin_state.config_username)
+        token, expires = self.admin_state.create_session(username, role)
         cookie = self.admin_state.sign_cookie(token, expires)
         ttl = max(int(expires - time.time()), 1)
         self._send_redirect("/admin/", {"Set-Cookie": self._session_cookie(cookie, ttl)})
@@ -768,7 +1028,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         """Encerra a sessao e limpa o cookie (idempotente, sem auth)."""
         session = self._get_session()
         if session is not None:
-            self.admin_state.delete_session(session[1])
+            self.admin_state.delete_session(session[2])
         self._send_redirect("/admin/login",
                             {"Set-Cookie": self._session_cookie("", 0)})
 
@@ -780,79 +1040,369 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if session is None:
             self._send_redirect("/admin/login")
             return
-        username, token = session
+        username, role, token = session
         csrf = self.admin_state.make_csrf_token(token)
-        self._send_html(200, _html_dashboard(self.admin_state, username, csrf))
+        try:
+            data = self.admin_state.dashboard_data(username, role, csrf)
+        except Exception:
+            logger.exception("falha ao montar o painel de %s", username)
+            self._send_html(500, html_login("nao foi possivel carregar o painel; "
+                                            "veja o log do admin"))
+            return
+        self._send_html(200, html_dashboard(data))
 
-    # -- APIs --------------------------------------------------------------
+    # -- leitura -----------------------------------------------------------
 
     def _get_models(self) -> None:
-        """Conteudo atual de ``models.json``."""
-        if self._require_auth() is None:
+        """Conteudo atual de ``models.json`` (so' admin)."""
+        if self._require_auth(minimum_role=ROLE_ADMIN) is None:
             return
         self._send_json(200, self.admin_state.read_models())
 
     def _get_priorities(self) -> None:
-        """Conteudo atual de ``priorities.json``."""
-        if self._require_auth() is None:
+        """Conteudo atual de ``priorities.json`` (so' admin)."""
+        if self._require_auth(minimum_role=ROLE_ADMIN) is None:
             return
         self._send_json(200, self.admin_state.read_priorities())
 
     def _get_metrics(self) -> None:
-        """Metricas read-only do Hub."""
+        """Metricas read-only do Hub (qualquer conta)."""
         if self._require_auth() is None:
             return
         self._send_json(200, self.admin_state.metrics())
 
+    def _get_devices(self) -> None:
+        """Aparelhos; a chave so' sai para o admin."""
+        session = self._require_auth()
+        if session is None:
+            return
+        include_keys = role_at_least(session[1], ROLE_ADMIN)
+        try:
+            self._send_json(200, self.admin_state.devices.read(include_keys=include_keys))
+        except ValueError as exc:
+            self._send_json(500, {"ok": False, "error": "devices.json ilegivel",
+                                  "detail": str(exc)})
+
+    def _get_greetings(self) -> None:
+        """Saudacoes no formato editavel."""
+        if self._require_auth() is None:
+            return
+        try:
+            self._send_json(200, self.admin_state.greetings.read())
+        except ValueError as exc:
+            self._send_json(500, {"ok": False, "error": "greetings.yaml ilegivel",
+                                  "detail": str(exc)})
+
+    def _get_accounts(self) -> None:
+        """Contas do painel (so' admin)."""
+        if self._require_auth(minimum_role=ROLE_ADMIN) is None:
+            return
+        self._send_json(200, {"accounts": self.admin_state.accounts()})
+
+    def _get_components(self) -> None:
+        """Estado dos componentes instalaveis (voz, modelos, wake word)."""
+        if self._require_auth() is None:
+            return
+        self._send_json(200, {"components": self.admin_state.components_status()})
+
+    def _get_component_log(self, component_id: str) -> None:
+        """Log da ultima instalacao de um componente (so' admin)."""
+        if self._require_auth(minimum_role=ROLE_ADMIN) is None:
+            return
+        try:
+            self._send_json(200, self.admin_state.component_log(component_id))
+        except KeyError as exc:
+            self._send_json(404, {"ok": False, "error": str(exc.args[0])})
+
+    # -- escrita de arquivos ----------------------------------------------
+
     def _put_models(self) -> None:
-        """Valida e grava ``models.json``."""
-        session = self._require_auth(need_csrf=True)
+        """Valida e grava ``models.json`` (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
         if session is None:
             return
         payload = self._read_json_body()
         if payload is None:
             return
-
         errors = self.admin_state.validate_models(payload)
         if errors:
             self._send_json(400, {"ok": False, "error": "models.json invalido",
                                   "errors": errors})
             return
-
         try:
             self.admin_state.write_models(payload)
         except OSError as exc:
             self._send_json(500, {"ok": False, "error": "falha ao gravar models.json",
                                   "detail": str(exc)})
             return
-
         logger.info("models.json editado por %s", session[0])
         self._send_json(200, {"ok": True, "restart_required": True})
 
     def _put_priorities(self) -> None:
-        """Valida e grava ``priorities.json``."""
+        """Valida e grava ``priorities.json`` (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        errors = self.admin_state.validate_priorities(payload)
+        if errors:
+            self._send_json(400, {"ok": False, "error": "priorities.json invalido",
+                                  "errors": errors})
+            return
+        try:
+            self.admin_state.write_priorities(payload)
+        except OSError as exc:
+            self._send_json(500, {"ok": False,
+                                  "error": "falha ao gravar priorities.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("priorities.json editado por %s", session[0])
+        self._send_json(200, {"ok": True, "restart_required": True})
+
+    def _put_greetings(self) -> None:
+        """Valida, confere o round-trip e grava ``greetings.yaml``."""
         session = self._require_auth(need_csrf=True)
         if session is None:
             return
         payload = self._read_json_body()
         if payload is None:
             return
-
-        errors = self.admin_state.validate_priorities(payload)
-        if errors:
-            self._send_json(400, {"ok": False, "error": "priorities.json invalido",
-                                  "errors": errors})
-            return
-
         try:
-            self.admin_state.write_priorities(payload)
+            summary = self.admin_state.greetings.write(payload)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "saudacoes invalidas",
+                                  "errors": [str(exc)]})
+            return
         except OSError as exc:
-            self._send_json(500, {"ok": False, "error": "falha ao gravar priorities.json",
+            self._send_json(500, {"ok": False, "error": "falha ao gravar saudacoes",
                                   "detail": str(exc)})
             return
+        logger.info("greetings.yaml editado por %s (%d categorias)",
+                    session[0], summary["categories"])
+        self._send_json(200, {"ok": True, **summary, "restart_required": False})
 
-        logger.info("priorities.json editado por %s", session[0])
-        self._send_json(200, {"ok": True, "restart_required": True})
+    def _put_settings(self) -> None:
+        """Grava ``listen_host``/``listen_port`` (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        try:
+            result = self.admin_state.write_settings(
+                payload.get("listen_host", ""), payload.get("listen_port"))
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar admin.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("endereco do painel alterado por %s: %s:%d", session[0],
+                    result["listen_host"], result["listen_port"])
+        self._send_json(200, {"ok": True, **result, "restart_required": True})
+
+    # -- aparelhos ---------------------------------------------------------
+
+    def _put_device(self, device_id: str) -> None:
+        """Salva um aparelho; o morador edita, mas nao cria nem troca chave."""
+        session = self._require_auth(need_csrf=True)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        try:
+            self.admin_state.devices.update(device_id, payload)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar devices.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("device %s editado por %s", device_id, session[0])
+        self._send_json(200, {"ok": True, "restart_required": False})
+
+    def _post_device(self) -> None:
+        """Cria um aparelho (so' admin); devolve a ``api_key`` uma unica vez."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        try:
+            api_key = self.admin_state.devices.add(
+                str(payload.get("device_id") or ""),
+                str(payload.get("display_name") or ""),
+                str(payload.get("output_type") or ""),
+                str(payload.get("output_target") or ""))
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar devices.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("device %s criado por %s", payload.get("device_id"), session[0])
+        self._send_json(200, {"ok": True, "api_key": api_key})
+
+    def _delete_device(self, device_id: str) -> None:
+        """Remove um aparelho (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        try:
+            self.admin_state.devices.remove(device_id)
+        except ValueError as exc:
+            self._send_json(404, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar devices.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("device %s removido por %s", device_id, session[0])
+        self._send_json(200, {"ok": True})
+
+    def _post_rotate_key(self, device_id: str) -> None:
+        """Troca a ``api_key`` de um aparelho (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        try:
+            api_key = self.admin_state.devices.rotate_key(device_id)
+        except ValueError as exc:
+            self._send_json(404, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar devices.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("api_key de %s trocada por %s", device_id, session[0])
+        self._send_json(200, {"ok": True, "api_key": api_key})
+
+    # -- contas ------------------------------------------------------------
+
+    def _post_account(self) -> None:
+        """Cria uma conta (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        try:
+            created = self.admin_state.create_account(
+                str(payload.get("username") or ""),
+                str(payload.get("password") or ""),
+                str(payload.get("role") or ROLE_USER))
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar users.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("conta %s criada por %s", created["username"], session[0])
+        self._send_json(200, {"ok": True, **created})
+
+    def _put_account(self, username: str) -> None:
+        """Troca senha e/ou papel de uma conta (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        password = payload.get("password")
+        role = payload.get("role")
+        try:
+            updated = self.admin_state.update_account(
+                username,
+                None if password is None else str(password),
+                None if role is None else str(role))
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar users.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("conta %s alterada por %s", username, session[0])
+        self._send_json(200, {"ok": True, **updated})
+
+    def _delete_account(self, username: str) -> None:
+        """Remove uma conta (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        try:
+            self.admin_state.remove_account(username)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar users.json",
+                                  "detail": str(exc)})
+            return
+        logger.info("conta %s removida por %s", username, session[0])
+        self._send_json(200, {"ok": True})
+
+    def _post_own_password(self) -> None:
+        """Troca a propria senha, exigindo a atual."""
+        session = self._require_auth(need_csrf=True)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        try:
+            self.admin_state.change_own_password(
+                session[0], str(payload.get("current") or ""),
+                str(payload.get("password") or ""), keep_token=session[2])
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": "falha ao gravar a senha",
+                                  "detail": str(exc)})
+            return
+        self._send_json(200, {"ok": True})
+
+    def _post_revoke_sessions(self) -> None:
+        """Derruba todas as sessoes do painel (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        count = self.admin_state.invalidate_all()
+        logger.warning("%s encerrou %d sessao(oes) do painel", session[0], count)
+        self._send_json(200, {"ok": True, "revoked": count})
+
+    def _post_component_install(self, component_id: str) -> None:
+        """Pede a instalacao de um componente (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        try:
+            request = self.admin_state.request_component_install(
+                component_id, session[0])
+        except KeyError as exc:
+            self._send_json(404, {"ok": False, "error": str(exc.args[0])})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False,
+                                  "error": "nao foi possivel pedir a instalacao",
+                                  "detail": str(exc)})
+            return
+        logger.info("instalacao de %s pedida por %s", component_id, session[0])
+        self._send_json(202, {"ok": True, **request})
 
     def _post_rebuild(self) -> None:
         """Reconstroi o ``sessions.db`` e responde com as contagens."""

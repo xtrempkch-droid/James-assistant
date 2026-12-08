@@ -74,15 +74,25 @@ def make_hash(password: str) -> str:
     return "%s$%d$%s$%s" % (HASH_ALGORITHM, HASH_ITERATIONS, salt.hex(), digest.hex())
 
 
-def _load_username(path: Path) -> str:
-    """Nome de usuario configurado, ou ``admin`` se o arquivo nao existir."""
+def _load_payload(path: Path) -> dict:
+    """Conteudo atual do ``admin.json`` (``{}`` se ausente ou invalido).
+
+    Ler o arquivo inteiro (e nao so' o usuario) e' essencial: ``admin.json``
+    tambem guarda ``listen_host`` e ``listen_port``. Reescrever o arquivo com
+    apenas ``username``/``password_hash`` jogava o endereco de escuta fora e o
+    painel voltava a escutar so' em 127.0.0.1 -- ou seja, parava de abrir pela
+    rede depois de um reset de senha.
+    """
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except OSError:
-        return "admin"
-    except json.JSONDecodeError:
-        return "admin"
-    username = payload.get("username") if isinstance(payload, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _load_username(path: Path) -> str:
+    """Nome de usuario configurado, ou ``admin`` se o arquivo nao existir."""
+    username = _load_payload(path).get("username")
     return username if isinstance(username, str) and username else "admin"
 
 
@@ -109,11 +119,14 @@ def _update_cred_file(path: Path, username: str, password: str, *,
                       dry_run: bool) -> None:
     """Substitui (ou acrescenta) a linha do admin, preservando as demais."""
     lines: list[str] = []
-    if path.exists():
-        try:
+    # `path.exists()` levanta PermissionError quando o diretorio pai e'
+    # fechado (ex.: rodar como usuario comum e o arquivo estar em /root).
+    # Testar com try/except e' o unico jeito de nao estourar aqui.
+    try:
+        if path.exists():
             lines = [l.rstrip("\n") for l in path.read_text(encoding="utf-8").splitlines()]
-        except OSError as exc:
-            raise ValueError(f"nao consegui ler {path}: {exc}") from None
+    except OSError as exc:
+        raise ValueError(f"nao consegui ler {path}: {exc}") from None
 
     lines = [l for l in lines if not l.startswith("%s " % username)
              and not l.startswith("%s\t" % username)]
@@ -145,14 +158,29 @@ def main(argv: list[str] | None = None) -> int:
     username = _load_username(admin_path)
     password = args.password or _generate_password()
 
-    payload = {"username": username, "password_hash": make_hash(password)}
+    # Parte do conteudo atual para nao perder listen_host/listen_port nem
+    # qualquer chave que o instalador tenha deixado no arquivo.
+    payload = _load_payload(admin_path)
+    payload["username"] = username
+    payload["password_hash"] = make_hash(password)
 
     try:
         _write_json_secure(admin_path, payload, dry_run=args.dry_run)
-        _update_cred_file(cred_path, username, password, dry_run=args.dry_run)
     except ValueError as exc:
         print("erro: %s" % exc, file=sys.stderr)
         return EXIT_CONFIG
+
+    # A senha ja' foi trocada. Falhar em registra-la no arquivo de credenciais
+    # nao pode desfazer isso -- so' vira um aviso, porque a senha esta' impressa
+    # logo abaixo e o operador consegue anotar.
+    try:
+        _update_cred_file(cred_path, username, password, dry_run=args.dry_run)
+        cred_written = True
+    except ValueError as exc:
+        print("aviso: %s" % exc, file=sys.stderr)
+        print("aviso: a senha abaixo NAO foi registrada no arquivo de credenciais",
+              file=sys.stderr)
+        cred_written = False
 
     if args.dry_run:
         print("[dry-run] atualizaria %s e registraria a senha em %s"
@@ -162,7 +190,10 @@ def main(argv: list[str] | None = None) -> int:
     print("senha do admin definida")
     print("  usuario : %s" % username)
     print("  senha   : %s" % password)
-    print("  arquivo : %s (0600)" % cred_path)
+    if cred_written:
+        print("  arquivo : %s (0600)" % cred_path)
+    else:
+        print("  arquivo : (nao gravado -- anote a senha acima)")
     print("")
     print("reinicie o painel para aplicar:")
     print("  sudo rc-service james-admin restart      # Alpine")

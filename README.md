@@ -28,6 +28,13 @@ job diário consolida o dia em resumo + fatos estruturados, e a retenção
 converte raw vencido em tombstones preservando as referências por número de
 linha.
 
+**Painel web com dois níveis de acesso.** `:8090` é onde se ajusta o sistema
+sem terminal. A conta `admin` (a da instalação) mexe em tudo; a conta `morador`
+cuida só dos aparelhos e das saudações. A separação é feita no servidor, não em
+CSS: as rotas de administração respondem `403` para o morador. A aba *Voz e
+componentes* instala o Kokoro com um clique, a partir de um pacote local (nada é
+baixado — o sistema continua 100% offline).
+
 **Isolamento por GPU.** O sistema carrega um modelo por GPU, isolado por
 `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`. Não há offload silencioso: se o
 `.gguf` ocupa mais de 70% da VRAM, o processo recusa iniciar em vez de degradar
@@ -60,6 +67,12 @@ O instalador (fora deste repositório) precisa providenciar:
 | `sherpa-onnx-wake` | `/usr/local/bin/sherpa-onnx-wake` | Detecção de wake word, CPU. |
 | Modelos GGUF | `/models/*.gguf` | Um por modelo declarado em `models.json`. |
 | Schemas | `/usr/share/james-assistant/schemas` | `sessions.sql` + `*.schema.json`. |
+
+Os três binários podem ser instalados depois, pelo painel (**Voz e
+componentes**) ou por `sudo james-install-component --component kokoro`. Nesse
+caso eles vêm de um pacote local em `/opt/james-assistant/packages/<id>/`; o
+sistema nunca baixa nada. Detalhes em
+[`tutorial-usuario.md`](tutorial-usuario.md), seção 9.
 
 `rocm-smi` (AMD) ou `nvidia-smi` (NVIDIA) fazem a detecção de GPU. `blkid` é
 obrigatório para `init_db.py --mount`: sem ele, um device vazio e um device com
@@ -440,6 +453,44 @@ sudo scripts/build-image.sh --base alpine --profile gpu-simples \
 
 `vars.JAMES_MODEL_URL` (e opcionalmente `vars.JAMES_MODEL_SHA256`) continua
 funcionando como override para um `.gguf` que não esteja no manifesto.
+
+## Painel: contas e componentes
+
+| Arquivo | Guarda | Permissão |
+|---|---|---|
+| `/config/admin.json` | conta **raiz** (`admin`): hash da senha, `listen_host`, `listen_port` | `0640 hub:hub` |
+| `/config/users.json` | demais contas (`morador`, e as criadas no painel) | `0640 hub:hub` |
+| `/etc/hub/secret` | chave HMAC do cookie de sessão | `0400 hub:hub` |
+| `/var/lib/hub/components/requests/*.request` | pedidos de instalação feitos pelo painel | `0750 hub:hub` |
+| `/var/lib/hub/components/<id>.json` | resultado da última instalação | `0644` |
+| `/var/lib/hub/components/<id>.log` | log da instalação daquele componente | `0644` |
+
+A conta raiz nunca pode ser removida nem rebaixada pelo painel, e `users.json`
+pode ficar sem nenhum `admin` — sempre existe um caminho de volta.
+
+**Quem instala não é o painel.** `admin.service` roda como `hub` com
+`NoNewPrivileges=yes` e `ProtectSystem=strict`. Ele só grava um arquivo em
+`requests/`; a instalação é executada por uma unit separada e privilegiada:
+
+| Base | Gatilho | Executor |
+|---|---|---|
+| systemd | `james-installer.path` (observa `requests/*.request`) | `james-installer.service` (oneshot, root) |
+| Alpine/openrc | `crond` → `/etc/periodic/1min/james-installer` | o mesmo script, como root |
+
+Em ambas as bases o trabalho é o mesmo `scripts/install_component.py`.
+
+Numa máquina já instalada, quando o repositório ganha uma unit nova, aplique só
+as definições de serviço (não toca em `/config` nem em `/memoria`):
+
+```bash
+sudo /opt/james-assistant/install.sh --services-only
+```
+
+### Testes
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## Regra de Ouro de VRAM
 

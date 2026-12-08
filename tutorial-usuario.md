@@ -418,8 +418,8 @@ O `0 users` é normal: não há ninguém logado no console físico.
 
 ## 9. O painel administrativo (sem terminal)
 
-O painel é a forma de ajustar o sistema **sem digitar comando**: ver o estado
-dos modelos, editar prioridades, reconstruir o índice de busca.
+O painel é a forma de ajustar o sistema **sem digitar comando**: instalar a voz,
+ver o estado dos modelos, ajustar as saudações e os aparelhos da casa.
 
 ### Abrir do seu computador, celular ou tablet
 
@@ -430,15 +430,7 @@ navegador em:
 http://192.168.0.3:8090/admin/
 ```
 
-O endereço é o IP do servidor (o mesmo que você usa para SSH). Entre com:
-
-- **usuário**: `admin`
-- **senha**: a que está em `/root/james-credentials.txt` (linha começando com
-  `admin`). Para ver, no console da máquina ou por SSH:
-
-```bash
-sudo grep admin /root/james-credentials.txt
-```
+O endereço é o IP do servidor (o mesmo que você usa para SSH).
 
 > **Se a página não abrir**, confira na máquina se o painel está de pé:
 >
@@ -457,6 +449,114 @@ sudo grep admin /root/james-credentials.txt
 > Se nada aparecer, o serviço está parado: `sudo rc-service james-admin restart`
 > e veja `sudo tail -20 /var/log/james-admin.log`.
 
+### Duas contas, dois níveis de acesso
+
+A instalação cria **duas** contas. Isso existe para você poder emprestar o
+acesso de casa sem entregar o sistema:
+
+| Conta | Para quem | O que pode fazer |
+|---|---|---|
+| `admin` | você, que instalou | **tudo**: aparelhos, saudações, instalar a voz, modelos, prioridades, contas, endereço do painel |
+| `morador` | quem mora na casa | aparelhos (nome, ligar/desligar, saída de áudio), textos das saudações, a própria senha, ver o estado |
+
+O que o morador **não** vê no painel: a aba *Contas*, a aba *Sistema*, as
+chaves de API dos aparelhos e os editores de modelo. Não é só escondido na
+tela — o servidor recusa a ação mesmo que alguém tente pela força.
+
+As duas senhas são geradas na instalação e ficam em
+`/root/james-credentials.txt`:
+
+```bash
+sudo cat /root/james-credentials.txt
+```
+
+```
+admin        usuario admin / senha ...
+morador      usuario morador / senha ... (no painel: apenas aparelhos e saudacoes)
+```
+
+O usuário do painel **não é** o mesmo do SSH. `hub` é o login do sistema
+operacional; `admin` e `morador` são só do painel.
+
+### Aba por aba
+
+| Aba | Quem vê | O que faz |
+|---|---|---|
+| **Início** | todos | estado do assistente: versão, tempo ligado, conversas, memórias. Botão para reconstruir o índice de busca |
+| **Voz e componentes** | todos veem o estado; só `admin` instala | instalar o Kokoro (a voz) com um clique |
+| **Aparelhos** | todos editam; só `admin` cria, remove e troca chave | nome, ligar/desligar, saudação, modo brincalhão, saída de áudio |
+| **Saudações** | todos | os textos que ele fala quando é chamado |
+| **Minha senha** | todos | trocar a própria senha do painel |
+| **Contas** | só `admin` | criar, remover, trocar o papel e resetar a senha de qualquer conta |
+| **Sistema** | só `admin` | endereço do painel, `models.json`, `priorities.json`, encerrar sessões |
+
+### Instalar a voz (Kokoro) pelo painel
+
+A voz é o que o sistema precisa para **falar**. Na aba **Voz e componentes**:
+
+1. O cartão do *Kokoro-82M* mostra o estado: **não instalado**, **instalando...**,
+   **instalado**, **parado** ou **falhou**.
+2. Se o pacote estiver no servidor, aparece o botão **Instalar agora**. Clique e
+   acompanhe — a página se atualiza sozinha.
+3. Se aparecer *"O pacote ainda não está no servidor"*, copie o pacote
+   primeiro (veja abaixo) e clique em **Verificar de novo**.
+
+A instalação faz tudo: copia o programa, copia os modelos, cria o cache, liga o
+serviço e **gera os áudios das saudações**. Pode levar alguns minutos.
+
+#### Colocar o pacote no servidor
+
+O sistema é 100% offline, então nada é baixado da internet: o pacote precisa
+chegar por pendrive ou por `scp`. A pasta esperada é
+`/opt/james-assistant/packages/kokoro/` e ela precisa conter:
+
+```
+/opt/james-assistant/packages/kokoro/
+├── kokoro-server            ← o programa
+└── models/                  ← os modelos (ou uma pasta "voices/")
+    ├── kokoro-v1.0.onnx
+    └── voices-v1.0.bin
+```
+
+Enviando do seu computador:
+
+```bash
+# do seu computador, na pasta que tem o pacote
+scp -r kokoro hub@192.168.0.3:/tmp/kokoro
+
+# na máquina, como root
+sudo mkdir -p /opt/james-assistant/packages
+sudo mv /tmp/kokoro /opt/james-assistant/packages/kokoro
+sudo chown -R root:hub /opt/james-assistant/packages/kokoro
+sudo chmod -R g+rX /opt/james-assistant/packages/kokoro
+```
+
+Depois volte ao painel e clique em **Verificar de novo**.
+
+#### Se a instalação falhar
+
+Clique em **Ver o que aconteceu**: aparece o log daquela instalação. O mesmo log
+fica em `/var/lib/hub/components/kokoro.log`, e o geral em
+`/var/lib/hub/components/installer.log`.
+
+Também é possível instalar sem o painel, por terminal:
+
+```bash
+sudo james-install-component --component kokoro
+sudo james-install-component --status
+```
+
+> **Em máquina já instalada**, se o painel disser que o pacote está lá mas o
+> botão não instalar, aplique as definições de serviço novas sem reinstalar
+> nada (não toca em configuração nem em dados):
+>
+> ```bash
+> sudo /opt/james-assistant/install.sh --services-only
+> ```
+>
+> Isso escreve os serviços `kokoro` e `wake-word` e liga o gatilho de
+> instalação (`crond` no Alpine, `james-installer.path` no Debian/Ubuntu).
+
 ### É seguro deixar aberto na rede?
 
 Sim, dentro de casa. O painel tem:
@@ -465,7 +565,8 @@ Sim, dentro de casa. O painel tem:
 - cookie de sessão assinado, `HttpOnly` e `SameSite=Strict`;
 - **token CSRF** em toda alteração — um site malicioso aberto no seu navegador
   não consegue alterar nada no painel;
-- limite de tentativas de login por IP.
+- limite de tentativas de login por IP;
+- **dois níveis de acesso** (a seção acima).
 
 O que ele **não** tem é TLS: dentro da sua rede local isso é aceitável (o
 tráfego não sai de casa). Se você quiser acessar de **fora** de casa, use o
@@ -474,17 +575,10 @@ túnel SSH da seção abaixo — não abra a porta no roteador.
 O sistema também recusa um `listen_host` que não seja da rede local: colocar um
 IP público no `admin.json` faz o painel não subir.
 
-### O que dá para fazer no painel
-
-| Aba | O que faz |
-|---|---|
-| **Models** | ver os modelos, o arquivo de cada um, GPU e porta. Editar `models.json` com validação antes de gravar |
-| **Priorities** | editar `priorities.json` (prioridade por modelo e por aparelho) |
-| **Rebuild** | reconstruir o índice de busca de `/memoria` a partir das conversas brutas |
-
-Toda alteração já reinicia o necessário. O painel avisa que mudanças em
-`models.json` só valem depois de reiniciar o Hub — o botão de restart está na
-própria página.
+> O painel **não instala nada sozinho com poder de root**. Ele apenas registra o
+> pedido num arquivo; quem executa a instalação é um serviço do sistema separado
+> (`james-installer`). Assim, um problema no painel não vira acesso root à
+> máquina.
 
 ### Acessar de fora de casa (túnel SSH)
 
@@ -523,12 +617,15 @@ sudo james-reset-admin-password
 ```
 senha do admin definida
   usuario : admin
-  senha   : KwZg1QosawEt_aXt5JBCLYH7
+  senha   : KwZg1QosawEt_aXt5JBCYH7
   arquivo : /root/james-credentials.txt (0600)
 ```
 
 Isso **não** afeta o Hub (`:8080`) nem os aparelhos: só troca o acesso ao
 painel.
+
+Se quem perdeu a senha foi o **morador**, não precisa de terminal: entre como
+`admin`, vá em **Contas**, clique em **Nova senha** na linha dele.
 
 ## 10. Os aparelhos da casa (e as chaves de API)
 
