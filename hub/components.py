@@ -170,8 +170,8 @@ def python_env_problem(need_gpu_runtime: bool = False) -> str | None:
         return ("esta instalacao usa Alpine (musl) e o motor da voz "
                 "(onnxruntime) so' e' publicado compilado para glibc -- nao ha' "
                 "wheel para musl e as de glibc nao carregam no Alpine "
-                "(verificado). Para ter voz, use a imagem Debian ou Ubuntu "
-                "(james-assistant-debian-*.iso / james-assistant-ubuntu-*.iso). "
+                "(verificado). Para ter voz, use a imagem Ubuntu "
+                "(james-assistant-ubuntu-*.iso). "
                 "O resto do sistema -- Hub, painel, memoria -- funciona igual "
                 "no Alpine; so' a fala depende disso.")
     return None

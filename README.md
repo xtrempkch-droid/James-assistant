@@ -4,6 +4,27 @@ Servidor de assistente residencial **100% offline**, híbrido CPU/GPU, com uma
 única porta de entrada (o Hub). Sem cloud, sem telemetria, sem chamada de rede
 externa em runtime.
 
+## Comece por aqui
+
+Duas imagens, dois tutoriais. **Escolha o seu e siga o passo a passo** — os
+comandos diferem entre elas (systemd × openrc, e a voz só existe numa).
+
+| Imagem | Base | Voz | Tutorial |
+|---|---|---|---|
+| **Ubuntu 24.04** | glibc | **sim** | [tutorial-ubuntu.md](tutorial-ubuntu.md) |
+| **Alpine 3.20** | musl | não | [tutorial-alpine.md](tutorial-alpine.md) |
+
+Cada tutorial cobre, do zero: gravar o pendrive, abrir em máquina virtual,
+primeiro boot, login, colocar o modelo `.gguf`, conversar por texto, painel web,
+serviços, componentes e solução de problemas.
+
+> **Quer que ele fale?** Use Ubuntu. O motor da voz (`onnxruntime`) só é
+> publicado compilado para glibc; não há como carregá-lo em Alpine/musl. No
+> Alpine o assistente conversa por texto, painel e API — mas não fala.
+
+O texto das releases está em [`RELEASE.md`](RELEASE.md): o workflow usa o mesmo
+arquivo (`body_path`), então publicar pela tag ou à mão nunca diverge.
+
 ## Status
 
 **v1.0.0** - arquitetura e implementação completas. Falta prover as dependências
@@ -88,13 +109,15 @@ deles prontos, para funcionar **sem internet nenhuma**:
 
 | Pasta | O que traz | Tamanho |
 |---|---|---|
-| `packages/llama/` | `llama-server` estático, roda em glibc **e** musl | 19 MB |
-| `packages/wakeword/` | `sherpa-onnx-keyword-spotter` + onnxruntime | 32 MB |
+| `packages/llama/` | `llama-server` estático (musl), roda em glibc **e** musl | 19 MB |
+| `packages/wakeword/` | sherpa-onnx + onnxruntime musl + modelo | 40 MB |
+| `packages/audio/` | `arecord`, `aplay`, `amixer`, `libasound`, config do ALSA | 1,5 MB |
 
 Os modelos da voz (Kokoro, 354 MB) não cabem no repositório: o painel baixa ou
 recebe pelo navegador. Detalhes e procedência em
-[`packages/README.md`](packages/README.md) e no
-[`tutorial-usuario.md`](tutorial-usuario.md), seção 9.
+[`packages/README.md`](packages/README.md). A instalação da voz está no
+[tutorial-ubuntu.md](tutorial-ubuntu.md#9-a-voz-kokoro--só-funciona-aqui) —
+é a única imagem onde ela roda.
 
 `rocm-smi` (AMD) ou `nvidia-smi` (NVIDIA) fazem a detecção de GPU. `blkid` é
 obrigatório para `init_db.py --mount`: sem ele, um device vazio e um device com
@@ -250,13 +273,18 @@ Se a memória já estiver montada, omita `--mount`; use `--dry-run` para só ver
 
 ### Imagens prontas (GitHub Actions)
 
-`.github/workflows/build-image.yml` gera imagens de pendrive para Debian 12
-(com instalador), Alpine 3.20 e Ubuntu 24.04, já com o James-assistant
-instalado por `install.sh`. Dispare em Actions > build-image > Run workflow.
+`.github/workflows/build-image.yml` gera imagens de pendrive para **Alpine 3.20**
+e **Ubuntu 24.04**, já com o James-assistant instalado por `install.sh`.
+Dispare em Actions > build-image > Run workflow, escolhendo a base.
+
+Duas bases, não três: a Debian foi removida. Ela exigia o `live-build` do
+Debian (o do runner Ubuntu não gera ISO Debian) e produzia uma ISO com
+instalador `d-i` — um terceiro conjunto de comandos e de comportamento para
+manter, sem ganho sobre as outras duas.
 
 #### O que acontece ao dar boot em cada uma
 
-As três **não são iguais**, e a diferença importa para quem não é técnico.
+As duas **não são iguais**, e a diferença importa para quem não é técnico.
 
 Antes da tabela, o ponto que mais confunde: **nenhuma imagem copia a si mesma
 para o HD**. Um `.img` gravado num pendrive é um sistema completo que roda *do
@@ -265,9 +293,8 @@ sistema funciona, mas nada vai para o disco interno da máquina.
 
 | Imagem | Ao ligar | Onde o sistema roda | Grava no HD interno? |
 |---|---|---|---|
-| `james-assistant-alpine-*.img` (4 GB) | inicia sozinha, sem menu | de onde a imagem foi gravada | **não** — só se você gravar a imagem no HD |
-| `james-assistant-ubuntu-*.img` (823 MB) | inicia sozinha, sem menu | de onde a imagem foi gravada (ao vivo) | não |
-| `james-assistant-debian-*.iso` (1,3 GB) | menu por 5 s | de onde a imagem foi gravada (ao vivo) | só pela opção "Start installer" do menu |
+| `james-assistant-ubuntu-*.img` (~847 MB) | inicia sozinha, sem menu | de onde a imagem foi gravada (ao vivo) | não |
+| `james-assistant-alpine-*.img` (~600 MB) | inicia sozinha, sem menu | de onde a imagem foi gravada | **não** — só se você gravar a imagem no HD |
 
 Nenhuma pergunta nada no caminho padrão e nenhuma pede senha de instalação.
 
@@ -351,8 +378,7 @@ sync
 
 1. Grave a imagem no pendrive (comando acima).
 2. Ligue a máquina com o pendrive e escolha boot por USB na BIOS/UEFI.
-3. **Não toque em nada.** No Alpine e no Ubuntu o sistema entra sozinho; no
-   Debian o menu escolhe a primeira opção após 5 segundos.
+3. **Não toque em nada.** O sistema entra sozinho nas duas imagens.
 4. Aguarde. Aparece `login:` no console — isso é normal, o sistema já está
    rodando por trás.
 5. Entre com o usuário `hub` e a senha do arquivo `credentials.txt`, que é
@@ -569,14 +595,18 @@ de 3.10 exige mudanças em todo o `hub/` e está fora do escopo da v1.0.
 
 ## Documentação
 
-Para quem vai **usar** a máquina no dia a dia (entrar nela, ver se está tudo
-funcionando, ler logs, enviar modelo), comece por
-[`tutorial-usuario.md`](tutorial-usuario.md). Ele não presume conhecimento de
-Linux.
+**Usar a máquina no dia a dia** — siga o tutorial do seu sistema (não presume
+conhecimento de Linux):
 
-Para quem vai operar ou desenvolver:
+- [`tutorial-ubuntu.md`](tutorial-ubuntu.md) - **imagem Ubuntu**: systemd,
+  `systemctl`, e a voz (Kokoro) funcionando.
+- [`tutorial-alpine.md`](tutorial-alpine.md) - **imagem Alpine**: openrc,
+  `rc-service`, e a explicação de por que a voz não roda ali.
 
-- [`tutorial.md`](tutorial.md) - uso técnico: API, admin, memória, timers.
+**Operar ou desenvolver** — vale para as duas:
+
+- [`tutorial.md`](tutorial.md) - uso técnico: API, devices, memória, timers.
+- [`RELEASE.md`](RELEASE.md) - texto das releases e como publicar à mão.
 - [`doc/GDS.md`](doc/GDS.md) - especificação completa (perfis, Hub, memória,
   segurança, boot sequencial).
 - [`doc/DECISIONS.md`](doc/DECISIONS.md) - log de decisões que afetam contrato.

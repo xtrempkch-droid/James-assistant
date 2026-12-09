@@ -86,7 +86,7 @@ jobs:
 
   # ---------------------------------------------------------------------
   # Cria a tag e empurra. O push, feito com PAT, dispara build-image.yml
-  # (que constrói as 3 bases e cria a release).
+  # (que constrói as 2 bases e cria a release).
   # ---------------------------------------------------------------------
   tag:
     name: criar tag e disparar build

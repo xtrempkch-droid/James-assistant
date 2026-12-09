@@ -1,7 +1,17 @@
-# Tutorial básico de uso
+# Referência técnica de uso
+
+> **Instalou por uma imagem pronta?** Comece pelo tutorial do seu sistema:
+> [tutorial-ubuntu.md](tutorial-ubuntu.md) ou
+> [tutorial-alpine.md](tutorial-alpine.md). Eles trazem o passo a passo com os
+> comandos **daquele** sistema e não presumem nada.
+>
+> Este arquivo é a referência dos recursos comuns aos dois: cadastro de
+> aparelhos, API, memória, consolidação, retenção e saudações. Quando um comando
+> difere entre systemd e openrc, aparecem os dois, com o sistema indicado.
 
 Este tutorial assume que a instalação do [`README.md`](README.md) terminou:
-`james-hub.target` ativo, `/memoria` montada e os configs em `/config`.
+`james-hub.target` ativo (Ubuntu) ou `rc-status` limpo (Alpine), `/memoria`
+montada e os configs em `/config`.
 Todos os comandos foram executados neste repositório antes de entrar aqui.
 
 ## 0-A. Chegou por um pendrive? Comece aqui
@@ -12,9 +22,8 @@ só estes.
 
 | Imagem | Ao ligar | Precisa escolher algo? |
 |---|---|---|
-| Alpine (`.img`, 4 GB) | inicia sozinho, sistema já no disco | não |
-| Ubuntu (`.img`, 823 MB) | inicia sozinho, roda ao vivo | não |
-| Debian (`.iso`, 1,3 GB) | menu com 5 s de espera | não, se não tocar em nada |
+| Ubuntu (`.img`, ~847 MB) | inicia sozinho, roda ao vivo | não |
+| Alpine (`.img`, ~600 MB) | inicia sozinho, sistema já no disco | não |
 
 1. Ligue a máquina com o pendrive; escolha boot por USB na BIOS/UEFI.
 2. Não toque em nada e espere a tela de `login:`.
@@ -33,10 +42,10 @@ Duas coisas que costumam confundir:
   `503 modelo indisponivel` é a resposta correta do contrato, não uma falha
   de instalação.
 
-Atenção na diferença entre as imagens: **Ubuntu e Debian rodam ao vivo** e
-esquecem tudo ao desligar. O **Alpine** é um disco pronto — mas ele roda de
-onde foi gravado. Se você gravou no pendrive, ele roda do pendrive; o disco
-interno da máquina fica intocado.
+Atenção na diferença entre as imagens: o **Ubuntu roda ao vivo** e esquece
+tudo ao desligar. O **Alpine** é um disco pronto — mas ele roda de onde foi
+gravado. Se você gravou no pendrive, ele roda do pendrive; o disco interno da
+máquina fica intocado.
 
 ### Quero o sistema no HD, não no pendrive
 

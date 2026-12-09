@@ -2,8 +2,8 @@
 # Constroi uma imagem de instalacao em massa (pendrive) do James-assistant.
 #
 # Uso:
-#   scripts/build-image.sh --base debian --profile gpu-simples \
-#       --output out/james-assistant-debian-gpu-simples.img \
+#   scripts/build-image.sh --base ubuntu --profile gpu-simples \
+#       --output out/james-assistant-ubuntu-gpu-simples.img \
 #       [--include-model /caminho/model.gguf]
 #
 # Contrato exigido do install.sh (existe na raiz do repositorio):
@@ -15,11 +15,6 @@
 # ---------------------------------------------------------------------------
 # ESTRATEGIA POR BASE (e por que diferem)
 # ---------------------------------------------------------------------------
-# debian  -> live-build. E' o unico caminho que produz a ISO com o instalador
-#            debian-installer + preseed, ou seja, "instalacao em massa" de
-#            verdade: boot pelo pendrive, d-i particiona o disco e instala.
-#            squashfs+zstd, iso-hybrid (grava em pendrive E abre em VM).
-#
 # ubuntu  -> debootstrap + squashfs + grub-mkrescue. A imagem e' um sistema
 #            live ja' instalado (dd e roda), sem instalador. Motivo: o
 #            instalador do Ubuntu (subiquity) exige a ISO oficial como base e
@@ -42,7 +37,7 @@
 # ---------------------------------------------------------------------------
 # Roda sem root: usa sudo para as operacoes privilegiadas (debootstrap,
 # chroot, mksquashfs sobre arvore de root, losetup). Precisa de ~25 GB livres
-# em WORK_DIR para a base debian/ubuntu com modelo embutido.
+# em WORK_DIR para a base ubuntu com modelo embutido.
 
 # -E (errtrace) e' obrigatorio: sem ele o trap ERR NAO e' herdado por
 # funcoes, e este script e' inteiro funcoes. Sem -E o trap nunca dispara e
@@ -55,12 +50,10 @@ readonly SELF_DIR
 DEFAULT_WORKSPACE="$(cd -- "$SELF_DIR/.." && pwd -P)"
 readonly DEFAULT_WORKSPACE
 
-readonly VALID_BASES="debian alpine ubuntu"
+readonly VALID_BASES="alpine ubuntu"
 readonly VALID_PROFILES="cpu-only gpu-simples multi-gpu gpu-fallback experimental-offload"
 readonly MIN_FREE_GB=25
 
-# Debian/Ubuntu: base do sistema. Alpine: versao do minirootfs.
-readonly DEBIAN_SUITE="bookworm"
 readonly UBUNTU_SUITE="noble"
 readonly ALPINE_BRANCH="v3.20"
 readonly ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
@@ -75,11 +68,6 @@ WORK_DIR=""
 CACHE_DIR=""
 IMAGE_SIZE_MB=""
 DRY_RUN=0
-# auto = decide sozinho (ver build_in_container); yes = forca; no = nunca.
-CONTAINER="auto"
-# Marcador de que ja' estamos dentro do container de build.
-IN_CONTAINER=0
-[ "${JAMES_BUILD_CONTAINER:-0}" = "1" ] && IN_CONTAINER=1
 KEEP_WORK=0
 
 SUDO=""
@@ -107,10 +95,10 @@ fail_build() { err "$*"; exit 3; }
 
 usage() {
     cat <<'USAGE'
-scripts/build-image.sh --base <debian|alpine|ubuntu> [opcoes]
+scripts/build-image.sh --base <alpine|ubuntu> [opcoes]
 
 Obrigatorio:
-  --base <nome>          debian (default do workflow), alpine ou ubuntu
+  --base <nome>          alpine ou ubuntu (default: ubuntu)
 
 Opcoes:
   --profile <nome>       cpu-only | gpu-simples | multi-gpu |
@@ -317,10 +305,6 @@ parse_args() {
                 DRY_RUN=1; shift ;;
             --keep-work)
                 KEEP_WORK=1; shift ;;
-            --container)
-                CONTAINER="${2:-}"; shift 2 ;;
-            --container=*)
-                CONTAINER="${1#*=}"; shift ;;
             -h|--help)
                 usage; exit 0 ;;
             *)
@@ -396,7 +380,6 @@ validate_args() {
 
 tool_install_hint() {
     case "$1" in
-        lb)              echo "live-build (Debian/Ubuntu)" ;;
         debootstrap)     echo "debootstrap" ;;
         mksquashfs)      echo "squashfs-tools" ;;
         xorriso)         echo "xorriso" ;;
@@ -412,173 +395,11 @@ tool_install_hint() {
     esac
 }
 
-# Pacotes que o build Debian precisa DENTRO do container. Ficam aqui, junto da
-# logica, e nao no workflow: mudar a receita do build nao deve exigir editar YAML.
-# cpio/bzip2/file/wget/xz-utils sao apenas *Recommends* do live-build, e o
-# container instala com --no-install-recommends (a imagem final agradece). Sem
-# eles o build para no meio, sempre com a mesma cara:
-#
-#   /usr/lib/live/build/installer_debian-installer: 770: cpio: not found
-#   E: An unexpected failure occurred, exiting...
-#
-# Por isso ficam na lista explicita: o que o build DEPENDE nao pode ser
-# consequencia de uma recomendacao.
-readonly DEBIAN_BUILD_PACKAGES="live-build debootstrap squashfs-tools xorriso \
-mtools dosfstools rsync grub-pc-bin grub-efi-amd64-bin grub-common \
-syslinux syslinux-common extlinux isolinux debian-archive-keyring ca-certificates \
-cpio bzip2 file wget xz-utils apt-utils"
-
-# Fixado por digest de proposito: uma tag `bookworm` muda quando o Debian
-# publica point release, e o live-build de dentro muda junto. Um build que
-# precisa ser reproduzivel nao pode trocar de ferramenta sozinho.
-readonly DEBIAN_BUILD_IMAGE="debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75"
-
-# O `lb` instalado e' comprovadamente o do Debian?
-#
-# Importa porque a imagem gerada e' Debian. O fork do Ubuntu carrega nomes de
-# pacote do Ubuntu no instalador (`linux-generic`) e, no ramo nao-Ubuntu, um
-# kernel que nao existe desde o wheezy (`linux-image-2.6-amd64`). Medido no CI:
-#
-#   E: Unable to locate package linux-generic
-#
-# A resposta e' "sim" so' quando achamos o script do instalador E ele nao cita
-# `linux-generic`. Na duvida (arquivo ausente, layout desconhecido) a resposta
-# e' "nao", e o build vai para o container: la' o resultado e' sempre correto,
-# enquanto o caminho nativo pode estar usando o fork sem avisar.
-live_build_is_debian() {
-    local script found=0
-    # O nome do arquivo mudou entre as versoes: `lb_binary_*` ate' 1:20190311,
-    # `installer_*`/`binary_*` depois. Procurar so' um nome daria "nao e' o
-    # fork" justamente onde ele esta'.
-    for script in /usr/lib/live/build/installer_debian-installer \
-                  /usr/lib/live/build/lb_binary_debian-installer; do
-        [ -f "$script" ] || continue
-        found=1
-        grep -q "linux-generic" "$script" && return 1
-    done
-    [ "$found" -eq 1 ]
-}
-
-# Construir Debian com o live-build do Debian.
-#
-# No runner Ubuntu (e em qualquer host que nao seja Debian) o live-build
-# disponivel e' o fork do Ubuntu, e ele nao produz uma ISO Debian: dois defeitos
-# encontrados em sequencia no CI, ambos vindos dai' -- os espelhos herdados de
-# /etc/live/build.conf e o `linux-generic` do instalador. Dava' para continuar
-# remendando nome por nome, mas cada remendo depende de detalhe interno do fork.
-#
-# A solucao e' usar o live-build certo: o proprio Debian, dentro de
-# `debian:bookworm`. Assim o build deixa de depender da distribuicao da maquina
-# que o executa -- que e' o que o CI deveria ter desde o inicio.
-#
-# Retorno: 0 = o build rodou (e deu certo) no container; 1 = nao se aplica,
-# siga nativo; 2 = --dry-run, so' mostrou o comando. Falha do container sai
-# com `exit`, para nao cair no caminho nativo depois de um build quebrado.
-build_in_container() {
-    case "$CONTAINER" in
-        no) return 1 ;;
-        auto|yes) ;;
-        *) die "--container aceita auto, yes ou no (recebido: '$CONTAINER')" ;;
-    esac
-    [ "$IN_CONTAINER" -eq 0 ] || return 1
-    [ "$BASE" = "debian" ] || return 1
-
-    # Num host Debian de verdade o live-build nativo e' o correto; o container
-    # entra quando o `lb` presente e' o fork do Ubuntu, esta' ausente, ou nao
-    # da' para identificar.
-    if [ "$CONTAINER" = "auto" ] && command -v lb >/dev/null 2>&1 \
-       && live_build_is_debian; then
-        log "live-build do Debian confirmado no host; build nativo"
-        return 1
-    fi
-
-    command -v docker >/dev/null 2>&1 || {
-        if [ "$CONTAINER" = "yes" ] || [ "$DRY_RUN" -eq 0 ]; then
-            err "--base debian precisa do live-build do Debian."
-            err "Esta maquina tem o fork do Ubuntu (ou nenhum), que nao gera"
-            err "uma ISO Debian: ele pede 'linux-generic' do instalador."
-            err "Instale docker, ou rode dentro de um container debian:bookworm."
-            exit 2
-        fi
-        return 1
-    }
-
-    local workspace work out
-    workspace="$(cd "$WORKSPACE" && pwd -P)"
-    work="$WORK_DIR"
-    [ -n "$work" ] || work="$(mktemp -d "${TMPDIR:-/tmp}/james-image.XXXXXX")"
-    mkdir -p "$work"
-    work="$(cd "$work" && pwd -P)"
-
-    # O container escreve em /workspace/out; o host ve' o mesmo diretorio.
-    case "$OUTPUT" in
-        /*) out="$OUTPUT" ;;
-        *)  out="$workspace/$OUTPUT" ;;
-    esac
-    local outdir
-    outdir="$(dirname "$out")"
-    mkdir -p "$outdir"
-
-    local cache="${CACHE_DIR:-$work/cache}"
-    mkdir -p "$cache"
-    cache="$(cd "$cache" && pwd -P)"
-
-    # --privileged e /dev: o live-build usa losetup e bind mounts para montar a
-    # iso-hybrid. Sem isso o estagio binary falha com "Operation not permitted".
-    local docker_args=(
-        --rm --privileged
-        -e "JAMES_BUILD_CONTAINER=1"
-        -v "$workspace:/workspace"
-        -v "$work:/work"
-        -v "$cache:/cache"
-        -v /dev:/dev
-        -w /workspace
-    )
-
-    local inner=(./scripts/build-image.sh
-                 --base debian --profile "$PROFILE"
-                 --workspace /workspace
-                 --work-dir /work
-                 --cache-dir /cache
-                 --container no
-                 --output "/workspace/${out#"$workspace/"}")
-    [ "$DRY_RUN" -eq 1 ] && inner+=(--dry-run)
-    [ "$KEEP_WORK" -eq 1 ] && inner+=(--keep-work)
-
-    log "construindo Debian dentro de $DEBIAN_BUILD_IMAGE"
-    log "  workspace : $workspace"
-    log "  work-dir  : $work"
-    log "  cache     : $cache"
-
-    local quoted_inner
-    quoted_inner=$(printf '%q ' "${inner[@]}")
-    local script="set -euo pipefail
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    $DEBIAN_BUILD_PACKAGES
-exec $quoted_inner"
-
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] docker run %s %s bash -c %q\n' \
-            "${docker_args[*]}" "$DEBIAN_BUILD_IMAGE" "$script"
-        return 2
-    fi
-
-    local rc=0
-    docker run "${docker_args[@]}" "$DEBIAN_BUILD_IMAGE" bash -c "$script" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        err "o build dentro do container falhou (rc=$rc)"
-        exit "$rc"
-    fi
-    return 0
-}
-
 check_tools() {
     local missing=() c
     local common="mksquashfs xorriso losetup rsync"
 
     case "$BASE" in
-        debian)  local need="$common lb debootstrap grub-mkrescue" ;;
         ubuntu)  local need="$common debootstrap grub-mkrescue mkfs.vfat" ;;
         # parted: tabela de particoes do disco cru. extlinux: boot BIOS.
         alpine)  local need="$common curl grub-mkrescue mkfs.vfat mkfs.ext4 extlinux parted dd" ;;
@@ -657,7 +478,7 @@ preflight() {
         # Fallback com sudo quando o caminho existe mas e' root-owned (ex.:
         # /var/tmp/james). O chown devolve o diretorio ao usuario que chamou o
         # script, senao os passos seguintes (rsync sem sudo no stage_repo de
-        # debian/ubuntu) falhariam por permissao.
+        # ubuntu) falhariam por permissao.
         if ! mkdir -p "$WORK_DIR" 2>/dev/null; then
             as_root mkdir -p "$WORK_DIR"
             as_root chown "$(id -u):$(id -g)" "$WORK_DIR" 2>/dev/null || true
@@ -749,13 +570,8 @@ write_credentials() {
         como_ver="systemctl status james-hub.target   /   systemctl status hub.service"
     fi
 
-    if [ "$BASE" = "debian" ]; then
-        como_logar="No instalador (opcao \"Start installer\") voce escolhe a senha do
-usuario hub. Na sessao LIVE a senha e' a desta pagina."
-    else
-        como_logar="A maquina inicia sozinha, sem menu. No console aparece \"login:\":
+    como_logar="A maquina inicia sozinha, sem menu. No console aparece \"login:\":
 digite o usuario e a senha abaixo. Por SSH, use o mesmo par."
-    fi
 
     cat > "$credtmp" <<EOF
 James-assistant - credenciais da imagem
@@ -944,334 +760,6 @@ diagnose_image_disks() {
     } >&2
 }
 
-# ---------------------------------------------------------------------------
-# DEBIAN - live-build com instalador d-i + preseed
-# ---------------------------------------------------------------------------
-
-write_preseed() {
-    local file="$1" password="$2"
-
-    cat > "$file" <<PRESEED
-# Preseed do debian-installer para as imagens em massa do James-assistant.
-# Gerado por scripts/build-image.sh - nao editar a mao.
-
-# --- Localizacao -----------------------------------------------------------
-d-i debian-installer/locale string pt_BR.UTF-8
-d-i keyboard-configuration/xkb-keymap select br
-d-i keyboard-configuration/layoutcode string br
-d-i time/zone string America/Sao_Paulo
-
-# --- Rede ------------------------------------------------------------------
-# DHCP: a imagem roda em redes diferentes e IP fixo nao generaliza.
-d-i netcfg/choose_interface select auto
-d-i netcfg/get_hostname string james
-d-i netcfg/get_domain string local
-
-# --- Espelho ---------------------------------------------------------------
-# Nao usado no modo live (a instalacao vem da propria ISO), mas o d-i exige
-# um valor para nao abortar.
-d-i mirror/country string manual
-d-i mirror/http/hostname string deb.debian.org
-d-i mirror/http/directory string /debian
-d-i mirror/http/proxy string
-
-# --- Relogio ---------------------------------------------------------------
-d-i clock-setup/utc boolean true
-d-i clock-setup/ntp boolean true
-
-# --- Particionamento -------------------------------------------------------
-# Disco inteiro, um esquema simples. Sem LVM: o objetivo e' clonar rapido,
-# nao gerenciar volumes. Quem precisa de LVM edita o preseed.
-d-i partman-auto/method string regular
-d-i partman-auto/choose_recipe select atomic
-d-i partman-auto/disk string /dev/sda
-d-i partman-lvm/device_remove_lvm boolean true
-d-i partman-md/device_remove_md boolean true
-d-i partman/choose_partition select finish
-d-i partman/confirm_write_new_label boolean true
-d-i partman/confirm boolean true
-d-i partman/confirm_nooverwrite boolean true
-
-# --- Contas ----------------------------------------------------------------
-# root sem senha: acesso so' por sudo a partir de hub.
-d-i passwd/root-login boolean false
-d-i passwd/make-user boolean true
-d-i passwd/user-fullname string Hub
-d-i passwd/username string hub
-d-i passwd/user-password password ${password}
-d-i passwd/user-password-again password ${password}
-d-i user-setup/encrypt-home boolean false
-d-i user-setup/allow-password-weak boolean true
-
-# --- Pacotes ---------------------------------------------------------------
-d-i pkgsel/include string openssh-server python3 sqlite3 sudo
-d-i pkgsel/upgrade select none
-d-i pkgsel/update-policy select none
-popularity-contest popularity-contest/participate boolean false
-
-# --- Boot ------------------------------------------------------------------
-d-i grub-installer/only_debian boolean true
-d-i grub-installer/with_other_os boolean true
-d-i grub-installer/bootdev string default
-d-i finish-install/reboot_in_progress note
-
-# --- Pos-instalacao --------------------------------------------------------
-# A copia do repositorio ja' esta no sistema instalado, porque veio em
-# config/includes.chroot. Nada e' baixado da rede: o requisito e' 100% offline.
-#
-# Uma unica linha de proposito: o debconf trata "\" no fim da linha como
-# continuacao e os espacos da indentacao entrariam no valor do campo.
-d-i preseed/late_command string in-target bash -c "cd /opt/james-assistant && bash ./install.sh --non-interactive --profile ${PROFILE}" ; in-target passwd -l root ; in-target bash -c "printf 'hub ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-hub" ; in-target chmod 0440 /etc/sudoers.d/90-hub
-PRESEED
-    chmod 0644 "$file"
-    log "preseed escrito: $file"
-}
-
-build_debian() {
-    local work="$WORK_DIR/debian"
-    local lbdir="$work/live-build"
-    local outdir
-    outdir=$(dirname "$OUTPUT")
-    rootfs_do mkdir -p "$outdir" "$lbdir"
-
-    local password
-    password=$(random_password)
-
-    # config/includes.chroot vai para dentro do squashfs E para o sistema
-    # instalado. E' assim que o install.sh chega ao alvo sem rede.
-    stage_repo "$lbdir/config/includes.chroot/opt/james-assistant"
-    stage_model "$lbdir/config/includes.chroot"
-
-    # O caminho LIVE e o caminho INSTALADOR usam o mesmo rootfs, mas so' o
-    # instalador roda o postinst do preseed. Sem este hook, quem der boot no
-    # "Live system" acha o repositorio em /opt/james-assistant e nada mais:
-    # sem /config, sem /memoria, sem servicos habilitados, sem Hub escutando.
-    #
-    # config/hooks/normal/*.hook.chroot roda dentro do chroot do live-build,
-    # antes de gerar o squashfs. Ordem alfabetica importa: este hook roda
-    # depois de o apt ter instalado os pacotes da lista.
-    if [ "$DRY_RUN" -eq 0 ]; then
-        rootfs_do mkdir -p "$lbdir/config/hooks/normal" "$lbdir/config/package-lists"
-        local hook
-        hook=$(mktemp)
-        cat > "$hook" <<'HOOK'
-#!/bin/sh
-# Gerado por scripts/build-image.sh - roda dentro do chroot do live-build.
-# Instala o James-assistant no sistema LIVE (o preseed cobre o instalado).
-if [ -x /opt/james-assistant/install.sh ]; then
-    cd /opt/james-assistant
-    # `bash`, NAO `sh`: install.sh usa `set -Eeuo pipefail`, e o dash (sh no
-    # Debian) nao conhece `pipefail` -- aborta na linha 30 com "Illegal
-    # option -o pipefail". O erro era engolido pelo hook e a ISO saia sem o
-    # Hub, com o log dizendo apenas "Executing hook".
-    #
-    # Sem `set -e`: uma falha do install.sh nao deve abortar a ISO inteira,
-    # mas o motivo precisa aparecer no log do lb build.
-    bash -x ./install.sh --non-interactive --profile __PROFILE__ \
-        || echo "AVISO: install.sh falhou (rc=$?); a imagem live seguira' sem o Hub" >&2
-    # O drop-in de afinidade foi calculado no host de build. Remover deixa o
-    # james-affinity.service resolver no hardware real do primeiro boot.
-    find /etc/systemd/system -maxdepth 2 -name '10-affinity.conf' -delete 2>/dev/null || true
-    find /etc/systemd/system -maxdepth 1 -type d -name '*.service.d' -empty -delete 2>/dev/null || true
-else
-    echo "install.sh ausente em /opt/james-assistant" >&2
-fi
-HOOK
-        # O perfil vem da invocacao, nao do texto do hook.
-        sed -i "s/__PROFILE__/${PROFILE}/g" "$hook"
-        rootfs_do cp "$hook" "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
-        rootfs_do chmod 0755 "$lbdir/config/hooks/normal/0100-james-install.hook.chroot"
-        rm -f "$hook"
-
-        # install.sh instala python3 pelo apt se faltar, mas o chroot do
-        # live-build pode estar sem rede no momento do hook. Declarar os
-        # pacotes aqui e' o que garante que eles existam.
-        local plist
-        plist=$(mktemp)
-        cat > "$plist" <<'PKGS'
-python3
-sqlite3
-sudo
-PKGS
-        rootfs_do cp "$plist" "$lbdir/config/package-lists/james.list.chroot"
-        rm -f "$plist"
-        log "hook de instalacao do live e lista de pacotes prontos"
-    fi
-
-    rootfs_do mkdir -p "$lbdir/config/preseed"
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] escreveria preseed em %s\n' "$lbdir/config/preseed/preseed.cfg"
-    else
-        local preseed_tmp
-        preseed_tmp=$(mktemp)
-        write_preseed "$preseed_tmp" "$password"
-        # cp/chmod separados do write_preseed: o lbdir pode ser root-owned
-        # (o `lb config` cria como root quando o build roda com sudo).
-        as_root cp "$preseed_tmp" "$lbdir/config/preseed/preseed.cfg"
-        as_root chmod 0644 "$lbdir/config/preseed/preseed.cfg"
-        rm -f "$preseed_tmp"
-    fi
-
-    # Cache entre execucoes: reaproveita os .deb ja' baixados.
-    local lb_cache_args=()
-    if [ -n "$CACHE_DIR" ]; then
-        run mkdir -p "$CACHE_DIR/lb"
-        LB_CACHE_DIR="$CACHE_DIR/lb"
-        export LB_CACHE_DIR
-        lb_cache_args=(--cache true --cache-packages true)
-    fi
-
-    # `lb config` valida cada opcao: uma flag inexistente aborta o build com
-    # mensagem util, mas so' depois de minutos de bootstrap. Por isso as
-    # opcionais sao testadas com --help antes.
-    lb_supports() {
-        lb config --help 2>/dev/null | grep -q -- "$1"
-    }
-
-    # O live-build gera isolinux.cfg com `timeout 0`, que no syslinux significa
-    # ESPERAR PARA SEMPRE por uma tecla. Num pendrive de instalacao em massa
-    # isso trava a maquina no menu ate alguem apertar Enter -- e num servidor
-    # headless nao ha' teclado nem tela.
-    #
-    # Tambem falta o console serial: sem `SERIAL`/`console`, o menu so' existe
-    # na VGA e o operador que acessa por IPMI/serial nao ve' nada.
-    #
-    # config/bootloaders/isolinux/ tem precedencia sobre o que o live-build
-    # gera, entao basta escrever o arquivo antes do lb build.
-    if [ "$DRY_RUN" -eq 0 ]; then
-        rootfs_do mkdir -p "$lbdir/config/bootloaders/isolinux"
-        local isocfg
-        isocfg=$(mktemp)
-        cat > "$isocfg" <<'ISOLINUX'
-# Gerado por scripts/build-image.sh.
-# console 0 + SERIAL: espelha o menu na serial para maquinas sem video.
-serial 0 115200
-console 0
-prompt 0
-# 50 = 5 s. O suficiente para escolher o instalador, curto o bastante para
-# nao travar um servidor headless esperando uma tecla que ninguem vai apertar.
-timeout 50
-default vesamenu.c32
-include menu.cfg
-ISOLINUX
-        rootfs_do cp "$isocfg" "$lbdir/config/bootloaders/isolinux/isolinux.cfg"
-        rm -f "$isocfg"
-        log "isolinux.cfg: timeout 5 s + console serial"
-    fi
-
-    local config_args=(
-        --distribution "$DEBIAN_SUITE"
-        --architecture amd64
-        --binary-image iso-hybrid
-        --debian-installer live
-        --archive-areas "main contrib non-free-firmware"
-        --bootappend-live "boot=live components noswap splash console=tty0 console=ttyS0,115200n8"
-        --apt-indices false
-        --apt-recommends false
-        --memtest none
-    )
-
-    # Espelhos EXPLICITOS. Sem isto o `lb config` herda o que estiver em
-    # /etc/live/build.conf da maquina de build -- e no runner do GitHub, que e'
-    # Ubuntu, esse arquivo aponta para archive.ubuntu.com. O resultado medido no
-    # CI foi:
-    #
-    #   P: Updating config tree for a ubuntu/amd64 system
-    #   E: Failed getting release file
-    #      http://archive.ubuntu.com/ubuntu/dists/bookworm/Release
-    #
-    # Ou seja: procurava o codinome do Debian no espelho do Ubuntu, e nada
-    # nunca era baixado. Um build reproduzivel nao pode depender da config da
-    # maquina que o executa.
-    local debian_mirror="http://deb.debian.org/debian"
-    local debian_security="http://deb.debian.org/debian-security"
-    if lb_supports "--parent-distribution"; then
-        config_args+=(--parent-distribution "$DEBIAN_SUITE")
-    fi
-    local mirror_flag
-    for mirror_flag in mirror-bootstrap mirror-chroot mirror-binary; do
-        lb_supports "--$mirror_flag" && config_args+=("--$mirror_flag" "$debian_mirror")
-    done
-    for mirror_flag in mirror-chroot-security mirror-binary-security; do
-        lb_supports "--$mirror_flag" && config_args+=("--$mirror_flag" "$debian_security")
-    done
-    for mirror_flag in parent-mirror-bootstrap parent-mirror-chroot parent-mirror-binary; do
-        lb_supports "--$mirror_flag" && config_args+=("--$mirror_flag" "$debian_mirror")
-    done
-    # Sem o chaveiro do Debian o debootstrap avisa "Cannot check Release
-    # signature" e segue sem verificar -- aceitavel, mas nao deveria acontecer
-    # num build que vai virar imagem distribuida.
-    lb_supports "--keyring-packages" && \
-        config_args+=(--keyring-packages debian-archive-keyring)
-
-    [ ${#lb_cache_args[@]} -gt 0 ] && config_args+=("${lb_cache_args[@]}")
-    lb_supports "--chroot-filesystem" && config_args+=(--chroot-filesystem squashfs)
-    lb_supports "--chroot-squashfs-compression-type" && \
-        config_args+=(--chroot-squashfs-compression-type zstd)
-
-    log "lb config em $lbdir"
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] (cd %s && lb config' "$lbdir"
-        printf ' %q' "${config_args[@]}"
-        printf ')\n'
-        printf '[dry-run] (cd %s && lb build)\n' "$lbdir"
-    else
-        # `lb config` roda como ROOT: ele reescreve config/* e cria
-        # config/common, config/bootstrap etc. Como usuario comum falha com
-        # "cannot create config/common: Permission denied" depois de todos os
-        # arquivos ja' terem sido preparados -- o que parece um erro de
-        # conteudo, nao de permissao.
-        if [ -n "$SUDO" ]; then
-            ( cd "$lbdir" && sudo lb config "${config_args[@]}" )
-        else
-            ( cd "$lbdir" && lb config "${config_args[@]}" )
-        fi
-        log "lb build (pode levar 20-40 min)"
-        ( cd "$lbdir" && as_root lb build )
-    fi
-
-    finalize_iso "$lbdir" "$outdir" "$password"
-}
-
-# Devolve o caminho da primeira ISO encontrada em ``$1`` (vazio se nenhuma).
-# Roda com sudo quando necessario: a arvore do lbdir pertence a root.
-as_root_list_iso() {
-    local dir="$1"
-    local found=""
-    if [ -n "$SUDO" ]; then
-        found=$(sudo find "$dir" -maxdepth 3 -type f \
-                    \( -name '*.iso' -o -name '*.hybrid.iso' \) 2>/dev/null | head -1)
-    else
-        found=$(find "$dir" -maxdepth 3 -type f \
-                    \( -name '*.iso' -o -name '*.hybrid.iso' \) 2>/dev/null | head -1)
-    fi
-    printf '%s' "$found"
-}
-
-# Escreve o .sha256 ao lado da imagem. Usa temp + as_root porque $outdir
-# pode ser root-owned; um redirecionamento direto falha depois que a imagem
-# ja' esta' pronta, o que e' o pior momento possivel para abortar.
-write_sha256() {
-    local outdir="$1" target="$2"
-    [ "$DRY_RUN" -eq 1 ] && return 0
-    local name tmpsum
-    name=$(basename "$target")
-    tmpsum=$(mktemp)
-    ( cd "$outdir" && sha256sum "$name" ) > "$tmpsum" 2>/dev/null \
-        || { rm -f "$tmpsum"; warn "nao consegui calcular o sha256 de $name"; return 0; }
-    as_root cp "$tmpsum" "$outdir/$name.sha256"
-    rm -f "$tmpsum"
-}
-
-# Instala scripts/growroot.sh + init script do openrc numa imagem Alpine.
-#
-# A imagem distribuida tem 4 GB. Gravada num disco de 120 GB, 116 GB ficam
-# inuteis ate' alguem rodar sfdisk + resize2fs na mao. Numa maquina offline
-# (o caso normal deste projeto) nao da' para instalar essas ferramentas
-# depois, e o operador leigo nao sabe que o problema existe.
-#
-# Roda em `boot`, nao em `sysinit`: em sysinit o / ainda esta' montado
-# somente-leitura em alguns setups, e resize2fs precisa de rw.
 install_growroot_openrc() {
     local rootfs="$1"
     local script="$WORKSPACE/scripts/growroot.sh"
@@ -1319,8 +807,7 @@ INIT
     log "growroot instalado (init do openrc, runlevel boot)"
 }
 
-# Define a senha do usuario hub e libera acesso administrativo numa imagem
-# ALPINE/UBUNTU (no Debian o preseed cuida disso).
+# Define a senha do usuario hub e libera acesso administrativo na imagem.
 #
 # Sem isto o credentials.txt gerado ao lado da imagem MENTE: ele anuncia
 # "Usuario: hub / Senha: X", mas install.sh cria o hub com shell nologin e
@@ -1334,7 +821,7 @@ INIT
 #   - troca o shell nologin por um shell real
 #   - habilita sudo NOPASSWD para hub (o usuario de servico roda os servicos;
 #     o operador usa `sudo -i` para virar root)
-#   - bloqueia login de root por senha, como no Debian (acesso so' via hub)
+#   - bloqueia login de root por senha (acesso so' via hub)
 set_image_accounts() {
     local rootfs="$1" password="$2"
 
@@ -1378,31 +865,22 @@ set_image_accounts() {
     log "conta hub configurada (senha + shell + sudo)"
 }
 
-# Localiza a ISO produzida e move para --output.
-finalize_iso() {
-    local search_dir="$1" outdir="$2" password="$3"
-    local iso=""
 
-    if [ "$DRY_RUN" -eq 0 ]; then
-        # as_root no find: a arvore do lbdir e' root-owned, e um `find` como
-        # usuario comum falha em "Permission denied" nos subdiretorios. Com
-        # `set -e` + pipefail a falha do find (dentro de $(...)) aborta o
-        # script com a mensagem do head, nao a do find -- por isso o erro
-        # aparecia como "falhou na linha N: head -1".
-        iso=$(as_root_list_iso "$search_dir") || iso=""
-        [ -n "$iso" ] || fail_build "nenhuma ISO encontrada em $search_dir"
-
-        log "imagem: $iso ($(du -h "$iso" | cut -f1))"
-        # as_root: a ISO foi gerada por root (lb build) e o destino pode estar
-        # no diretorio de trabalho do usuario; cp de arquivo root-owned e'
-        # legivel, mas o go+rx do diretorio de origem pode nao estar.
-        as_root cp "$iso" "$OUTPUT"
-        write_sha256 "$outdir" "$OUTPUT"
-    fi
-
-    write_credentials "$outdir" "$password"
-    report_success
+# Escreve o .sha256 ao lado da imagem. Usa temp + as_root porque $outdir
+# pode ser root-owned; um redirecionamento direto falha depois que a imagem
+# ja' esta' pronta, o que e' o pior momento possivel para abortar.
+write_sha256() {
+    local outdir="$1" target="$2"
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    local name tmpsum
+    name=$(basename "$target")
+    tmpsum=$(mktemp)
+    ( cd "$outdir" && sha256sum "$name" ) > "$tmpsum" 2>/dev/null \
+        || { rm -f "$tmpsum"; warn "nao consegui calcular o sha256 de $name"; return 0; }
+    as_root cp "$tmpsum" "$outdir/$name.sha256"
+    rm -f "$tmpsum"
 }
+
 
 # ---------------------------------------------------------------------------
 # UBUNTU - debootstrap + squashfs + grub-mkrescue (sistema live pronto)
@@ -1423,8 +901,7 @@ build_ubuntu() {
     if [ -n "$CACHE_DIR" ]; then
         # O debootstrap NAO cria o diretorio de cache: ele aborta com
         # "E: <dir>: No such directory" antes de baixar o primeiro pacote.
-        # O caminho Debian nao tinha o problema porque o live-build cria os
-        # caches dele sozinho; aqui somos nos.
+        # Foi exatamente esse o erro do job ubuntu no CI, em 2m41s.
         run mkdir -p "$CACHE_DIR/debootstrap"
         debootstrap_args+=(--cache-dir="$CACHE_DIR/debootstrap")
     fi
@@ -1445,11 +922,8 @@ build_ubuntu() {
     fi
 
     chroot_exec "$rootfs" "apt-get update -qq"
-    # casper, NAO live-boot: live-boot e live-boot-initramfs-tools sao pacotes
-    # do Debian e nao existem no Ubuntu (o apt falha com "Unable to locate
-    # package live-boot"). O equivalente no Ubuntu e' casper, que tambem
-    # instala os hooks de initramfs. python3-venv foi removido: o Hub e'
-    # Python stdlib puro e nao cria venv.
+    # casper e' o que monta o sistema live no Ubuntu e instala os hooks de
+    # initramfs. python3-venv nao entra: o Hub e' stdlib puro.
     #
     # linux-image-generic e' o kernel: o debootstrap minbase nao traz nenhum,
     # e sem vmlinuz a ISO nao tem o que iniciar (o script aborta logo depois
@@ -1468,7 +942,7 @@ build_ubuntu() {
     # precisa existir primeiro.
     write_live_network "$rootfs"
 
-    # O initramfs precisa dos hooks do live-boot, senao a ISO nao acha o
+    # O initramfs precisa dos hooks do casper, senao a ISO nao acha o
     # squashfs. Rodar DEPOIS do install.sh: ele pode instalar kernel proprio.
     chroot_exec "$rootfs" "update-initramfs -u -k all || true"
 
@@ -1483,7 +957,7 @@ build_ubuntu() {
         kver=$(ls "$rootfs/boot" | sed -n 's/^vmlinuz-\(.*\)$/\1/p' | sort -V | tail -1)
         [ -n "$kver" ] || fail_build "kernel nao encontrado em $rootfs/boot"
         [ -f "$rootfs/boot/initrd.img-$kver" ] \
-            || fail_build "initramfs nao encontrado para $kver (falta live-boot?)"
+            || fail_build "initramfs nao encontrado para $kver (falta casper?)"
         log "kernel $kver"
     fi
 
@@ -1536,7 +1010,7 @@ purge_affinity_dropins() {
     fi
 }
 
-# Configure a rede do sistema LIVE (Debian e Ubuntu).
+# Configure a rede do sistema LIVE.
 #
 # Um rootfs montado com debootstrap nao traz nenhuma configuracao de rede:
 # nem ifupdown, nem netplan, nem NetworkManager. Sem isto a interface nunca
@@ -1602,24 +1076,18 @@ NETWORK
     log "rede do sistema live configurada (systemd-networkd, DHCP)"
 }
 
-# Monta a arvore e chama grub-mkrescue. Usado por Ubuntu (e poderia ser
-# usado por Debian se o instalador nao fosse necessario).
+# Monta a arvore de boot do Ubuntu live e chama grub-mkrescue.
 make_live_iso() {
     local work="$1" rootfs="$2" outdir="$3" password="$4"
     local isodir="$work/isodir"
     local volid
     volid="JAMES_${BASE^^}_$(date -u +%Y%m%d%H%M)"
 
-    # Layout de boot por base. O caminho NAO e' cosmetico: cada hook de
-    # initramfs procura o squashfs num diretorio fixo.
-    #   Debian  (live-boot -> boot=live)   : /live/vmlinuz, /live/initrd.img,
-    #                                        /live/filesystem.squashfs
-    #   Ubuntu  (casper   -> boot=casper)  : /casper/vmlinuz, /casper/initrd,
-    #                                        /casper/filesystem.squashfs
-    # Com o layout errado o boot para em "Unable to find a medium containing
-    # a live file system" e cai no prompt do netboot, sem mencionar squashfs.
-    local livedir="live"
-    [ "$BASE" = "ubuntu" ] && livedir="casper"
+    # O caminho NAO e' cosmetico: o hook de initramfs do casper procura o
+    # squashfs num diretorio fixo, /casper. Com o layout errado o boot para em
+    # "Unable to find a medium containing a live file system" e cai no prompt do
+    # netboot, sem mencionar squashfs.
+    local livedir="casper"
 
     rootfs_do mkdir -p "$isodir/$livedir" "$isodir/boot/grub" "$isodir/.disk"
 
@@ -1636,9 +1104,8 @@ make_live_iso() {
     initrd="$rootfs/boot/initrd.img-$kver"
     [ -f "$initrd" ] || die "initramfs ausente para $kver"
 
-    # O initrd e' initrd.img no Debian e initrd no Ubuntu (nome do arquivo
-    # que o casper espera encontrar).
-    local initrd_name="initrd.img"
+    # O casper procura o arquivo com o nome `initrd`, nao `initrd.img`.
+    local initrd_name="initrd"
     [ "$BASE" = "ubuntu" ] && initrd_name="initrd"
 
     rootfs_do cp "$vmlinuz" "$isodir/$livedir/vmlinuz"
@@ -1651,11 +1118,10 @@ make_live_iso() {
     rootfs_do cp "$isoinfo" "$isodir/.disk/info"
     rm -f "$isoinfo"
 
-    # casper-md5check (Ubuntu) confere os hashes da midia no boot. O caminho
-    # exato importa: a unit roda
+    # casper-md5check confere os hashes da midia no boot. O caminho exato
+    # importa: a unit roda
     #   /usr/lib/casper/casper-md5check /cdrom /cdrom/md5sum.txt
-    # ou seja, espera `md5sum.txt` na RAIZ da ISO. Debian nao usa casper, mas
-    # o arquivo e' inofensivo e a ISO oficial tambem o traz.
+    # ou seja, espera `md5sum.txt` na RAIZ da ISO.
     #
     # Sem ele o servico falha no boot com "Failed to start
     # casper-md5check.service", que aparece como erro no log de uma imagem
@@ -1680,11 +1146,10 @@ make_live_iso() {
     fi
 
     # O parametro de boot tem que casar com o pacote instalado no rootfs:
-    # boot=live e' do live-boot (Debian), boot=casper e' do casper (Ubuntu).
-    # Trocar os dois produz um initramfs que nao acha o squashfs e cai no
-    # shell de emergencia, sem mensagem que aponte a causa.
-    local live_mode="live"
-    [ "$BASE" = "ubuntu" ] && live_mode="casper"
+    # boot=casper e' do casper do Ubuntu. Trocar produz um initramfs que nao
+    # acha o squashfs e cai no shell de emergencia, sem mensagem que aponte a
+    # causa.
+    local live_mode="casper"
 
     local isogrub
     isogrub=$(mktemp)
@@ -1699,8 +1164,8 @@ menuentry "James-assistant (${PROFILE})" {
 }
 
 menuentry "James-assistant - diagnostico" {
-    linux  /live/vmlinuz boot=live components console=ttyS0,115200 systemd.unit=rescue.target
-    initrd /live/initrd.img
+    linux  /${livedir}/vmlinuz boot=${live_mode} components console=ttyS0,115200 systemd.unit=rescue.target
+    initrd /${livedir}/${initrd_name}
 }
 EOF
     rootfs_do cp "$isogrub" "$isodir/boot/grub/grub.cfg"
@@ -1708,7 +1173,6 @@ EOF
     rm -f "$isogrub"
 
     log "grub-mkrescue -> $OUTPUT"
-    # O label do volume e' lido pelo live-boot para achar o squashfs, entao
     # -volid vai para o xorriso (depois de `--`), nao para o grub-mkrescue.
     as_root grub-mkrescue -o "$OUTPUT" "$isodir" -- -volid "$volid"
 
@@ -1817,6 +1281,18 @@ build_alpine() {
     chroot_exec "$rootfs" "rc-update add urandom boot || true"
     chroot_exec "$rootfs" "rc-update add sshd default || true"
     chroot_exec "$rootfs" "rc-update add networking default || true"
+
+    # Getty na serial (ttyS0). O inittab do minirootfs traz a linha do ttyS0
+    # COMENTADA, entao a imagem sobe, o Hub responde na rede, mas nao existe
+    # `login:` em console serial, IPMI ou QEMU -nographic. Verificado nos dois
+    # sentidos: no QEMU com -nographic o boot terminava em "Starting sshd [ok]"
+    # e parava ali, sem prompt.
+    #
+    # Nao e' cosmetico: sem isso o operador de um servidor headless (o caso
+    # normal deste projeto) nao consegue entrar na maquina sem saber o IP dela.
+    # A imagem Ubuntu ja tem serial-getty@ttyS0 pelo systemd.
+    chroot_exec "$rootfs" "sed -i 's|^#ttyS0::|ttyS0::|' /etc/inittab"
+    chroot_exec "$rootfs" "grep -q '^ttyS0::' /etc/inittab || printf 'ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100\n' >> /etc/inittab"
 
     run_install_in_chroot "$rootfs"
     set_image_accounts "$rootfs" "$password"
@@ -2042,9 +1518,14 @@ report_success() {
     printf '   sudo dd if=%s of=/dev/sdX bs=8M status=progress oflag=sync\n' "$OUTPUT"
     echo
     if [ "$BASE" = "alpine" ]; then
-        echo " ATENCAO: Alpine usa musl. os binarios glibc (llama-server,"
-        echo " kokoro-server, sherpa-onnx-wake) dependem do gcompat e podem"
-        echo " falhar. Recompilar para musl e' o caminho definitivo."
+        echo " Alpine usa musl: o llama-server e o detector de palavra-gatilho"
+        echo " do repositorio (packages/) ja' sao builds musl verificados."
+        echo " A VOZ (Kokoro) NAO roda aqui: o onnxruntime so' e' publicado"
+        echo " para glibc. Sem voz, o assistente responde por texto e painel."
+        echo " Para ter voz, use a imagem Ubuntu."
+    else
+        echo " Ubuntu (glibc): o llama-server, o detector e a VOZ (Kokoro)"
+        echo " funcionam. E' a imagem com todos os componentes."
     fi
     echo "============================================================"
 }
@@ -2056,19 +1537,9 @@ report_success() {
 main() {
     parse_args "$@"
     validate_args
-
-    # Antes do preflight: o preflight exige `lb`, e num host sem o live-build do
-    # Debian a resposta certa e' entrar no container, nao reclamar da ausencia.
-    local container_rc=0
-    build_in_container || container_rc=$?
-    case "$container_rc" in
-        0|2) return 0 ;;   # 2 = --dry-run: so' mostrou o comando
-    esac
-
     preflight
 
     case "$BASE" in
-        debian) build_debian ;;
         ubuntu) build_ubuntu ;;
         alpine) build_alpine ;;
     esac

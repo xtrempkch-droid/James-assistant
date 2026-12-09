@@ -48,7 +48,7 @@ Group=hub
 # rate limit por IP.
 #
 # Sem TLS nesta versao: e' rede local, e a senha trafega em texto claro dentro
-# dela. Para expor fora de casa, use o tunel SSH (ver tutorial-usuario.md) ou
+# dela. Para expor fora de casa, use o tunel SSH (ver tutorial do seu sistema) ou
 # um proxy reverso com TLS.
 ExecStart=/usr/bin/python3 -m scripts.run_admin
 

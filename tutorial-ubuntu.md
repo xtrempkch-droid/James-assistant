@@ -1,0 +1,610 @@
+# James-assistant no Ubuntu — tutorial completo
+
+Ubuntu 24.04 LTS, 100% offline depois do boot. Esta é a **imagem completa**: por
+ser glibc, é a única onde a voz (Kokoro) funciona.
+
+> Verificado nesta sessão: a imagem foi construída (847 MB), aberta no QEMU com
+> KVM e subiu com `hub.service`, `admin.service`, `llama-server@0.service` e
+> `wake-word.service` todos em `[ OK ]`, terminando em
+> `Ubuntu 24.04 LTS james-assistant ttyS0` / `james-assistant login:`.
+
+---
+
+## 1. O que você precisa
+
+| Item | Mínimo | Confortável |
+|---|---|---|
+| CPU | 2 núcleos | 6+ (2 dedicados à voz) |
+| RAM | 4 GB | 8 GB |
+| Disco | 20 GB | 60 GB (o `.gguf` de 3B ocupa ~2 GB) |
+| Pendrive | 1 GB | — |
+
+O modelo de linguagem **não vem na imagem**. Você coloca depois, pelo painel ou
+por `scp` (seção 5).
+
+---
+
+## 2. Gravar o pendrive
+
+Atenção: o comando abaixo **apaga o pendrive inteiro**. Confira o `/dev/sdX` com
+`lsblk` antes.
+
+```bash
+# confira o arquivo antes de gravar
+sha256sum -c james-assistant-ubuntu-gpu-simples.img.sha256
+
+# grave (troque /dev/sdX pelo pendrive, ex.: /dev/sdb)
+sudo dd if=james-assistant-ubuntu-gpu-simples.img \
+        of=/dev/sdX bs=8M status=progress oflag=sync
+sync
+```
+
+A imagem Ubuntu é **ISO híbrida**: o mesmo arquivo serve para pendrive e para
+abrir em máquina virtual.
+
+Depois é só dar boot pelo pendrive (F12/F11/F2 no ligar).
+
+---
+
+## 3. Testar em máquina virtual (sem pendrive)
+
+```bash
+qemu-system-x86_64 -enable-kvm -m 4096 -smp 4 \
+  -drive file=james-assistant-ubuntu-gpu-simples.img,format=raw,if=virtio,snapshot=on \
+  -boot d
+```
+
+`snapshot=on` descarta as escritas ao desligar — o arquivo fica intacto e você
+pode testar quantas vezes quiser. **Sem isso, o primeiro boot já altera a
+imagem.**
+
+Sem ambiente gráfico, acrescente `-nographic` (a imagem já vem com
+`console=ttyS0,115200`). Para sair: `Ctrl+A`, depois `X`.
+
+---
+
+## 4. Primeiro boot
+
+A máquina inicia sozinha, sem menu de instalação. É um sistema **live**: roda
+direto do pendrive, sem instalar no disco.
+
+No console aparece:
+
+```
+Ubuntu 24.04 LTS james-assistant ttyS0
+james-assistant login:
+```
+
+### Login
+
+```bash
+Usuario: hub
+Senha:   (está em credentials.txt, ao lado da imagem)
+```
+
+A senha gerada na construção está em `credentials.txt`, no mesmo diretório do
+`.img`.
+
+### Virar root
+
+```bash
+sudo -i
+```
+
+Login de root por senha é desabilitado de propósito (acesso só via `hub`).
+
+### Trocar a senha
+
+```bash
+passwd hub
+```
+
+---
+
+## 5. Colocar o modelo de linguagem (`.gguf`)
+
+Sem isso o assistente responde `503 modelo indisponível`. Não é defeito: é a
+ausência do arquivo.
+
+### Pelo painel (não precisa de internet no servidor)
+
+1. Abra `http://<ip-da-maquina>:8090/admin/` de outro computador da rede
+2. Entre com a conta `admin`
+3. Aba **Modelo** → **Enviar do meu computador**
+4. Escolha o `.gguf` e acompanhe a barra de progresso
+
+O arquivo vai pela rede local — nenhum dos dois lados precisa de internet.
+
+### Por terminal
+
+```bash
+# do seu computador
+scp qwen2.5-3b-instruct-q4_k_m.gguf hub@192.168.0.3:/tmp/
+
+# na máquina
+sudo mv /tmp/qwen2.5-3b-instruct-q4_k_m.gguf /models/
+sudo chown hub:hub /models/qwen2.5-3b-instruct-q4_k_m.gguf
+sudo james-install-component --component model
+```
+
+O nome **precisa** casar com o que `/config/models.json` espera:
+
+```bash
+sudo python3 -c "
+import json
+for m in json.load(open('/config/models.json'))['models']:
+    print(m['name'], '->', m['model_file'])
+"
+```
+
+### Conferir que carregou
+
+```bash
+systemctl status llama-server@0.service
+sudo tail -20 /var/log/llama-0.log        # 'model loaded' aparece aqui
+
+curl -s http://127.0.0.1:8080/v1/health | python3 -m json.tool
+```
+
+No `/v1/health`, `assistente-principal` precisa mostrar `"available": true`.
+Leva ~15 s para carregar 2 GB de um HD mecânico.
+
+---
+
+## 6. Conversar por texto
+
+```bash
+james-chat
+```
+
+```
+James-assistant — conversa com 127.0.0.1:8080
+digite /ajuda para os comandos, /sair para encerrar
+
+você  > Meu gato se chama Mimi.
+É um nome lindo para um gato! ...          [2129 ms | turno 2]
+
+você  > Como se chama meu gato?
+Seu gato se chama Mimi.                    [776 ms | turno 3]
+```
+
+O `james-chat` lê a chave de um aparelho em `/config/devices.json` sozinho.
+
+| Comando | O que faz |
+|---|---|
+| `/novo` | começa conversa nova (o modelo esquece o anterior) |
+| `/memoria` | liga a busca na memória de longo prazo |
+| `/ajuda` | lista os comandos |
+| `/sair` | encerra (Ctrl+D também) |
+
+**De outra máquina da rede:**
+
+```bash
+scp hub@192.168.0.3:/usr/local/bin/james-chat ~/bin/
+chmod +x ~/bin/james-chat
+
+james-chat --host 192.168.0.3                          # HTTP (8080)
+james-chat --host 192.168.0.3 --socket                 # socket TCP (5001)
+james-chat --host 192.168.0.3 --ask "quanto é 7x8?"    # uma pergunta e sai
+```
+
+> **O `--host` é o servidor.** Sem ele, o programa fala com `127.0.0.1`, que só
+> funciona logado na própria máquina.
+
+---
+
+## 7. Os serviços (systemd)
+
+| Serviço | O que é | Porta |
+|---|---|---|
+| `hub.service` | API dos aparelhos | `8080` + `5001` (socket) |
+| `admin.service` | painel web | `8090` |
+| `llama-server@0.service` | o modelo de linguagem | `8081` (só loopback) |
+| `wake-word.service` | detector de palavra-gatilho | — |
+| `kokoro.service` | a voz | `8880` (só loopback) |
+| `james-hub.target` | agrupa tudo | — |
+
+### Ver o estado de todos
+
+```bash
+systemctl status james-hub.target --no-pager
+```
+
+### Um serviço por vez
+
+```bash
+systemctl status hub.service
+systemctl status llama-server@0.service
+```
+
+### Ligar, desligar, reiniciar
+
+```bash
+sudo systemctl restart hub.service
+sudo systemctl restart llama-server@0.service
+```
+
+### O que sobe no boot
+
+```bash
+systemctl is-enabled hub.service admin.service llama-server@0.service
+```
+
+Todos precisam dizer `enabled`. Se algum não estiver:
+
+```bash
+sudo systemctl enable --now llama-server@0.service
+```
+
+### Ver as portas abertas
+
+```bash
+sudo ss -ltnp | grep -E ':(8080|8090|8081|5001) '
+```
+
+Esperado:
+
+```
+0.0.0.0:8080     Hub (aparelhos da rede)
+0.0.0.0:8090     painel
+0.0.0.0:5001     socket TCP
+127.0.0.1:8081   llama-server (só local, por segurança)
+```
+
+### Ler os logs
+
+```bash
+journalctl -u hub.service -n 30 --no-pager
+journalctl -u llama-server@0.service -n 30 --no-pager
+journalctl -u hub.service -f            # acompanhar ao vivo (Ctrl+C sai)
+```
+
+---
+
+## 8. O painel web
+
+Abra de qualquer computador, celular ou tablet da mesma rede:
+
+```
+http://<ip-da-maquina>:8090/admin/
+```
+
+Duas contas, criadas na instalação:
+
+| Conta | Para quem | O que pode |
+|---|---|---|
+| `admin` | você | tudo: aparelhos, saudações, componentes, modelo, contas, sistema |
+| `morador` | quem mora na casa | aparelhos (nome, ligar/desligar), textos das saudações, a própria senha |
+
+O morador **não vê** a aba *Contas* nem as chaves de API, e o servidor recusa a
+ação mesmo que alguém tente pela força.
+
+### Abas
+
+| Aba | O que faz |
+|---|---|
+| **Início** | estado geral, versão, tempo ligado, conversas, memórias |
+| **Voz e componentes** | instalar Kokoro (a voz), `llama-server`, palavra-gatilho, áudio |
+| **Modelo** | enviar o `.gguf` do seu computador ou colar um link |
+| **Aparelhos** | nome, ligar/desligar, saudação, saída de áudio, chave de API |
+| **Saudações** | o que ele fala quando é chamado |
+| **Minha senha** | trocar a própria senha |
+| **Contas** | criar/remover contas, trocar papel, resetar senha |
+| **Sistema** | `models.json`, `priorities.json`, encerrar sessões |
+
+---
+
+## 9. A voz (Kokoro) — só funciona aqui
+
+Esta é a diferença prática em relação à imagem Alpine: **aqui a voz instala**.
+
+Pelo painel: aba **Voz e componentes** → cartão do *Kokoro* → **Instalar agora**.
+O acompanhamento é automático, com barra de progresso.
+
+São 354 MB de modelos (`.onnx` + `.bin`). O programa em si (`kokoro-server`) faz
+parte do repositório e é instalado junto.
+
+Três caminhos, e o painel escolhe sozinho:
+
+| Situação | O que acontece |
+|---|---|
+| O servidor tem internet | baixa da release mais recente, conferindo `sha256` |
+| O servidor **não** tem internet | mostra **Enviar do meu computador** — os arquivos sobem pela rede local |
+| Alguém já copiou os arquivos | reconhece e instala sem baixar nada |
+
+O download é retomável: se cair no meio, clicar de novo continua de onde parou. O
+envio pelo navegador também acumula arquivos em vez de substituí-los, então dá
+para mandar o `.onnx` agora e o `.bin` depois.
+
+A instalação faz tudo: copia o programa e os modelos, liga
+`kokoro.service` e **gera os áudios das saudações**. Pode levar alguns minutos.
+
+Depois, conferir:
+
+```bash
+systemctl status kokoro.service
+curl -s http://127.0.0.1:8880/health
+```
+
+### Por terminal, sem o painel
+
+```bash
+sudo james-install-component --component kokoro
+sudo james-install-component --status
+```
+
+O log fica em `/var/lib/hub/components/kokoro.log`.
+
+---
+
+## 10. Outros componentes
+
+```bash
+sudo james-install-component --status
+```
+
+Saída esperada numa instalação completa:
+
+```
+kokoro     installed  instalado
+llama      installed  instalado
+wakeword   installed  instalado
+audio      installed  instalado
+```
+
+### Instalar
+
+```bash
+sudo james-install-component --component llama
+sudo james-install-component --component wakeword
+sudo james-install-component --component audio
+```
+
+Os pacotes vêm de `/opt/james-assistant/packages/` — **nada é baixado**.
+
+### A palavra-gatilho
+
+O detector fica na CPU e **não acorda a GPU**: ele só escuta.
+
+```bash
+sudo james-install-component --component wakeword
+james-wake-word --check-only
+```
+
+Testar se ele ouve a palavra, sem ficar falando na frente da máquina:
+
+```bash
+arecord -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 3 -t wav /tmp/teste.wav
+james-wake-word --input-wav /tmp/teste.wav
+```
+
+Verificado nesta máquina: **6,62 s de áudio em 0,24 s de CPU** (RTF 0,037,
+~27× tempo real), tudo em CPU.
+
+> **A palavra precisa ser da língua do modelo.** O modelo que acompanha o
+> projeto é o `kws-zipformer-gigaspeech-3.3M`, treinado em **inglês**. Medido:
+> `light up`, `hello world` e `assistant` disparam; **`assistente` em pt-BR não
+> dispara em limiar nenhum**. Para português, copie para `/models/wakeword/` um
+> modelo treinado na língua (encoder/decoder/joiner + `tokens.txt` +
+> `bpe.model`). Nada no código fixa idioma nem palavra.
+
+A palavra vem de `/config/wake_word.yaml`:
+
+```yaml
+word: "assistente"
+model_dir: "/models/wakeword"
+sensitivity: 0.6
+tokens: ""          # opcional: escrever a pronúncia à mão
+```
+
+---
+
+## 11. A API (para aparelhos)
+
+Toda requisição exige `X-API-Key`. Cada chave mapeia para um `device_id` e um
+canal de áudio de volta.
+
+### Portas
+
+| Porta | Transporte | Para quem |
+|---|---|---|
+| `8080` | HTTP | o caminho normal |
+| `5001` | socket TCP (linha JSON) | satélites sem pilha HTTP |
+
+### Abrir a base da URL
+
+```
+http://<ip>:8080/         → índice em JSON com todas as rotas
+http://<ip>:8080/v1       → o mesmo índice
+```
+
+### Perguntar por HTTP
+
+```bash
+curl -s -X POST http://192.168.0.3:8080/v1/ask \
+  -H "X-API-Key: COLE_A_CHAVE" \
+  -H "Content-Type: application/json" \
+  -d '{"input_mode":"text","input_text":"quanto é 2+2?"}'
+```
+
+```json
+{"ok": true, "window_id": "w_...", "turn_num": 1,
+ "response_text": "2+2 igual a 4.", "latency_ms": 971,
+ "model": "assistente-principal"}
+```
+
+### Perguntar pelo socket (porta 5001)
+
+Uma linha JSON de cada vez — para ESP32, `nc`, script de teste:
+
+```bash
+printf '{"api_key":"COLE_A_CHAVE","path":"/v1/health"}\n' | nc 192.168.0.3 5001
+```
+
+Rotas idênticas às do HTTP: `/v1/health`, `/v1/version` e `/v1/models` são
+públicas; `/v1/ask` e `/v1/forget` exigem a chave. Áudio (`/v1/greeting`,
+`/v1/chime`) só existe no HTTP, porque é stream WAV.
+
+### Gerenciar as chaves
+
+```bash
+sudo python3 -c "
+import json
+for d in json.load(open('/config/devices.json'))['devices']:
+    print(d['device_id'], '->', d.get('api_key'))
+"
+```
+
+Ou pelo painel, aba **Aparelhos**.
+
+---
+
+## 12. Consultas na internet (opcional, desligado)
+
+O projeto é 100% offline. Existe uma opção para clima, cotação e verbetes —
+**desligada por padrão**: enquanto você não ligar, nenhuma conexão sai.
+
+```bash
+sudo cp /config/internet.example.yaml /config/internet.yaml
+# edite: descomente enabled: true e default_city
+sudo systemctl restart hub.service
+```
+
+Só o **termo da consulta** sai (a cidade, a moeda, o nome procurado). Nunca
+histórico, aparelho ou `/memoria`. Para desligar: `sudo rm /config/internet.yaml`
+e reinicie.
+
+Estado atual, sem abrir arquivo:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/health | python3 -m json.tool | grep -A 2 internet
+```
+
+---
+
+## 13. Levar a imagem para o HD interno
+
+A imagem é um sistema *live*: roda do pendrive. Para usar o disco interno, existe
+o script de cópia:
+
+```bash
+sudo james-install-to-disk
+```
+
+Ele copia o sistema para o disco escolhido. **Apaga o disco de destino** — leia a
+confirmação antes de aceitar.
+
+---
+
+## 14. Problemas comuns
+
+### O Hub não responde
+
+```bash
+systemctl status hub.service
+journalctl -u hub.service -n 40 --no-pager
+sudo systemctl restart hub.service
+```
+
+### `"available": false` no `/v1/health`
+
+O `llama-server` não está de pé.
+
+```bash
+systemctl status llama-server@0.service
+journalctl -u llama-server@0.service -n 40 --no-pager
+```
+
+Se disser "model file not found", o `.gguf` não está em `/models` ou tem nome
+diferente do que `models.json` espera (seção 5).
+
+### `503 modelo indisponível` no `/v1/ask`
+
+Mesma causa: o modelo não carregou ainda (espera ~15 s) ou falhou.
+
+### CPU affinity inválida no boot
+
+Se aparecer `Failed to set up CPU affinity: Invalid argument` e nenhum serviço
+subir, o perfil pediu mais núcleos do que a máquina tem:
+
+```bash
+sudo python3 -m scripts.apply_affinity --config-dir /config
+sudo systemctl restart james-hub.target
+```
+
+A imagem já remove os drop-ins calculados no host de build, então isso só
+acontece se alguém trocar o perfil para um maior do que o hardware.
+
+### O painel abre mas a página demora 5 s
+
+É o primeiro carregamento tentando consultar o catálogo na internet. Do segundo
+em diante usa o cache (9 ms).
+
+### `arecord: device_list: no soundcards found`
+
+```bash
+sudo james-install-component --component audio
+arecord -l
+```
+
+### `arecord: set_params: Channels count non available`
+
+A placa só aceita 2 canais e você pediu 1. Use `plughw`:
+
+```bash
+arecord -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 3 -t wav /tmp/teste.wav
+```
+
+### A voz instala mas não fala
+
+```bash
+systemctl status kokoro.service
+journalctl -u kokoro.service -n 40 --no-pager
+curl -s http://127.0.0.1:8880/health
+```
+
+Se o serviço está de pé mas o silêncio continua, as saudações podem não ter sido
+geradas:
+
+```bash
+sudo python3 /opt/james-assistant/scripts/prerender_greetings.py \
+     --config /config/greetings.yaml
+```
+
+### Esqueci a senha do painel
+
+```bash
+sudo james-reset-admin-password
+sudo systemctl restart admin.service
+```
+
+---
+
+## 15. Tudo de uma vez (verificação de 15 segundos)
+
+```bash
+echo "--- serviços"; systemctl is-active hub.service admin.service llama-server@0.service wake-word.service
+echo "--- portas";   sudo ss -ltn | grep -E ':(8080|8090|8081|5001) '
+echo "--- health";   curl -s http://127.0.0.1:8080/v1/health
+echo "--- componentes"; sudo james-install-component --status
+```
+
+Se os quatro blocos responderem, o sistema está de pé.
+
+---
+
+## Alpine ou Ubuntu?
+
+| | Ubuntu | Alpine |
+|---|---|---|
+| Voz (Kokoro) | **sim** | não |
+| Conversa por texto | sim | sim |
+| Painel web | sim | sim |
+| API (8080 + 5001) | sim | sim |
+| Palavra-gatilho | sim | sim |
+| `llama-server` | sim | sim (build musl) |
+| Gerenciador de serviços | systemd | openrc |
+| Tamanho da imagem | ~850 MB | ~600 MB |
+
+Se você quer que ele **fale**, use Ubuntu. Se quer o sistema mais enxuto e
+aceita conversar por texto, Alpine serve — e é onde o projeto foi mais testado.

@@ -1,8 +1,8 @@
-# Constroi imagens de instalacao em massa (pendrive) para 3 bases.
+# Constroi imagens de instalacao em massa (pendrive) para as 2 bases.
 #
 # Disparo:
 #   - manual (workflow_dispatch): constroi SO' a base escolhida
-#   - push de tag v*: constroi as 3 bases e anexa na release
+#   - push de tag v*: constroi as 2 bases e anexa na release
 #
 # O trabalho pesado esta em scripts/build-image.sh. Este arquivo apenas
 # escolhe a matriz, instala as dependencias de build no runner e publica
@@ -14,10 +14,10 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: "Base do sistema"
+        description: "Base do sistema (ubuntu = com voz; alpine = sem voz)"
         type: choice
-        options: [debian, alpine, ubuntu]
-        default: debian
+        options: [ubuntu, alpine]
+        default: ubuntu
       profile:
         description: "Perfil de hardware (doc/GDS.md, perfis P0-P4)"
         type: choice
@@ -82,10 +82,10 @@ jobs:
             include_model="$IN_MODEL"
             model_name="${IN_MODEL_NAME:-recommended}"
           else
-            # Tag push: sempre as 3 bases, perfil padrao, sem modelo.
-            # Embutir 2 GB em 3 imagens de release multiplicaria o custo
-            # sem ganho: o Model Manager ja' aceita drop por scp.
-            bases='["debian","alpine","ubuntu"]'
+            # Tag push: as duas bases, perfil padrao, sem modelo.
+            # Embutir 2 GB em cada imagem multiplicaria o custo sem ganho: o
+            # painel ja' aceita upload do .gguf pela rede local.
+            bases='["ubuntu","alpine"]'
             profile="gpu-simples"
             include_model="false"
             model_name="recommended"
@@ -103,7 +103,7 @@ jobs:
           echo "model=$model_name" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------
-  # Um job por base. fail-fast=false: a falha de Alpine nao impede Debian.
+  # Um job por base. fail-fast=false: a falha de Alpine nao impede Ubuntu.
   # ---------------------------------------------------------------------
   build:
     name: ${{ matrix.base }}
@@ -136,25 +136,12 @@ jobs:
           set -euo pipefail
           sudo apt-get -qq update
 
-          # Comuns as 3 bases.
+          # Comuns as 2 bases.
           common="squashfs-tools xorriso mtools dosfstools rsync"
           # Boot: grub-mkrescue (BIOS + EFI) e syslinux (imagem Alpine).
           boot="grub-pc-bin grub-efi-amd64-bin grub-common syslinux syslinux-common extlinux isolinux"
 
           case "$BASE" in
-            debian)
-              # Nada a instalar: o build Debian roda dentro de
-              # `debian:bookworm` (scripts/build-image.sh decide isso), porque o
-              # live-build do runner -- que e' Ubuntu -- nao gera ISO Debian.
-              # Ele pede `linux-generic` do instalador, que nao existe no
-              # Debian, e o ramo nao-Ubuntu dele aponta para um kernel que nao
-              # existe desde o wheezy. O docker ja' vem no runner; conferimos.
-              pkgs=""
-              command -v docker >/dev/null 2>&1 \
-                || { echo "::error::docker ausente; o build Debian precisa dele"; exit 1; }
-              docker info >/dev/null 2>&1 \
-                || { echo "::error::docker sem daemon acessivel"; exit 1; }
-              ;;
             ubuntu)
               # debootstrap do host entende noble; casper/live-boot vem do
               # repositorio do proprio Ubuntu, dentro do chroot.
@@ -347,7 +334,7 @@ jobs:
           compression-level: 0
 
   # ---------------------------------------------------------------------
-  # Release: so' em tag push, e so' se as 3 bases passaram (needs).
+  # Release: so' em tag push, e so' se as 2 bases passaram (needs).
   # ---------------------------------------------------------------------
   release:
     name: publicar release
@@ -375,31 +362,7 @@ jobs:
             dist/*.img
             dist/*.iso
             dist/*.sha256
-          body: |
-            Imagens de instalacao em massa (pendrive), 100% offline apos o boot.
-
-            | Base | Arquivo | libc | Boot |
-            |---|---|---|---|
-            | Debian 12 | `james-assistant-debian-*.img` | glibc | BIOS + UEFI |
-            | Ubuntu 24.04 | `james-assistant-ubuntu-*.img` | glibc | BIOS + UEFI |
-            | Alpine 3.20 | `james-assistant-alpine-*.img` | musl | BIOS + UEFI |
-
-            Gravacao:
-
-            ```bash
-            sudo dd if=james-assistant-debian-gpu-simples.img \
-                    of=/dev/sdX bs=8M status=progress oflag=sync
-            ```
-
-            Debian e Ubuntu sao `iso-hybrid`: o mesmo arquivo serve para
-            pendrive e para abrir em VM. Alpine e' um disco cru com duas
-            particoes (ESP + raiz), tambem gravavel com `dd`.
-
-            **Alpine:** os binarios externos (llama-server, kokoro-server,
-            sherpa-onnx-wake) sao glibc. A imagem instala `gcompat`; se algum
-            deles falhar, ver `scripts/build-image.sh` para o fallback com
-            `sgerrand/alpine-pkg-glibc`. Recompilar para musl e' o caminho
-            definitivo, mas esta fora deste lote.
-
-            A senha gerada para o usuario `hub` esta em `credentials.txt`
-            dentro do artefato. Troque no primeiro boot.
+          # O texto da release vive em RELEASE.md, versionado no repositorio.
+          # Inline aqui ele divergiria na primeira edicao que alguem fizesse
+          # so' no arquivo -- e o arquivo e' o que serve para publicar a mao.
+          body_path: RELEASE.md

@@ -1,0 +1,130 @@
+# Imagens de instalação — James-assistant
+
+Este arquivo é o **texto da release**. O workflow `.github/workflows/build-image.yml`
+usa exatamente este conteúdo (`body_path: RELEASE.md`), então ele serve para dois
+casos:
+
+- **Automático:** ao empurrar uma tag `v*`, as duas imagens são construídas e
+  anexadas à release com este texto.
+- **Manual:** se você publicar a release à mão (`gh release create`), copie o
+  corpo daqui. Os dois caminhos nunca divergem porque a fonte é uma só.
+
+---
+
+## Duas imagens, dois propósitos
+
+| Imagem | Base | libc | Voz (Kokoro) | Palavra-gatilho | Tamanho |
+|---|---|---|---|---|---|
+| `james-assistant-ubuntu-*.img` | Ubuntu 24.04 | glibc | **sim** | sim | ~850 MB |
+| `james-assistant-alpine-*.img` | Alpine 3.20 | musl | **não** | sim | ~600 MB |
+
+Ambas são **100% offline depois do boot**: nenhum pacote é baixado na
+instalação, e o assistente não acessa a internet a menos que você ligue as
+consultas externas opcionais (desligadas por padrão).
+
+### Qual escolher
+
+- **Quer a voz funcionando?** Use **Ubuntu**. O motor da voz (`onnxruntime`) só é
+  publicado compilado para glibc; em Alpine/musl não há como carregá-lo. É a
+  imagem completa.
+- **Quer o menor sistema possível, sem voz?** Use **Alpine**. O Hub, o painel, a
+  memória, o `llama-server` e o detector de palavra-gatilho funcionam — só não
+  fala. Responde por texto (`james-chat`), painel web e API.
+
+Os binários externos no Alpine **são builds musl nossos**, verificados com
+inferência real. Não dependem de `gcompat`.
+
+## Passo a passo
+
+Cada sistema tem seu próprio tutorial. Siga o do arquivo que você baixou:
+
+- **Ubuntu** → [tutorial-ubuntu.md](https://github.com/xtrempkch-droid/James-assistant/blob/main/tutorial-ubuntu.md)
+- **Alpine** → [tutorial-alpine.md](https://github.com/xtrempkch-droid/James-assistant/blob/main/tutorial-alpine.md)
+
+Os dois tutoriais cobrem: gravar o pendrive, abrir em máquina virtual, primeiro
+boot, login, colocar o modelo `.gguf`, conversar por texto, abrir o painel,
+instalar componentes e resolver os problemas mais comuns.
+
+## Gravação
+
+**Atenção:** o comando abaixo apaga o pendrive inteiro. Confira o `/dev/sdX` com
+`lsblk` antes.
+
+```bash
+# Ubuntu (ISO híbrida: serve para pendrive E para abrir em VM)
+sudo dd if=james-assistant-ubuntu-gpu-simples.img \
+        of=/dev/sdX bs=8M status=progress oflag=sync
+sync
+
+# Alpine (disco cru com duas partições: ESP + raiz)
+sudo dd if=james-assistant-alpine-gpu-simples.img \
+        of=/dev/sdX bs=8M status=progress oflag=sync
+sync
+```
+
+Confira a integridade antes de gravar:
+
+```bash
+sha256sum -c james-assistant-ubuntu-gpu-simples.img.sha256
+```
+
+## Abrir em máquina virtual (sem gravar pendrive)
+
+```bash
+qemu-system-x86_64 -enable-kvm -m 4096 -smp 4 \
+  -drive file=james-assistant-ubuntu-gpu-simples.img,format=raw,if=virtio,snapshot=on \
+  -boot d
+```
+
+`snapshot=on` descarta as escritas ao desligar — o arquivo fica intacto e você
+pode testar quantas vezes quiser.
+
+## Depois do primeiro boot
+
+O arquivo `credentials.txt` dentro do artefato traz o usuário e a senha do
+sistema. A máquina inicia sozinha, sem menu de instalação.
+
+```bash
+# login: hub  (senha em credentials.txt)
+sudo -i                      # virar root
+passwd hub                   # trocar a senha
+
+systemctl status james-hub.target          # Ubuntu
+rc-service james-hub status  / rc-status   # Alpine
+
+curl -s http://127.0.0.1:8080/v1/health    # o Hub respondendo
+james-chat                                 # conversar por texto
+```
+
+Painel web, de outro computador da mesma rede:
+`http://<ip-da-maquina>:8090/admin/`
+
+## O modelo de linguagem não vem na imagem
+
+As imagens são publicadas **sem o `.gguf`** para ficarem abaixo de 1 GB. Sem um
+modelo em `/models`, o assistente responde `503 modelo indisponível` — é a
+ausência do arquivo, não defeito.
+
+Duas formas de colocar:
+
+1. **Painel** → aba *Modelo* → enviar do seu computador (funciona sem internet
+   no servidor).
+2. **Terminal:**
+
+   ```bash
+   sudo cp qwen2.5-3b-instruct-q4_k_m.gguf /models/
+   sudo chown hub:hub /models/qwen2.5-3b-instruct-q4_k_m.gguf
+   sudo james-install-component --component model
+   ```
+
+O nome precisa ser o que `/config/models.json` espera:
+`qwen2.5-3b-instruct-q4_k_m.gguf`.
+
+## Versões
+
+| Componente | Versão empacotada |
+|---|---|
+| Hub / painel / memória | 1.0.0 |
+| `llama-server` | build musl estático (verificado com inferência real) |
+| Detector de palavra-gatilho | sherpa-onnx 1.12.15 + onnxruntime 1.28 (musl) |
+| Kokoro | só na imagem Ubuntu (`onnxruntime` de glibc) |
