@@ -1000,6 +1000,40 @@ ISOLINUX
         --apt-recommends false
         --memtest none
     )
+
+    # Espelhos EXPLICITOS. Sem isto o `lb config` herda o que estiver em
+    # /etc/live/build.conf da maquina de build -- e no runner do GitHub, que e'
+    # Ubuntu, esse arquivo aponta para archive.ubuntu.com. O resultado medido no
+    # CI foi:
+    #
+    #   P: Updating config tree for a ubuntu/amd64 system
+    #   E: Failed getting release file
+    #      http://archive.ubuntu.com/ubuntu/dists/bookworm/Release
+    #
+    # Ou seja: procurava o codinome do Debian no espelho do Ubuntu, e nada
+    # nunca era baixado. Um build reproduzivel nao pode depender da config da
+    # maquina que o executa.
+    local debian_mirror="http://deb.debian.org/debian"
+    local debian_security="http://deb.debian.org/debian-security"
+    if lb_supports "--parent-distribution"; then
+        config_args+=(--parent-distribution "$DEBIAN_SUITE")
+    fi
+    local mirror_flag
+    for mirror_flag in mirror-bootstrap mirror-chroot mirror-binary; do
+        lb_supports "--$mirror_flag" && config_args+=("--$mirror_flag" "$debian_mirror")
+    done
+    for mirror_flag in mirror-chroot-security mirror-binary-security; do
+        lb_supports "--$mirror_flag" && config_args+=("--$mirror_flag" "$debian_security")
+    done
+    for mirror_flag in parent-mirror-bootstrap parent-mirror-chroot parent-mirror-binary; do
+        lb_supports "--$mirror_flag" && config_args+=("--$mirror_flag" "$debian_mirror")
+    done
+    # Sem o chaveiro do Debian o debootstrap avisa "Cannot check Release
+    # signature" e segue sem verificar -- aceitavel, mas nao deveria acontecer
+    # num build que vai virar imagem distribuida.
+    lb_supports "--keyring-packages" && \
+        config_args+=(--keyring-packages debian-archive-keyring)
+
     [ ${#lb_cache_args[@]} -gt 0 ] && config_args+=("${lb_cache_args[@]}")
     lb_supports "--chroot-filesystem" && config_args+=(--chroot-filesystem squashfs)
     lb_supports "--chroot-squashfs-compression-type" && \

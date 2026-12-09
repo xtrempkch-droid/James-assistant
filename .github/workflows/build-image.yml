@@ -144,7 +144,10 @@ jobs:
           case "$BASE" in
             debian)
               # live-build + debootstrap geram a ISO com instalador d-i.
-              pkgs="live-build debootstrap $common $boot"
+              # debian-archive-keyring: sem ele o debootstrap avisa "Cannot
+              # check Release signature" e segue SEM verificar o Release. O
+              # chaveiro do host Ubuntu nao tem as chaves do Debian.
+              pkgs="live-build debootstrap debian-archive-keyring $common $boot"
               ;;
             ubuntu)
               # debootstrap do host entende noble; casper/live-boot vem do
