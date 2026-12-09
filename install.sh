@@ -1041,6 +1041,7 @@ enable_openrc() {
 #   growroot.sh                  cresce a raiz no boot (init abaixo)
 #   james-install-to-disk.sh     copia o sistema para o disco interno
 #   james-reset-admin-password   redefine a senha do painel admin
+#   james-chat                   conversa por texto com o assistente
 install_helper_scripts() {
     local src dest
     local pairs="
@@ -1049,6 +1050,7 @@ install_helper_scripts() {
         $OPT_DIR/scripts/reset_admin_password.py:/usr/local/bin/james-reset-admin-password
         $OPT_DIR/scripts/install_component.py:/usr/local/bin/james-install-component
         $OPT_DIR/scripts/sherpa_wake.py:/usr/local/bin/james-wake-word
+        $OPT_DIR/scripts/chat_cli.py:/usr/local/bin/james-chat
     "
     local entry
     for entry in $pairs; do

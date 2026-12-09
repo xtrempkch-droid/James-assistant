@@ -378,7 +378,52 @@ cabe numa linha de texto).
 > ip -4 -o addr show | grep -v " lo "
 > ```
 
-### Fazer uma pergunta de texto
+### Conversar por texto (o jeito fácil)
+
+Existe um programa no servidor que mantém a conversa e lembra o que já foi dito:
+
+```bash
+james-chat
+```
+
+```
+James-assistant — conversa com 127.0.0.1:8080
+digite /ajuda para os comandos, /sair para encerrar
+
+você  > Meu nome é Charles e meu time é o Athletico.
+Olá, Charles! É um prazer conhecer você. Seu time, o Athletico, é muito
+respeitado. Você gosta de jogar futebol?
+        [2392 ms | turno 2 | assistente-principal]
+
+você  > Qual é o meu nome?
+Seu nome é Charles.
+        [520 ms | turno 3 | assistente-principal]
+```
+
+Sem chave para copiar: o `james-chat` lê a de algum aparelho em
+`/config/devices.json`. Comandos dentro da conversa:
+
+| Comando | O que faz |
+|---|---|
+| `/novo` | começa uma conversa nova — o modelo esquece o papo anterior |
+| `/memoria` | liga/desliga a busca na memória de longo prazo |
+| `/sair` | encerra (Ctrl+D também) |
+
+Da sua mesa, apontando para o servidor:
+
+```bash
+james-chat --host 192.168.0.3                          # HTTP (8080)
+james-chat --host 192.168.0.3 --socket                 # socket TCP (5001)
+james-chat --host 192.168.0.3 --ask "quanto é 7x8?"    # uma pergunta e sai
+```
+
+O `--ask` serve para script: imprime só a resposta e devolve código 0.
+
+> **O host é o servidor, não o seu computador.** `--host 192.168.0.3` é a
+> máquina onde o James está instalado. Sem `--host`, ele fala com
+> `127.0.0.1` — só funciona se você estiver logado no próprio servidor.
+
+### Fazer uma pergunta de texto sem o james-chat
 
 Precisa da chave de API do aparelho (seção 10):
 

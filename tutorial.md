@@ -205,6 +205,26 @@ cd /opt/james-assistant && python3 -m scripts.detect_gpu --config-dir /config
 `/v1/health` sem auth retorna `ok`, `uptime_s`, `version` e um objeto
 `models` com `available` e `queue_size` por modelo.
 
+### Conversar por texto
+
+`james-chat` mantém a janela e o histórico, e acha a chave sozinho:
+
+```bash
+james-chat                                   # no servidor (127.0.0.1:8080)
+james-chat --host 192.168.0.3                # de outra máquina da casa
+james-chat --host 192.168.0.3 --socket       # pelo socket TCP (5001)
+james-chat --host 192.168.0.3 --ask "oi"     # uma pergunta e sai (script)
+james-chat --api-key <chave>                 # aparelho específico
+```
+
+`/novo` encerra a janela atual (o Hub abre outra no pedido seguinte), `/memoria`
+liga a busca na memória de longo prazo e `/sair` encerra.
+
+O histórico é montado pelo Hub a partir de `window.turns`, com teto de
+`MAX_HISTORY_TURNS` turnos e metade do contexto do modelo. Antes disso cada
+pergunta ia sozinha ao modelo, então "qual é o meu nome?" não sabia a resposta
+dita um turno antes.
+
 ### Socket TCP (porta 5001)
 
 Para quem não tem cliente HTTP à mão (microcontrolador, `nc`, script de teste),

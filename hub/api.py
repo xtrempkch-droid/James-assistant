@@ -333,9 +333,18 @@ def _validate_ask_body(body: dict) -> dict:
     if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
         raise ValueError("window_ttl_s deve ser numero positivo")
 
+    # "comece uma conversa nova": encerra a janela atual do device antes de
+    # abrir a proxima. Sem isto, quem conversa por texto nao tinha como
+    # recomecar sem esperar o TTL -- todo pedido reaproveita a janela do
+    # device, por desenho.
+    new_window = body.get("new_window", False)
+    if not isinstance(new_window, bool):
+        raise ValueError("new_window deve ser booleano")
+
     return {"input_mode": mode, "model": model, "input_text": text,
             "input_audio_b64": audio, "include_memory": include_memory,
-            "response_mode": response_mode, "window_ttl_s": float(ttl)}
+            "response_mode": response_mode, "window_ttl_s": float(ttl),
+            "new_window": new_window}
 
 
 def _resolve_llm(registry: ModelRegistry, name: str) -> dict:
@@ -354,6 +363,20 @@ def _resolve_llm(registry: ModelRegistry, name: str) -> dict:
     if not _check_health(model):
         raise RuntimeError(f"modelo {model.get('name')!r} indisponivel")
     return model
+
+
+def _close_device_window(state: HubState, device: dict, reason: str) -> None:
+    """Encerra a janela aberta do device, se houver uma.
+
+    Usado pelo ``new_window`` do ``/v1/ask``. Encerrar (em vez de remover) deixa
+    o resumo da janela acontecer pelo caminho normal, igual ao silencio.
+    """
+    device_id = str(device["device_id"])
+    for current in list(getattr(state.windows, "_windows", {}).values()):
+        if current.device_id == device_id and current.state == "ABERTA":
+            state.windows.close(current.window_id, reason)
+            logger.info("janela %s encerrada a pedido (new_window=%s)",
+                        current.window_id, device_id)
 
 
 def _acquire_window(state: HubState, device: dict, model: dict,
@@ -391,9 +414,65 @@ def _enqueue(state: HubState, model: dict, device: dict, request: dict) -> None:
                        model.get("name"), taken.get("request_id"), req_id)
 
 
+# Quantos turnos anteriores entram no prompt. O limite de tokens tambem
+# protege, mas um teto de turnos evita um prompt gigante quando as mensagens sao
+# curtas ("ok", "sim").
+MAX_HISTORY_TURNS = 12
+# Fracao do contexto reservada para o historico. O resto e' do system prompt, da
+# memoria e da resposta que o modelo ainda vai gerar -- estourar o contexto faz
+# o llama.cpp truncar pelo INICIO, jogando fora justamente o system prompt.
+HISTORY_BUDGET_FRACTION = 0.5
+# Mesma estimativa usada em window.py (len // 4). Serve para decidir o corte,
+# nao para medir de verdade.
+def _approx_tokens(text: str) -> int:
+    return len(text or "") // 4
+
+
+def _history_messages(window: "object | None", model: dict, state: HubState
+                      ) -> list:
+    """Turnos anteriores da janela, do mais antigo para o mais recente.
+
+    Sem isto o Hub era **sem memoria de conversa**: cada pergunta era enviada
+    sozinha ao modelo. Medido no servidor real, dois pedidos na mesma janela:
+
+        > "Meu nome e Charles. Guarde isso."
+        < "Claro, Charles. Estou pronto para ajudar."
+        > "Qual e o meu nome?"
+        < "Desculpe, mas nao tenho informacoes sobre seu nome."
+
+    A janela existia (mesmo `window_id`, `turn_num` 2 e 3) e os turnos estavam
+    gravados em `window.turns`; eles simplesmente nunca eram enviados.
+    """
+    turns = list(getattr(window, "turns", None) or [])
+    if not turns:
+        return []
+
+    budget = state.budget_tokens(model)
+    limit = int(budget * HISTORY_BUDGET_FRACTION) if budget > 0 else 0
+
+    recent = turns[-MAX_HISTORY_TURNS:]
+    messages: list[dict] = []
+    used = 0
+    # Do mais recente para o mais antigo, para o corte descartar o comeco da
+    # conversa e nao o que acabou de ser dito.
+    for turn in reversed(recent):
+        cost = _approx_tokens(turn.get("text_in", "")) + \
+            _approx_tokens(turn.get("text_out", ""))
+        if limit and used + cost > limit:
+            logger.debug("historico cortado em %d turno(s) por orcamento", len(messages) // 2)
+            break
+        messages.insert(0, {"role": "assistant",
+                            "content": str(turn.get("text_out", ""))})
+        messages.insert(0, {"role": "user",
+                            "content": str(turn.get("text_in", ""))})
+        used += cost
+    return messages
+
+
 def _build_messages(state: HubState, device: dict, input_text: str,
-                    include_memory: bool) -> list:
-    """Monta as mensagens do chat, opcionalmente com trechos da memoria."""
+                    include_memory: bool, window: "object | None" = None,
+                    model: dict | None = None) -> list:
+    """Monta as mensagens do chat: system, memoria, historico e a pergunta."""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     if include_memory and input_text:
@@ -409,6 +488,7 @@ def _build_messages(state: HubState, device: dict, input_text: str,
             messages.append({"role": "system",
                              "content": f"Contexto da memoria:\n{snippets}"})
 
+    messages.extend(_history_messages(window, model or {}, state))
     messages.append({"role": "user", "content": input_text})
     return messages
 
@@ -447,6 +527,9 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         if not input_text.strip():
             raise RuntimeError("STT nao produziu texto")
 
+    if fields["new_window"]:
+        _close_device_window(state, device, "goodbye")
+
     window = _acquire_window(state, device, model, fields["window_ttl_s"])
 
     request_id = uuid.uuid4().hex
@@ -457,7 +540,8 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         "priority": device.get("priority", DEFAULT_PRIORITY),
     })
 
-    messages = _build_messages(state, device, input_text, fields["include_memory"])
+    messages = _build_messages(state, device, input_text,
+                               fields["include_memory"], window, model)
     response_text = _call_llm(model, messages)
 
     turn_num = len(window.turns) + 1

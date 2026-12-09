@@ -1126,5 +1126,144 @@ class ForgetBodyTests(unittest.TestCase):
             _handle_forget_impl(state, {"device_id": "sala"})
 
 
+# --------------------- historico de conversa no prompt ---------------------
+
+
+class ConversationHistoryTests(unittest.TestCase):
+    """O prompt precisa levar os turnos anteriores da janela.
+
+    Medido no servidor real: "Meu nome e Charles" e depois "Qual e o meu nome?"
+    na MESMA janela devolvia "nao tenho informacoes sobre seu nome". Os turnos
+    estavam gravados em window.turns e nunca eram enviados ao modelo.
+    """
+
+    def _state(self, budget: int = 0):
+        class _State:
+            def budget_tokens(self, _model):
+                return budget
+
+        return _State()
+
+    def _window(self, turns: int):
+        class _Window:
+            pass
+
+        window = _Window()
+        window.turns = [{"text_in": f"pergunta {i}", "text_out": f"resposta {i}"}
+                        for i in range(1, turns + 1)]
+        return window
+
+    def test_previous_turns_are_sent(self) -> None:
+        from hub.api import _build_messages
+        device = {"device_id": "teste"}
+        window = self._window(2)
+        messages = _build_messages(self._state(), device, "e agora?", False,
+                                   window, {})
+        roles = [m["role"] for m in messages]
+        self.assertEqual(roles, ["system", "user", "assistant", "user",
+                                 "assistant", "user"])
+        self.assertEqual(messages[-1]["content"], "e agora?")
+        self.assertEqual(messages[1]["content"], "pergunta 1")
+        self.assertEqual(messages[-2]["content"], "resposta 2")
+
+    def test_empty_window_sends_only_the_question(self) -> None:
+        from hub.api import _build_messages
+        messages = _build_messages(self._state(), {"device_id": "t"}, "oi",
+                                   False, self._window(0), {})
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+
+    def test_no_window_keeps_the_old_behaviour(self) -> None:
+        from hub.api import _build_messages
+        messages = _build_messages(self._state(), {"device_id": "t"}, "oi", False)
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+
+    def test_history_is_capped_by_turns(self) -> None:
+        from hub.api import MAX_HISTORY_TURNS, _build_messages
+        messages = _build_messages(self._state(), {"device_id": "t"}, "oi",
+                                   False, self._window(MAX_HISTORY_TURNS + 5), {})
+        # system + 2 mensagens por turno + a pergunta atual
+        self.assertEqual(len(messages), 1 + MAX_HISTORY_TURNS * 2 + 1)
+
+    def test_history_drops_the_oldest_when_the_budget_is_small(self) -> None:
+        """O corte tem que descartar o comeco, nao o que acabou de ser dito."""
+        from hub.api import _build_messages
+        # budget 24 -> limite de historico = 12 tokens; cada turno custa ~4
+        messages = _build_messages(self._state(budget=24),
+                                   {"device_id": "t"}, "e agora?", False,
+                                   self._window(5), {})
+        self.assertEqual(messages[-1]["content"], "e agora?")
+        self.assertLess(len(messages), 1 + 5 * 2 + 1)
+        # O turno mais antigo saiu; o mais recente (turno 5) continua.
+        contents = " ".join(m["content"] for m in messages)
+        self.assertIn("pergunta 5", contents)
+        self.assertNotIn("pergunta 1", contents)
+
+
+# ----------------------------- cliente de chat ----------------------------
+
+
+class ChatCliTests(unittest.TestCase):
+    """`james-chat` e' o caminho de quem so' quer conversar.
+
+    Antes dele, conversar por texto exigia montar `curl -X POST` com JSON e
+    cabecalho a cada pergunta -- e mesmo assim o modelo nao lembrava nada.
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-chat-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _devices(self, entries: list[dict]) -> Path:
+        path = self.dir / "devices.json"
+        path.write_text(json.dumps({"devices": entries}), encoding="utf-8")
+        return path
+
+    def test_key_comes_from_devices_json(self) -> None:
+        """O arquivo ja' esta' na maquina: exigir a chave na mao seria atrito."""
+        from scripts.chat_cli import find_api_key
+        path = self._devices([{"device_id": "sala", "api_key": "abc123",
+                               "enabled": True}])
+        self.assertEqual(find_api_key(None, str(path)), "abc123")
+
+    def test_explicit_key_wins(self) -> None:
+        from scripts.chat_cli import find_api_key
+        path = self._devices([{"device_id": "sala", "api_key": "do-arquivo",
+                               "enabled": True}])
+        self.assertEqual(find_api_key("da-linha", str(path)), "da-linha")
+
+    def test_disabled_device_key_is_skipped(self) -> None:
+        """Usar a chave de um aparelho desligado daria 403 no primeiro pedido."""
+        from scripts.chat_cli import find_api_key
+        path = self._devices([
+            {"device_id": "velho", "api_key": "desligada", "enabled": False},
+            {"device_id": "sala", "api_key": "ativa", "enabled": True}])
+        self.assertEqual(find_api_key(None, str(path)), "ativa")
+
+    def test_missing_key_says_where_to_find_it(self) -> None:
+        from scripts.chat_cli import device_hint
+        hint = device_hint("/config/devices.json")
+        self.assertIn("devices.json", hint)
+        self.assertIn("JAMES_API_KEY", hint)
+
+    def test_bad_json_does_not_crash(self) -> None:
+        from scripts.chat_cli import find_api_key
+        path = self.dir / "quebrado.json"
+        path.write_text("{nao e json", encoding="utf-8")
+        self.assertIsNone(find_api_key(None, str(path)))
+
+    def test_new_window_is_a_flag_on_ask(self) -> None:
+        """/novo precisa ser um pedido ao Hub, nao um estado local do cliente."""
+        from hub.api import _validate_ask_body
+        fields = _validate_ask_body({"input_text": "oi", "new_window": True})
+        self.assertTrue(fields["new_window"])
+        default = _validate_ask_body({"input_text": "oi"})
+        self.assertFalse(default["new_window"])
+
+    def test_new_window_must_be_boolean(self) -> None:
+        from hub.api import _validate_ask_body
+        with self.assertRaises(ValueError):
+            _validate_ask_body({"input_text": "oi", "new_window": "sim"})
+
+
 if __name__ == "__main__":
     unittest.main()
