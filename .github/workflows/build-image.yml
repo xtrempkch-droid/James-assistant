@@ -143,11 +143,17 @@ jobs:
 
           case "$BASE" in
             debian)
-              # live-build + debootstrap geram a ISO com instalador d-i.
-              # debian-archive-keyring: sem ele o debootstrap avisa "Cannot
-              # check Release signature" e segue SEM verificar o Release. O
-              # chaveiro do host Ubuntu nao tem as chaves do Debian.
-              pkgs="live-build debootstrap debian-archive-keyring $common $boot"
+              # Nada a instalar: o build Debian roda dentro de
+              # `debian:bookworm` (scripts/build-image.sh decide isso), porque o
+              # live-build do runner -- que e' Ubuntu -- nao gera ISO Debian.
+              # Ele pede `linux-generic` do instalador, que nao existe no
+              # Debian, e o ramo nao-Ubuntu dele aponta para um kernel que nao
+              # existe desde o wheezy. O docker ja' vem no runner; conferimos.
+              pkgs=""
+              command -v docker >/dev/null 2>&1 \
+                || { echo "::error::docker ausente; o build Debian precisa dele"; exit 1; }
+              docker info >/dev/null 2>&1 \
+                || { echo "::error::docker sem daemon acessivel"; exit 1; }
               ;;
             ubuntu)
               # debootstrap do host entende noble; casper/live-boot vem do
@@ -166,7 +172,9 @@ jobs:
               ;;
           esac
 
-          sudo apt-get -qq install -y --no-install-recommends $pkgs
+          if [ -n "$pkgs" ]; then
+            sudo apt-get -qq install -y --no-install-recommends $pkgs
+          fi
           echo "dependencias instaladas para $BASE"
 
       - name: Restaurar cache de pacotes

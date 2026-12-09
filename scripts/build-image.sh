@@ -75,6 +75,11 @@ WORK_DIR=""
 CACHE_DIR=""
 IMAGE_SIZE_MB=""
 DRY_RUN=0
+# auto = decide sozinho (ver build_in_container); yes = forca; no = nunca.
+CONTAINER="auto"
+# Marcador de que ja' estamos dentro do container de build.
+IN_CONTAINER=0
+[ "${JAMES_BUILD_CONTAINER:-0}" = "1" ] && IN_CONTAINER=1
 KEEP_WORK=0
 
 SUDO=""
@@ -312,6 +317,10 @@ parse_args() {
                 DRY_RUN=1; shift ;;
             --keep-work)
                 KEEP_WORK=1; shift ;;
+            --container)
+                CONTAINER="${2:-}"; shift 2 ;;
+            --container=*)
+                CONTAINER="${1#*=}"; shift ;;
             -h|--help)
                 usage; exit 0 ;;
             *)
@@ -401,6 +410,157 @@ tool_install_hint() {
         rsync)           echo "rsync" ;;
         *)               echo "$1" ;;
     esac
+}
+
+# Pacotes que o build Debian precisa DENTRO do container. Ficam aqui, junto da
+# logica, e nao no workflow: mudar a receita do build nao deve exigir editar YAML.
+readonly DEBIAN_BUILD_PACKAGES="live-build debootstrap squashfs-tools xorriso \
+mtools dosfstools rsync grub-pc-bin grub-efi-amd64-bin grub-common \
+syslinux syslinux-common extlinux isolinux debian-archive-keyring ca-certificates"
+
+# Fixado por digest de proposito: uma tag `bookworm` muda quando o Debian
+# publica point release, e o live-build de dentro muda junto. Um build que
+# precisa ser reproduzivel nao pode trocar de ferramenta sozinho.
+readonly DEBIAN_BUILD_IMAGE="debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75"
+
+# O `lb` instalado e' comprovadamente o do Debian?
+#
+# Importa porque a imagem gerada e' Debian. O fork do Ubuntu carrega nomes de
+# pacote do Ubuntu no instalador (`linux-generic`) e, no ramo nao-Ubuntu, um
+# kernel que nao existe desde o wheezy (`linux-image-2.6-amd64`). Medido no CI:
+#
+#   E: Unable to locate package linux-generic
+#
+# A resposta e' "sim" so' quando achamos o script do instalador E ele nao cita
+# `linux-generic`. Na duvida (arquivo ausente, layout desconhecido) a resposta
+# e' "nao", e o build vai para o container: la' o resultado e' sempre correto,
+# enquanto o caminho nativo pode estar usando o fork sem avisar.
+live_build_is_debian() {
+    local script found=0
+    # O nome do arquivo mudou entre as versoes: `lb_binary_*` ate' 1:20190311,
+    # `installer_*`/`binary_*` depois. Procurar so' um nome daria "nao e' o
+    # fork" justamente onde ele esta'.
+    for script in /usr/lib/live/build/installer_debian-installer \
+                  /usr/lib/live/build/lb_binary_debian-installer; do
+        [ -f "$script" ] || continue
+        found=1
+        grep -q "linux-generic" "$script" && return 1
+    done
+    [ "$found" -eq 1 ]
+}
+
+# Construir Debian com o live-build do Debian.
+#
+# No runner Ubuntu (e em qualquer host que nao seja Debian) o live-build
+# disponivel e' o fork do Ubuntu, e ele nao produz uma ISO Debian: dois defeitos
+# encontrados em sequencia no CI, ambos vindos dai' -- os espelhos herdados de
+# /etc/live/build.conf e o `linux-generic` do instalador. Dava' para continuar
+# remendando nome por nome, mas cada remendo depende de detalhe interno do fork.
+#
+# A solucao e' usar o live-build certo: o proprio Debian, dentro de
+# `debian:bookworm`. Assim o build deixa de depender da distribuicao da maquina
+# que o executa -- que e' o que o CI deveria ter desde o inicio.
+#
+# Retorno: 0 = o build rodou (e deu certo) no container; 1 = nao se aplica,
+# siga nativo; 2 = --dry-run, so' mostrou o comando. Falha do container sai
+# com `exit`, para nao cair no caminho nativo depois de um build quebrado.
+build_in_container() {
+    case "$CONTAINER" in
+        no) return 1 ;;
+        auto|yes) ;;
+        *) die "--container aceita auto, yes ou no (recebido: '$CONTAINER')" ;;
+    esac
+    [ "$IN_CONTAINER" -eq 0 ] || return 1
+    [ "$BASE" = "debian" ] || return 1
+
+    # Num host Debian de verdade o live-build nativo e' o correto; o container
+    # entra quando o `lb` presente e' o fork do Ubuntu, esta' ausente, ou nao
+    # da' para identificar.
+    if [ "$CONTAINER" = "auto" ] && command -v lb >/dev/null 2>&1 \
+       && live_build_is_debian; then
+        log "live-build do Debian confirmado no host; build nativo"
+        return 1
+    fi
+
+    command -v docker >/dev/null 2>&1 || {
+        if [ "$CONTAINER" = "yes" ] || [ "$DRY_RUN" -eq 0 ]; then
+            err "--base debian precisa do live-build do Debian."
+            err "Esta maquina tem o fork do Ubuntu (ou nenhum), que nao gera"
+            err "uma ISO Debian: ele pede 'linux-generic' do instalador."
+            err "Instale docker, ou rode dentro de um container debian:bookworm."
+            exit 2
+        fi
+        return 1
+    }
+
+    local workspace work out
+    workspace="$(cd "$WORKSPACE" && pwd -P)"
+    work="$WORK_DIR"
+    [ -n "$work" ] || work="$(mktemp -d "${TMPDIR:-/tmp}/james-image.XXXXXX")"
+    mkdir -p "$work"
+    work="$(cd "$work" && pwd -P)"
+
+    # O container escreve em /workspace/out; o host ve' o mesmo diretorio.
+    case "$OUTPUT" in
+        /*) out="$OUTPUT" ;;
+        *)  out="$workspace/$OUTPUT" ;;
+    esac
+    local outdir
+    outdir="$(dirname "$out")"
+    mkdir -p "$outdir"
+
+    local cache="${CACHE_DIR:-$work/cache}"
+    mkdir -p "$cache"
+    cache="$(cd "$cache" && pwd -P)"
+
+    # --privileged e /dev: o live-build usa losetup e bind mounts para montar a
+    # iso-hybrid. Sem isso o estagio binary falha com "Operation not permitted".
+    local docker_args=(
+        --rm --privileged
+        -e "JAMES_BUILD_CONTAINER=1"
+        -v "$workspace:/workspace"
+        -v "$work:/work"
+        -v "$cache:/cache"
+        -v /dev:/dev
+        -w /workspace
+    )
+
+    local inner=(./scripts/build-image.sh
+                 --base debian --profile "$PROFILE"
+                 --workspace /workspace
+                 --work-dir /work
+                 --cache-dir /cache
+                 --container no
+                 --output "/workspace/${out#"$workspace/"}")
+    [ "$DRY_RUN" -eq 1 ] && inner+=(--dry-run)
+    [ "$KEEP_WORK" -eq 1 ] && inner+=(--keep-work)
+
+    log "construindo Debian dentro de $DEBIAN_BUILD_IMAGE"
+    log "  workspace : $workspace"
+    log "  work-dir  : $work"
+    log "  cache     : $cache"
+
+    local quoted_inner
+    quoted_inner=$(printf '%q ' "${inner[@]}")
+    local script="set -euo pipefail
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    $DEBIAN_BUILD_PACKAGES
+exec $quoted_inner"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] docker run %s %s bash -c %q\n' \
+            "${docker_args[*]}" "$DEBIAN_BUILD_IMAGE" "$script"
+        return 2
+    fi
+
+    local rc=0
+    docker run "${docker_args[@]}" "$DEBIAN_BUILD_IMAGE" bash -c "$script" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        err "o build dentro do container falhou (rc=$rc)"
+        exit "$rc"
+    fi
+    return 0
 }
 
 check_tools() {
@@ -1879,6 +2039,15 @@ report_success() {
 main() {
     parse_args "$@"
     validate_args
+
+    # Antes do preflight: o preflight exige `lb`, e num host sem o live-build do
+    # Debian a resposta certa e' entrar no container, nao reclamar da ausencia.
+    local container_rc=0
+    build_in_container || container_rc=$?
+    case "$container_rc" in
+        0|2) return 0 ;;   # 2 = --dry-run: so' mostrou o comando
+    esac
+
     preflight
 
     case "$BASE" in
