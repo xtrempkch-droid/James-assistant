@@ -1420,7 +1420,14 @@ build_ubuntu() {
     password=$(random_password)
 
     local debootstrap_args=(--arch=amd64 --variant=minbase)
-    [ -n "$CACHE_DIR" ] && debootstrap_args+=(--cache-dir="$CACHE_DIR/debootstrap")
+    if [ -n "$CACHE_DIR" ]; then
+        # O debootstrap NAO cria o diretorio de cache: ele aborta com
+        # "E: <dir>: No such directory" antes de baixar o primeiro pacote.
+        # O caminho Debian nao tinha o problema porque o live-build cria os
+        # caches dele sozinho; aqui somos nos.
+        run mkdir -p "$CACHE_DIR/debootstrap"
+        debootstrap_args+=(--cache-dir="$CACHE_DIR/debootstrap")
+    fi
 
     log "debootstrap $UBUNTU_SUITE (pode levar 5-10 min)"
     as_root debootstrap "${debootstrap_args[@]}" "$UBUNTU_SUITE" "$rootfs" \
