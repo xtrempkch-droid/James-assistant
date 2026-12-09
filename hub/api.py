@@ -36,6 +36,7 @@ from hub.budget import compute_for_model
 from hub.greetings import GreetingSelector
 from hub.memory import MemoryStore
 from hub.routing import ModelRegistry, Queue
+from hub.web import WebLookup, format_for_prompt
 from hub.window import WindowManager
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,8 @@ class HubState:
     construtor, entao o estado so existe se o armazenamento estiver utilizavel.
     """
 
-    def __init__(self, memoria_dir: str, config_dir: str, schema_dir: str) -> None:
+    def __init__(self, memoria_dir: str, config_dir: str, schema_dir: str,
+                 state_dir: str = "/var/lib/hub") -> None:
         """Monta as dependencias e inicializa o armazenamento."""
         self.memory = MemoryStore(memoria_dir, schema_dir)
         self.devices = DeviceStore(f"{config_dir}/devices.json")
@@ -135,6 +137,10 @@ class HubState:
         self.windows = WindowManager(max_windows=MAX_WINDOWS, window_ttl_s=WINDOW_TTL_S)
         self.greetings: GreetingSelector | None = self._build_greetings(
             config_dir, memoria_dir)
+        # Consultas externas: desligado a menos que /config/internet.yaml exista
+        # com enabled: true. Desligado, WebLookup.lookup() devolve None sem
+        # tocar a rede -- o comportamento offline de sempre.
+        self.web = WebLookup(config_dir, state_dir)
         self.queues: dict[str, Queue] = {}
         for model in self.registry.all():
             if model.get("role") == "llm" and isinstance(model.get("max_queue"), int):
@@ -471,9 +477,15 @@ def _history_messages(window: "object | None", model: dict, state: HubState
 
 def _build_messages(state: HubState, device: dict, input_text: str,
                     include_memory: bool, window: "object | None" = None,
-                    model: dict | None = None) -> list:
-    """Monta as mensagens do chat: system, memoria, historico e a pergunta."""
+                    model: dict | None = None,
+                    web_context: str | None = None) -> list:
+    """Monta as mensagens do chat: system, memoria, externo, historico e pergunta."""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    if web_context:
+        # Antes do historico: e' informacao de apoio para a pergunta atual, nao
+        # parte da conversa.
+        messages.append({"role": "system", "content": web_context})
 
     if include_memory and input_text:
         try:
@@ -491,6 +503,29 @@ def _build_messages(state: HubState, device: dict, input_text: str,
     messages.extend(_history_messages(window, model or {}, state))
     messages.append({"role": "user", "content": input_text})
     return messages
+
+
+def _external_context(state: HubState, input_text: str) -> str | None:
+    """Contexto de uma consulta externa curta, ou ``None``.
+
+    Desligado por padrao: sem ``/config/internet.yaml`` com ``enabled: true``
+    esta funcao devolve ``None`` na primeira linha e nada muda no
+    comportamento offline do projeto.
+
+    Qualquer falha devolve ``None`` -- a resposta sai sem o dado extra em vez de
+    virar erro. Uma pergunta sobre o clima nunca deve falhar porque a internet
+    da casa caiu.
+    """
+    lookup = getattr(state, "web", None)
+    if lookup is None or not lookup.enabled:
+        return None
+    try:
+        result = lookup.lookup(input_text)
+    except Exception:
+        logger.warning("consulta externa falhou; seguindo sem contexto",
+                       exc_info=True)
+        return None
+    return format_for_prompt(result) if result is not None else None
 
 
 def _synthesize(state: HubState, response_text: str) -> str | None:
@@ -540,8 +575,11 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         "priority": device.get("priority", DEFAULT_PRIORITY),
     })
 
+    web_context = _external_context(state, input_text)
+
     messages = _build_messages(state, device, input_text,
-                               fields["include_memory"], window, model)
+                               fields["include_memory"], window, model,
+                               web_context)
     response_text = _call_llm(model, messages)
 
     turn_num = len(window.turns) + 1
@@ -765,8 +803,13 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
                 "available": _check_health(model),
                 "queue_size": queue.size() if queue is not None else 0,
             }
+        # "internet" fica visivel de proposito: quem administra a casa precisa
+        # saber, sem abrir arquivo, se a maquina esta' mandando consultas para
+        # fora. `enabled: false` e' o padrao do projeto.
+        web = getattr(state, "web", None)
         return {"ok": True, "version": __version__, "uptime_s": state.uptime_s,
-                "models": models}
+                "models": models,
+                "internet": {"enabled": bool(web is not None and web.enabled)}}
 
     @staticmethod
     def _models_payload(state: HubState) -> list[dict]:

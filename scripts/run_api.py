@@ -31,6 +31,7 @@ DEFAULT_SOCKET_PORT = SOCKET_PORT
 DEFAULT_CONFIG_DIR = "/config"
 DEFAULT_MEMORIA_DIR = "/memoria"
 DEFAULT_SCHEMA_DIR = "/usr/share/james-assistant/schemas"
+DEFAULT_STATE_DIR = "/var/lib/hub"
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
@@ -54,6 +55,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help=f"mount point da memoria (default {DEFAULT_MEMORIA_DIR})")
     parser.add_argument("--schema-dir", default=DEFAULT_SCHEMA_DIR,
                         help=f"schemas e sessions.sql (default {DEFAULT_SCHEMA_DIR})")
+    parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR,
+                        help=f"estado do Hub, ex. cache das consultas externas "
+                             f"(default {DEFAULT_STATE_DIR})")
     parser.add_argument("--verbose", action="store_true", help="habilita DEBUG")
     return parser.parse_args(argv)
 
@@ -66,7 +70,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("James-assistant Hub API v%s em %s:%d", __version__, args.host, args.port)
     try:
-        state = HubState(args.memoria_dir, args.config_dir, args.schema_dir)
+        state = HubState(args.memoria_dir, args.config_dir, args.schema_dir,
+                         args.state_dir)
     except Exception as exc:
         logger.exception("falha ao montar o estado do Hub: %s", exc)
         return EXIT_FATAL

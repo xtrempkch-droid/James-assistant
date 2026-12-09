@@ -35,6 +35,20 @@ CSS: as rotas de administração respondem `403` para o morador. A aba *Voz e
 componentes* instala o Kokoro com um clique, a partir de um pacote local (nada é
 baixado — o sistema continua 100% offline).
 
+**Conversa por texto, com memória.** `james-chat` mantém a janela: o Hub
+devolve os turnos anteriores ao modelo, então "qual é o meu nome?" sabe a
+resposta dita dois turnos antes. O mesmo Hub atende em HTTP (`:8080`) e em
+socket TCP (`:5001`, uma linha JSON por vez) para satélites sem pilha HTTP —
+mesma autenticação, mesmas rotas.
+
+**Offline por padrão, com uma porta opcional.** Nenhuma conexão sai da máquina
+a menos que você crie `/config/internet.yaml` com `enabled: true`. Ligado, o
+modelo passa a responder clima, cotação e verbetes com dado real de três
+serviços públicos sem cadastro (`wttr.in`, `api.frankfurter.app`,
+`pt.wikipedia.org`) — e só o termo da consulta sai, nunca histórico ou
+`device_id`. Desligado, o comportamento é idêntico ao de uma instalação sem esse
+arquivo. `/v1/health` mostra o estado em `internet.enabled`.
+
 **Isolamento por GPU.** O sistema carrega um modelo por GPU, isolado por
 `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`. Não há offload silencioso: se o
 `.gguf` ocupa mais de 70% da VRAM, o processo recusa iniciar em vez de degradar

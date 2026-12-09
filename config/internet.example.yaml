@@ -1,0 +1,36 @@
+# Consultas externas (internet) — OPCIONAL, DESLIGADO POR PADRÃO.
+#
+# O James-assistant é 100% offline por decisão de projeto: instalado sem este
+# arquivo, ou com `enabled: false`, ele funciona exatamente igual a antes,
+# nenhuma conexão sai da máquina e nada neste arquivo é lido.
+#
+# Ligue apenas se você aceitar estas três consequências:
+#
+#   1. O TERMO da consulta sai da sua casa. Não sai o histórico da conversa,
+#      nem o nome do aparelho, nem nada de /memoria — mas "Santos Dumont" ou a
+#      cidade que você pediu vão para o servidor de fora.
+#   2. Se a internet cair, as respostas que dependiam do dado externo passam a
+#      ser dadas "de cabeça" pelo modelo — e o modelo pode errar.
+#   3. Só são usados serviços públicos, sem cadastro, sem chave de API e sem
+#      telemetria: wttr.in (clima), api.frankfurter.app (câmbio, dados do Banco
+#      Central Europeu) e pt.wikipedia.org (resumos). Nenhum deles recebe
+#      identificação.
+#
+# Para ligar: descomente e salve como /config/internet.yaml
+#
+#enabled: true
+#
+# Cidade usada quando a pergunta não cita nenhuma ("vai chover?").
+#default_city: "Curitiba"
+#
+# Tempo máximo de espera por consulta, em segundos (0.5 a 30).
+# Padrão 4: isto roda no caminho da resposta, então um servidor lento não pode
+# transformar uma pergunta de 1 s em 20 s.
+#timeout_s: 4
+#
+# Quais provedores ficam disponíveis. Todos ligados por padrão quando o
+# `enabled` é true; coloque `false` no que não quiser.
+#providers:
+#  clima: true
+#  cambio: true
+#  wikipedia: true

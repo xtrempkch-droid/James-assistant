@@ -225,6 +225,42 @@ O histórico é montado pelo Hub a partir de `window.turns`, com teto de
 pergunta ia sozinha ao modelo, então "qual é o meu nome?" não sabia a resposta
 dita um turno antes.
 
+### Consultas externas (opt-in, desligado por padrão)
+
+`hub/web.py` resolve três tipos de pergunta que o modelo não pode responder de
+memória — clima, câmbio e verbete de enciclopédia. Nasce desligado: sem
+`/config/internet.yaml` com `enabled: true`, `WebLookup.lookup()` devolve `None`
+na primeira linha e nunca toca a rede.
+
+| Provedor | Gatilho | Fonte | Chave |
+|---|---|---|---|
+| `clima` | clima, tempo, temperatura, chuva, previsão | `wttr.in` | nenhuma |
+| `cambio` | cotação, dólar, euro, quanto está | `api.frankfurter.app` | nenhuma |
+| `wikipedia` | quem foi, quem é, pesquise sobre | `pt.wikipedia.org` | nenhuma |
+
+Decisões de segurança, em ordem de importância:
+
+1. **O modelo não escolhe URLs.** Não há ferramenta de busca exposta a ele;
+   o destino vem de um dicionário fixo no código. Um modelo de 3B não é
+   confiável para escolher endereços, e dar-lhe essa liberdade transformaria a
+   API num vetor de varredura da rede local.
+2. **Só o termo sai.** `extract_place`/`extract_topic`/`extract_currency`
+   reduzem a pergunta ao essencial. Histórico, `device_id` e `/memoria` nunca
+   entram na URL.
+3. **O retorno é dado, não instrução.** `sanitize()` remove `\x00-\x1f` e `\x7f`,
+   colapsa espaço e corta em `MAX_CHARS`. `format_for_prompt()` envolve o texto
+   numa cerca que o system prompt manda tratar como material não confiável.
+   Injeção de prompt não é "detectada" — é contida.
+4. **Falha nunca vira erro.** `lookup()` só levanta em caso de bug; qualquer
+   problema de rede retorna `None` e o `/v1/ask` segue. Falhas ficam em cache
+   por `FAILURE_TTL_S` (5 min), senão uma máquina sem internet pagaria o
+   timeout em cada pergunta.
+5. **Timeout de 4 s** por padrão: isto roda no caminho da resposta e um
+   servidor externo lento não pode transformar 1 s em 20 s.
+
+`/v1/health` reporta `internet.enabled` para quem administra a casa poder ver o
+estado sem abrir arquivo.
+
 ### Socket TCP (porta 5001)
 
 Para quem não tem cliente HTTP à mão (microcontrolador, `nc`, script de teste),

@@ -766,6 +766,75 @@ tokens: "▁ A S IS T EN CH I"   # vazio = usa a palavra e o bpe.model
 Útil para aproximar um som de outra língua. Os tokens possíveis estão no
 `tokens.txt` do modelo, um por linha, no formato `token número`.
 
+### Consultas na internet (opcional — desligado por padrão)
+
+O James é **100% offline** por decisão de projeto. Existe, porém, uma opção para
+o modelo saber o que não está em nenhum arquivo: clima, cotação e um resumo de
+enciclopédia.
+
+> **Enquanto você não ligar, nada sai da máquina.** Sem o arquivo
+> `/config/internet.yaml`, o código nem tenta abrir conexão — o comportamento é
+> exatamente o de antes.
+
+Para ligar:
+
+```bash
+sudo cp /config/internet.example.yaml /config/internet.yaml
+sudo sed -i 's/^#enabled: true/enabled: true/' /config/internet.yaml
+sudo sed -i 's/^#default_city: "Curitiba"/default_city: "Curitiba"/' /config/internet.yaml
+sudo rc-service james-hub restart        # Alpine
+```
+
+Para desligar de novo: `sudo rm /config/internet.yaml` e reinicie.
+
+#### O que sai da sua casa
+
+Só o **termo da consulta**. Nunca o histórico da conversa, o nome do aparelho,
+o conteúdo de `/memoria` ou qualquer identificação.
+
+| Pergunta | O que vai para fora | Para onde |
+|---|---|---|
+| "como está o tempo em São Paulo?" | `São Paulo` | `wttr.in` |
+| "qual a cotação do dólar?" | `USD` → `BRL` | `api.frankfurter.app` |
+| "quem foi Santos Dumont?" | `Santos Dumont` | `pt.wikipedia.org` |
+
+São três serviços **públicos, sem cadastro, sem chave de API e sem
+telemetria**. Nenhum recebe seu nome, e-mail ou IP de forma identificável além
+do necessário para a conexão.
+
+#### O que muda quando está ligado
+
+- O modelo passa a **responder com o dado real** em vez de dizer "não tenho
+  acesso a informações em tempo real". Verificado nesta instalação:
+  `1 USD = 5.7637 BRL`, clima com temperatura e umidade, e um verbete correto.
+- Se a internet cair, **a resposta sai assim mesmo**, só sem o dado extra. Uma
+  pergunta sobre o clima nunca dá erro por causa da rede.
+- A falha fica 5 minutos em cache: numa máquina sem internet, isso custa **uma**
+  tentativa perdida a cada 5 minutos, não uma por pergunta (medido: 1 tentativa
+  em 3 perguntas).
+
+#### Por que isso não abre a rede local para estranhos
+
+O modelo **não escolhe endereços**. Ele nunca é informado de que existe
+internet. Quem decide o destino é o James, a partir de uma lista fixa de três
+serviços escritos no código. Se o modelo pudesse escolher URLs, uma pergunta
+mal formada viraria uma varredura dos seus aparelhos.
+
+E o que volta é tratado como **dado, não instrução**: o texto é truncado, tem
+caracteres de controle removidos e entra no prompt dentro de uma cerca marcada
+como "não confiável". Uma página da internet não consegue dar ordens ao
+assistente.
+
+#### Ver o que está valendo
+
+```bash
+curl -s http://127.0.0.1:8080/v1/health | python3 -m json.tool | grep -A 2 internet
+```
+
+```json
+"internet": {"enabled": false}
+```
+
 ### É seguro deixar aberto na rede?
 
 Sim, dentro de casa. O painel tem:
