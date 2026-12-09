@@ -285,6 +285,20 @@ jobs:
 
           ./"$SCRIPT" "${args[@]}"
 
+      - name: Corrigir permissoes dos artefatos
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d out ]; then
+            sudo chown -R "$(id -u):$(id -g)" out
+            chmod -R u+rwX,go+rX out
+            ls -la out
+          fi
+
+      # Precisa vir DEPOIS do passo acima: o resumo calcula sha256 e tamanho dos
+      # arquivos que o chroot deixou root:600. Rode-o antes e o `sha256sum`
+      # falha com "Permission denied" -- foi o que apareceu no CI, deixando a
+      # tabela do resumo sem as linhas importantes.
       - name: Resumo da imagem
         if: always()
         run: |
@@ -315,16 +329,6 @@ jobs:
       # O upload-artifact roda como `runner` e nao consegue ler o arquivo
       # na hora de zipar. Aqui devolvemos posse e leitura ao runner.
       # ---------------------------------------------------------------
-      - name: Corrigir permissoes dos artefatos
-        if: always()
-        run: |
-          set -euo pipefail
-          if [ -d out ]; then
-            sudo chown -R "$(id -u):$(id -g)" out
-            chmod -R u+rwX,go+rX out
-            ls -la out
-          fi
-
       - name: Upload do artefato
         uses: actions/upload-artifact@v4
         with:
