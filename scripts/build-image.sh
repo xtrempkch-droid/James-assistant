@@ -414,9 +414,19 @@ tool_install_hint() {
 
 # Pacotes que o build Debian precisa DENTRO do container. Ficam aqui, junto da
 # logica, e nao no workflow: mudar a receita do build nao deve exigir editar YAML.
+# cpio/bzip2/file/wget/xz-utils sao apenas *Recommends* do live-build, e o
+# container instala com --no-install-recommends (a imagem final agradece). Sem
+# eles o build para no meio, sempre com a mesma cara:
+#
+#   /usr/lib/live/build/installer_debian-installer: 770: cpio: not found
+#   E: An unexpected failure occurred, exiting...
+#
+# Por isso ficam na lista explicita: o que o build DEPENDE nao pode ser
+# consequencia de uma recomendacao.
 readonly DEBIAN_BUILD_PACKAGES="live-build debootstrap squashfs-tools xorriso \
 mtools dosfstools rsync grub-pc-bin grub-efi-amd64-bin grub-common \
-syslinux syslinux-common extlinux isolinux debian-archive-keyring ca-certificates"
+syslinux syslinux-common extlinux isolinux debian-archive-keyring ca-certificates \
+cpio bzip2 file wget xz-utils apt-utils"
 
 # Fixado por digest de proposito: uma tag `bookworm` muda quando o Debian
 # publica point release, e o live-build de dentro muda junto. Um build que
