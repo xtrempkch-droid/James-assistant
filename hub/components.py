@@ -102,7 +102,10 @@ COMPONENTS: tuple[Component, ...] = (
         purpose="Escuta a palavra de ativacao na CPU, sem acordar as GPUs.",
         binary="/usr/local/bin/sherpa-onnx-wake",
         unit="wake-word.service",
-        required_paths=("/models/wakeword_pt.onnx",),
+        # O modelo do sherpa e' um diretorio (encoder/decoder/joiner + tokens),
+        # nao um .onnx solto. Checar o diretorio evita o painel dizer "parcial"
+        # com o componente funcionando.
+        required_paths=("/models/wakeword",),
         bundle_hint="Copie o binario e o modelo .onnx para "
                     "/opt/james-assistant/packages/wakeword/",
         bundle_files=("sherpa-onnx-wake", "wakeword_pt.onnx"),

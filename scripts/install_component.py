@@ -294,6 +294,8 @@ def install_kokoro(bundle: Path | None, downloaded: list[Path] | None = None,
 LLAMA_LIB_DIR = Path("/usr/local/lib/james-llama")
 # Bibliotecas do sherpa-onnx (libonnxruntime.so e as libsherpa-*).
 WAKE_LIB_DIR = Path("/usr/local/lib/james-wakeword")
+# Modelo acustico do sherpa (diretorio com encoder/decoder/joiner).
+WAKE_MODEL_DIR = Path("/models/wakeword")
 
 
 def _is_static_binary(path: Path) -> bool:
@@ -439,6 +441,18 @@ def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
         _copy(wrapper_source, BIN_DIR / "james-wake-word", mode=0o755)
         _log(f"  wrapper instalado em {BIN_DIR / 'james-wake-word'}")
 
+    # O modelo pode vir como diretorio completo (encoder/decoder/joiner/tokens)
+    # ou como um .onnx solto. Os dois formatos sao aceitos.
+    model_dir = bundle / "model" if (bundle / "model").is_dir() else bundle
+    parts = [path for path in model_dir.glob("*.onnx")]
+    if parts and (model_dir / "tokens.txt").is_file():
+        WAKE_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        for part in parts:
+            _copy(part, WAKE_MODEL_DIR / part.name)
+        _copy(model_dir / "tokens.txt", WAKE_MODEL_DIR / "tokens.txt")
+        if (model_dir / "bpe.model").is_file():
+            _copy(model_dir / "bpe.model", WAKE_MODEL_DIR / "bpe.model")
+        _log(f"  modelo em {WAKE_MODEL_DIR}: {len(parts)} arquivo(s) .onnx")
     model = bundle / "wakeword_pt.onnx"
     if not model.is_file():
         alternatives = list(bundle.glob("*.onnx"))
@@ -446,7 +460,7 @@ def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
             model = alternatives[0]
     if model.is_file():
         _copy(model, MODELS_DIR / "wakeword_pt.onnx")
-    else:
+    elif not parts:
         # O binario funciona sem o modelo, mas nao detecta nada. Avisar e' melhor
         # que falhar: o usuario pode copiar o .onnx depois.
         _log(f"  aviso: nenhum .onnx em {bundle}; copie o modelo para "

@@ -7,7 +7,7 @@ para quem recebe a máquina e não tem como baixar nada.
 | Pasta | Conteúdo | Tamanho | Roda em |
 |---|---|---|---|
 | `llama/` | `llama-server` | 19 MB | glibc **e** musl (build estático nosso, verificado) |
-| `wakeword/` | `sherpa-onnx-keyword-spotter` + `libonnxruntime.so` | 32 MB | glibc; no musl o binário carrega mas o onnxruntime glibc falha |
+| `wakeword/` | binário + onnxruntime (musl) + modelo zipformer + tokens | 39 MB | glibc **e** musl (verificado com inferência real) |
 | `kokoro/` | *(não vem aqui)* modelos ONNX da voz | ~354 MB | **só glibc** |
 
 O `llama-server` foi testado no Alpine (musl) desta instalação: `--version`
@@ -15,10 +15,14 @@ responde e uma inferência real devolveu texto (`llama-server` + `stories260K.gg
 2395 tokens/s). É o build de `ggml-org/llama.cpp` com `BUILD_SHARED_LIBS=OFF`,
 `GGML_NATIVE=OFF` e `GGML_OPENMP=OFF` — um arquivo só, sem dependências.
 
-O `sherpa-onnx-keyword-spotter` e' o oficial do sherpa-onnx. O binário em si
-carrega no musl (aceita `--help`), mas o `libonnxruntime.so` que vem com ele é
-glibc e aborta ao inicializar o modelo. Por isso a detecção de palavra-gatilho
-em Alpine ainda depende de um `onnxruntime` compilado para musl.
+O `sherpa-onnx-keyword-spotter` e' o oficial do sherpa-onnx, mas a
+`libonnxruntime.so` que vem nele e' glibc e aborta no musl. Compilei o
+onnxruntime 1.28 dentro de `alpine:3.20` e substitui a biblioteca — o pacote
+desta pasta ja' traz a versao musl.
+
+Verificado no servidor real: o spotter carrega o modelo zipformer, processa o
+audio de teste em **0,25 s para 6,6 s de audio (RTF 0,037)** — 27x mais rapido
+que tempo real, com `provider=cpu`.
 
 ## Por que o Kokoro não está nesta pasta
 
@@ -49,5 +53,8 @@ quando o pacote existe).
   `GGML_OPENMP=OFF` para ser portátil entre CPUs.
 - `wakeword/`: binário oficial de `k2-fsa/sherpa-onnx` (Apache-2.0), recortado
   para o que o James usa (`sherpa-onnx-keyword-spotter` + as três bibliotecas).
+  A `libonnxruntime.so` foi substituída pela que compilamos para musl (1.28,
+  versão que o sherpa 2.0.3 exige). O modelo em `wakeword/model/` é o
+  `kws-zipformer-gigaspeech-3.3M` oficial (Apache-2.0).
 
 Os arquivos de licença originais estão em `packages/*/LICENSE`.
