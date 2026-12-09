@@ -708,6 +708,27 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(resolution.items)
             self.assertTrue(all(item.url for item in resolution.items))
 
+    def test_failure_is_cached_so_the_panel_does_not_block(self) -> None:
+        """A falha precisa ficar em cache -- sem isso cada pagina paga o timeout.
+
+        No servidor real (sem internet) ``GET /admin`` levava 5011 ms porque a
+        resolucao era refeita a cada carregamento. A segunda resolucao tem que
+        sair do cache negativo, sem tocar a rede.
+        """
+        catalog = Catalog(REPO / "config", self.dir, timeout=0.001)
+        first = catalog.resolve_component("kokoro")
+        self.assertEqual(first.source, "fallback")
+        second = catalog.resolve_component("kokoro")
+        self.assertEqual(second.source, "fallback")
+        self.assertFalse(any("mais recente" in note for note in second.notes))
+        # E o cache de falha tem prazo: passado FAILURE_TTL_S vale tentar de novo.
+        cache_path = self.dir / "catalog-cache.json"
+        payload = json.loads(cache_path.read_text())
+        payload["kokoro"]["_cached_ts"] = 0
+        cache_path.write_text(json.dumps(payload))
+        fresh = Catalog(REPO / "config", self.dir, timeout=0.001)
+        self.assertFalse(fresh._read_cache("kokoro"))
+
 
 # ------------------------- ambiente da voz --------------------------------
 
@@ -847,12 +868,128 @@ class WakeWordWrapperTests(unittest.TestCase):
             find_model_parts(self.dir / "nao-existe")
 
     def test_keywords_file_format(self) -> None:
-        from scripts.sherpa_wake import build_keywords_file
+        """O formato e' `<tokens> :boost #limiar @frase`.
+
+        `#` e' o **limiar** e `@` a frase -- nao sao rotulos livres. Foi assim
+        que o servico morreu no servidor real: com `#assistente`, o
+        `std::stof("assistente")` do sherpa lanca `std::invalid_argument` e o
+        processo termina com "terminate called ... stof".
+        """
+        from scripts.sherpa_wake import build_keyword_line, write_keywords_file
         destination = self.dir / "keywords.txt"
-        build_keywords_file(destination, "assistente", self._tokens(), 0.6, {})
+        line = build_keyword_line("assistente", self._tokens())
+        write_keywords_file(destination, line, 1.5, "assistente", 0.6)
         content = destination.read_text(encoding="utf-8").strip()
-        self.assertIn(":0.6", content)
-        self.assertIn("#assistente", content)
+        self.assertIn("#0.6", content)
+        self.assertIn("@assistente", content)
+        self.assertRegex(content, r"^\S.*:\d+(\.\d+)? #0\.6 @assistente$")
+        # O limiar precisa ser numerico: `#assistente` derrubava o sherpa.
+        self.assertEqual(content.split("#")[1].split()[0], "0.6")
+
+    def test_keywords_label_has_no_spaces(self) -> None:
+        """`@light up` faz o sherpa tratar `up` como token e abortar."""
+        from scripts.sherpa_wake import write_keywords_file
+        destination = self.dir / "kw.txt"
+        write_keywords_file(destination, "\u2581 L IGHT", 1.0, "light up", 0.25)
+        content = destination.read_text(encoding="utf-8").strip()
+        label = content.split("@", 1)[1]
+        self.assertNotIn(" ", label)
+        self.assertEqual(label, "light_up")
+
+    def test_tokenizer_follows_model_case(self) -> None:
+        """O vocabulario do gigaspeech so' tem maiusculas.
+
+        Procurar `assistente` em minusculas nunca casa e o detector morre com
+        "Cannot find ID for token s". A palavra tem que ser escrita na caixa do
+        vocabulario.
+        """
+        from scripts.sherpa_wake import build_keyword_line
+        tokens = self.dir / "upper.txt"
+        tokens.write_text("<blk> 0\n\u2581 1\nA 2\nS 3\nI 4\nT 5\nE 6\nN 7\n"
+                          "L 8\nG 9\nH 10\n", encoding="utf-8")
+        line = build_keyword_line("assistente", tokens)
+        self.assertNotIn("a", line)
+        self.assertIn("A", line)
+
+    def test_model_type_comes_from_metadata(self) -> None:
+        """`zipformer2` esta' nos metadados, nao no nome do arquivo.
+
+        O palpite pelo nome dava `zipformer`, classe que exige a chave
+        `attention_dims` (ausente no modelo) e morre no start.
+        """
+        from scripts.onnx_metadata import _encode_entry
+        from scripts.sherpa_wake import declared_model_type
+        header = b"\x08\x07"  # ir_version = 7
+        props = _encode_entry("model_type", "zipformer2") + \
+            _encode_entry("T", "45")
+        encoder = self.dir / "encoder-epoch-12.onnx"
+        encoder.write_bytes(header + props)
+        self.assertEqual(declared_model_type(encoder), "zipformer2")
+
+    def test_unknown_model_type_falls_back(self) -> None:
+        from scripts.onnx_metadata import _encode_entry
+        from scripts.sherpa_wake import declared_model_type
+        encoder = self.dir / "encoder-x.onnx"
+        encoder.write_bytes(b"\x08\x07" + _encode_entry("model_type", "rnn-t"))
+        self.assertEqual(declared_model_type(encoder), "zipformer")
+
+    def test_missing_capture_tool_waits_instead_of_crashing(self) -> None:
+        """Sem arecord/pw-cat o servico espera; sair faria o openrc reiniciar.
+
+        Foi o que aconteceu no servidor real: o openrc estava com
+        ``respawn_max=0`` e o wrapper saia com erro, gerando um laco de 5 s no
+        log para sempre. ``wait_for_capture`` tem que continuar tentando.
+        """
+        import scripts.sherpa_wake as sherpa_wake
+        from scripts.sherpa_wake import ConfigurationError, wait_for_capture
+        calls = {"n": 0}
+
+        def fake_audio_command(config: dict) -> list[str]:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise ConfigurationError("nem pw-cat nem arecord estao instalados")
+            return ["arecord", "-q"]
+
+        original = sherpa_wake.audio_command
+        sherpa_wake.audio_command = fake_audio_command
+        self.addCleanup(setattr, sherpa_wake, "audio_command", original)
+        self.assertEqual(wait_for_capture({}, retry_s=0), ["arecord", "-q"])
+        self.assertEqual(calls["n"], 3)
+
+    def test_tokenizer_matches_sentencepiece(self) -> None:
+        """A segmentacao tem que ser a do `bpe.model`, nao um guloso qualquer.
+
+        Medido no servidor real com um audio que diz "light up": a segmentacao
+        do sentencepiece (`▁ L IGHT ▁UP`) detectou em 3,04 s; a gulosa
+        (`▁LI G H T ▁UP`) nao detectou nada.
+        """
+        from scripts.sherpa_wake import build_keyword_line
+        tokens = REPO / "packages" / "wakeword" / "model" / "tokens.txt"
+        if not tokens.is_file():
+            self.skipTest("pacote do wake word ausente no repositorio")
+        self.assertEqual(build_keyword_line("light up", tokens),
+                         "\u2581 L IGHT \u2581UP")
+        self.assertEqual(build_keyword_line("hello world", tokens),
+                         "\u2581HE LL O \u2581WORLD")
+
+    def test_unigram_encoder_matches_known_segmentations(self) -> None:
+        from scripts.sp_unigram import UnigramEncoder, encode_words
+        model = REPO / "packages" / "wakeword" / "model" / "bpe.model"
+        if not model.is_file():
+            self.skipTest("bpe.model ausente no repositorio")
+        encoder = UnigramEncoder(model)
+        self.assertEqual(" ".join(encode_words(encoder, ["HELLO", "WORLD"])),
+                         "\u2581HE LL O \u2581WORLD")
+        self.assertEqual(" ".join(encode_words(encoder, ["ALEXA"])),
+                         "\u2581A LE X A")
+
+    def test_unknown_language_is_reported(self) -> None:
+        """Letra fora do vocabulario tem que virar erro claro, nao token vazio."""
+        from scripts.sherpa_wake import ConfigurationError, build_keyword_line
+        tokens = self.dir / "só-acentos.txt"
+        tokens.write_text("<blk> 0\n\u2581 1\nA 2\n", encoding="utf-8")
+        with self.assertRaises(ConfigurationError):
+            build_keyword_line("assistente", tokens)
 
     def test_missing_word_is_configuration_error(self) -> None:
         """A palavra-gatilho nunca e' fixa no codigo: o yaml manda."""

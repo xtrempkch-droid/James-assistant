@@ -1,14 +1,15 @@
 # Pacotes offline dos binários externos
 
-O Hub é Python puro, mas três programas de fora fazem o trabalho pesado. Esta
+O Hub é Python puro, mas alguns programas de fora fazem o trabalho pesado. Esta
 pasta guarda cópias que o instalador usa **sem internet nenhuma** — é o caminho
 para quem recebe a máquina e não tem como baixar nada.
 
 | Pasta | Conteúdo | Tamanho | Roda em |
 |---|---|---|---|
 | `llama/` | `llama-server` | 19 MB | glibc **e** musl (build estático nosso, verificado) |
-| `wakeword/` | binário + onnxruntime (musl) + modelo zipformer + tokens | 39 MB | glibc **e** musl (verificado com inferência real) |
+| `wakeword/` | binário + onnxruntime (musl) + modelo zipformer + tokens + bpe.model | 40 MB | glibc **e** musl (verificado com inferência real) |
 | `kokoro/` | *(não vem aqui)* modelos ONNX da voz | ~354 MB | **só glibc** |
+| `audio/` | `arecord`, `aplay`, `amixer`, `libasound` e a config do ALSA | 1,5 MB | musl (pacotes oficiais do Alpine) |
 
 O `llama-server` foi testado no Alpine (musl) desta instalação: `--version`
 responde e uma inferência real devolveu texto (`llama-server` + `stories260K.gguf`,
@@ -21,8 +22,20 @@ onnxruntime 1.28 dentro de `alpine:3.20` e substitui a biblioteca — o pacote
 desta pasta ja' traz a versao musl.
 
 Verificado no servidor real: o spotter carrega o modelo zipformer, processa o
-audio de teste em **0,25 s para 6,6 s de audio (RTF 0,037)** — 27x mais rapido
-que tempo real, com `provider=cpu`.
+audio de teste em **0,24 s para 6,6 s de audio (RTF 0,037)** — 27x mais rapido
+que tempo real, com `provider=cpu`, e detecta a palavra.
+
+O modelo em `wakeword/model/` e' o `kws-zipformer-gigaspeech-3.3M` (Apache-2.0),
+com o `bpe.model` ao lado. O `bpe.model` nao e' opcional na pratica: e' ele que
+diz em que pedacos a palavra se divide. Medido com um audio que diz "light up":
+a segmentacao do `bpe.model` (`▁ L IGHT ▁UP`) detecta; a segmentacao gulosa
+(`▁LI G H T ▁UP`) nao detecta nada.
+
+> **O modelo e' de ingles.** Ele detecta "light up", "hello world" e
+> "assistant", mas **nao** detecta "assistente" em pt-BR (testado em todos os
+> limiares). Isso nao e' defeito do detector: o vocabulario e' ingles. Para uma
+> palavra em portugues, copie para `/models/wakeword` um modelo treinado na
+> lingua — o detector le' o `model_type` do proprio ONNX e nao fixa idioma.
 
 ## Por que o Kokoro não está nesta pasta
 

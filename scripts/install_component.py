@@ -32,7 +32,22 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+# O `install.sh` **copia** este arquivo para /usr/local/bin, entao
+# `Path(__file__).parent.parent` daria /usr/local e `import hub` falharia com
+# "No module named 'hub'". Procura um diretorio que realmente contenha o Hub.
+def _find_repo_root() -> Path:
+    candidates = [
+        Path(os.environ.get("JAMES_REPO", "") or "/nonexistent"),
+        Path(__file__).resolve().parent.parent,
+        Path("/opt/james-assistant"),
+    ]
+    for candidate in candidates:
+        if (candidate / "hub" / "components.py").is_file():
+            return candidate
+    return Path(__file__).resolve().parent.parent
+
+
+_REPO_ROOT = _find_repo_root()
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
@@ -466,8 +481,106 @@ def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
         _log(f"  aviso: nenhum .onnx em {bundle}; copie o modelo para "
              f"{MODELS_DIR}/wakeword_pt.onnx")
 
+    # Sem um jeito de gravar o microfone o detector sobe e nao ouve nada. Numa
+    # maquina sem internet o `apk add alsa-utils` nao e' opcao, entao o pacote
+    # de audio vai junto: instalado aqui, um `--component wakeword` ja' deixa a
+    # escuta funcionando.
+    audio_bundle = _sibling_bundle(bundle, "audio")
+    if audio_bundle is not None:
+        _log("  instalando tambem o pacote de audio (arecord + libasound)")
+        install_audio(audio_bundle)
+    else:
+        _log("  aviso: pacote de audio ausente; se a maquina nao tiver arecord "
+             "nem pw-cat, o detector nao vai ouvir (rode --component audio)")
+
     service_reload()
     service_enable_start("wake-word.service", check=False)
+
+
+def _sibling_bundle(bundle: Path, component_id: str) -> Path | None:
+    """Pacote irmao (``packages/audio``) a partir de ``packages/wakeword``."""
+    candidate = bundle.parent / component_id
+    return candidate if candidate.is_dir() else None
+
+
+# Onde vao a libasound e os binarios de audio. Fica fora de /usr/local/bin para
+# o shim do arecord nao se confundir com o binario de verdade.
+AUDIO_LIB_DIR = Path("/usr/local/lib/james-audio")
+# /usr/share/alsa e' o "datadir" que a libasound tem compilado: o alsa.conf usa
+# @func datadir para achar pcm/, cards/ e ctl/. Instalar em outro lugar faz
+# `arecord -l` responder "no soundcards found" e `-L` listar so' o "null".
+AUDIO_SHARE_DIR = Path("/usr/share/alsa")
+
+
+def install_audio(bundle: Path, downloaded: list[Path] | None = None,
+                  wheelhouse: Path | None = None) -> None:
+    """Instala o ``arecord`` e a ``libasound`` empacotados.
+
+    Existe porque a maquina alvo pode nao ter como instalar ``alsa-utils``: no
+    servidor real o ``apk add`` falha (sem internet) e nao havia nem
+    ``arecord``, nem ``pw-cat``, nem ``libasound``. Sem um deles a
+    palavra-gatilho nao tem como ouvir. Os binarios vem dos pacotes oficiais do
+    Alpine (musl), entao batem com o alvo.
+    """
+    if bundle is None:
+        raise RuntimeError("pacote de audio nao informado")
+    recorder = bundle / "arecord"
+    library = bundle / "libasound.so.2.0.0"
+    if not recorder.is_file():
+        raise RuntimeError(f"{bundle}: arecord nao encontrado")
+    if not library.is_file():
+        raise RuntimeError(f"{bundle}: libasound.so.2.0.0 nao encontrado")
+
+    AUDIO_LIB_DIR.mkdir(parents=True, exist_ok=True)
+    # Copiado com o nome 'arecord' de proposito: o binario do alsa-utils e' o
+    # mesmo do aplay e escolhe o modo pelo argv[0].
+    _copy(recorder, AUDIO_LIB_DIR / "arecord", mode=0o755)
+    _copy(library, AUDIO_LIB_DIR / "libasound.so.2.0.0", mode=0o755)
+    link = AUDIO_LIB_DIR / "libasound.so.2"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to("libasound.so.2.0.0")
+
+    alsa_share = bundle / "alsa"
+    if alsa_share.is_dir():
+        if AUDIO_SHARE_DIR.exists():
+            shutil.rmtree(AUDIO_SHARE_DIR)
+        shutil.copytree(alsa_share, AUDIO_SHARE_DIR)
+        _log(f"  configuracao do alsa em {AUDIO_SHARE_DIR}")
+
+    for tool in ("aplay", "amixer"):
+        source = bundle / tool
+        if source.is_file():
+            _copy(source, AUDIO_LIB_DIR / tool, mode=0o755)
+
+    # Shim: sem LD_LIBRARY_PATH o loader procura libasound no sistema e nao
+    # acha (ela nao esta em /usr/lib); sem ALSA_CONFIG_PATH o alsa procura
+    # /usr/share/alsa/alsa.conf, que tambem nao existe.
+    shim = BIN_DIR / "arecord"
+    shim.write_text(
+        "#!/bin/sh\n"
+        "# Gerado por james-install-component: usa o arecord e a libasound do\n"
+        "# pacote offline em {lib}.\n"
+        "export LD_LIBRARY_PATH=\"{lib}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n"
+        "# Respect a config the caller set on purpose (diagnosing, another card)\n"
+        "# instead of always overwriting it.\n"
+        "export ALSA_CONFIG_PATH=\"${{ALSA_CONFIG_PATH:-{share}/alsa.conf}}\"\n"
+        "exec {real} \"$@\"\n".format(lib=AUDIO_LIB_DIR, share=AUDIO_SHARE_DIR,
+                                       real=AUDIO_LIB_DIR / "arecord"),
+        encoding="utf-8")
+    os.chmod(shim, 0o755)
+    _log(f"  arecord instalado em {shim} (binario em {AUDIO_LIB_DIR / 'arecord'})")
+    _chown(AUDIO_LIB_DIR)
+
+    # /dev/snd/* e' root:audio 0660. Sem o grupo, o servico roda, "abre" o
+    # dispositivo e leva "Permission denied" na hora de gravar.
+    result = subprocess.run(["addgroup", "hub", "audio"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode == 0:
+        _log("  usuario hub adicionado ao grupo audio")
+    else:
+        _log(f"  aviso: nao consegui adicionar hub ao grupo audio: "
+             f"{(result.stderr or result.stdout).strip()}")
 
 
 def promote_model(downloaded: list[Path], save_as: str) -> str:
@@ -530,7 +643,8 @@ def _registry_reference(filename: str) -> str | None:
 
 INSTALLERS = {"kokoro": install_kokoro,
               "llama": install_llama,
-              "wakeword": install_wakeword}
+              "wakeword": install_wakeword,
+              "audio": install_audio}
 
 
 # ----------------------------- orquestracao -------------------------------

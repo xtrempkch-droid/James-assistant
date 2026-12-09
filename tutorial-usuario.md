@@ -483,7 +483,8 @@ operacional; `admin` e `morador` são só do painel.
 | Aba | Quem vê | O que faz |
 |---|---|---|
 | **Início** | todos | estado do assistente: versão, tempo ligado, conversas, memórias. Botão para reconstruir o índice de busca |
-| **Voz e componentes** | todos veem o estado; só `admin` instala | instalar o Kokoro (a voz) com um clique |
+| **Voz e componentes** | todos veem o estado; só `admin` instala | instalar a voz (Kokoro), o detector de palavra-gatilho e o `llama-server` com um clique |
+| **Modelo** | todos veem o estado; só `admin` baixa ou envia | o modelo de linguagem: baixar o recomendado, colar um link ou enviar do seu computador |
 | **Aparelhos** | todos editam; só `admin` cria, remove e troca chave | nome, ligar/desligar, saudação, modo brincalhão, saída de áudio |
 | **Saudações** | todos | os textos que ele fala quando é chamado |
 | **Minha senha** | todos | trocar a própria senha do painel |
@@ -496,42 +497,42 @@ A voz é o que o sistema precisa para **falar**. Na aba **Voz e componentes**:
 
 1. O cartão do *Kokoro-82M* mostra o estado: **não instalado**, **instalando...**,
    **instalado**, **parado** ou **falhou**.
-2. Se o pacote estiver no servidor, aparece o botão **Instalar agora**. Clique e
-   acompanhe — a página se atualiza sozinha.
-3. Se aparecer *"O pacote ainda não está no servidor"*, copie o pacote
-   primeiro (veja abaixo) e clique em **Verificar de novo**.
+2. Clique em **Instalar agora** e acompanhe — a página se atualiza sozinha,
+   com barra de progresso, velocidade e tempo restante.
 
-A instalação faz tudo: copia o programa, copia os modelos, cria o cache, liga o
-serviço e **gera os áudios das saudações**. Pode levar alguns minutos.
+São 354 MB de modelos (o `.onnx` com a voz e o `.bin` com os falantes). O
+programa em si (`kokoro-server`) **não é baixado**: ele faz parte deste
+repositório e é instalado junto.
 
-#### Colocar o pacote no servidor
+Há três caminhos para os modelos chegarem, e o painel escolhe sozinho:
 
-O sistema é 100% offline, então nada é baixado da internet: o pacote precisa
-chegar por pendrive ou por `scp`. A pasta esperada é
-`/opt/james-assistant/packages/kokoro/` e ela precisa conter:
+| Situação | O que o painel faz |
+|---|---|
+| O servidor tem internet | baixa da *release* mais recente do projeto, verificando o `sha256` |
+| O servidor não tem internet | mostra **Enviar do meu computador**: você escolhe os arquivos no navegador e eles sobem pela rede local |
+| Alguém já copiou os arquivos | reconhece e instala sem baixar nada |
+
+O download é retomável: se cair no meio, clicar de novo continua de onde parou.
+O caminho de envio pelo navegador também é: cada arquivo enviado é somado aos
+anteriores em vez de substituí-los, então você pode mandar o `.onnx` agora e o
+`.bin` depois. A instalação só começa quando o conjunto está completo.
+
+#### A voz não roda em Alpine
+
+O motor da voz (`onnxruntime`) é publicado compilado **só para glibc**. Não
+existe *wheel* para Alpine (musl) e as de glibc não carregam nele. Verificado
+nesta instalação, com o erro real:
 
 ```
-/opt/james-assistant/packages/kokoro/
-├── kokoro-server            ← o programa
-└── models/                  ← os modelos (ou uma pasta "voices/")
-    ├── kokoro-v1.0.onnx
-    └── voices-v1.0.bin
+ImportError: Error loading .../libonnxruntime_pybind11_state.so:
+  undefined symbol: __res_init
 ```
 
-Enviando do seu computador:
-
-```bash
-# do seu computador, na pasta que tem o pacote
-scp -r kokoro hub@192.168.0.3:/tmp/kokoro
-
-# na máquina, como root
-sudo mkdir -p /opt/james-assistant/packages
-sudo mv /tmp/kokoro /opt/james-assistant/packages/kokoro
-sudo chown -R root:hub /opt/james-assistant/packages/kokoro
-sudo chmod -R g+rX /opt/james-assistant/packages/kokoro
-```
-
-Depois volte ao painel e clique em **Verificar de novo**.
+Por isso, em máquina Alpine o painel detecta a incompatibilidade **antes** de
+você transferir 354 MB e diz isso no cartão da voz. Nesse caso a voz não pode
+ser instalada, e o assistente funciona sem falar (responde por texto e pelo
+painel). Para ter voz, use uma imagem **Debian/Ubuntu** — é a mesma instalação,
+só muda a base.
 
 #### Se a instalação falhar
 
@@ -556,6 +557,117 @@ sudo james-install-component --status
 >
 > Isso escreve os serviços `kokoro` e `wake-word` e liga o gatilho de
 > instalação (`crond` no Alpine, `james-installer.path` no Debian/Ubuntu).
+
+### Instalar o modelo de linguagem (o `.gguf`)
+
+Sem um modelo de linguagem o assistente escuta e entende a palavra-gatilho, mas
+não responde. A aba **Modelo** resolve isso de três jeitos:
+
+| Como | Quando usar |
+|---|---|
+| **Baixar o recomendado** | o servidor tem internet; é um clique e ele já registra o modelo |
+| **Colar um link** | você quer outro modelo: cole a URL de um `.gguf` e clique em *Baixar* |
+| **Enviar do meu computador** | o servidor não tem internet; escolha o arquivo no navegador |
+
+O link aceito é só `https`, com verificação de destino (não deixa o servidor
+buscar endereços internos da sua rede). Ao terminar, o arquivo é copiado para
+`/models` e registrado no `models.json` automaticamente.
+
+Um modelo de 3B quantizado em `Q4_K_M` ocupa ~2 GB e responde bem em CPU; se a
+máquina tiver GPU, o mesmo arquivo é o que ela carrega. A regra da instalação é
+nunca usar mais de 70% da VRAM da placa — o resto é cache de contexto.
+
+Para ver o que está valendo agora:
+
+```bash
+sudo james-install-component --status
+```
+
+### A palavra-gatilho
+
+O detector fica na CPU e **não acorda a GPU**: ele só escuta. O modelo acústico
+(`packages/wakeword/model/`, 5,3 MB) vai junto do pacote do wake word, com o
+`bpe.model` que define a segmentação da palavra:
+
+```bash
+sudo james-install-component --component wakeword
+```
+
+Para conferir a configuração, os microfones que a máquina enxerga e se o modelo
+combina com a palavra, sem ligar o serviço:
+
+```bash
+james-wake-word --check-only
+```
+
+A palavra vem de `config/wake_word.yaml` — não está escrita no código. Trocar a
+palavra é editar o arquivo e reiniciar o serviço; as GPUs não são tocadas.
+
+#### Testar se o detector ouve a palavra
+
+Grave a palavra num arquivo e passe para o detector. Ele responde com a
+detecção (ou com a ausência dela) e com o custo em CPU:
+
+```bash
+arecord -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 3 -t wav /tmp/teste.wav
+james-wake-word --input-wav /tmp/teste.wav
+```
+
+A saída mostra quantas detecções houve e o RTF (quanto menor que 1, mais rápido
+que o tempo real). Verificado nesta máquina: 6,62 s de áudio em 0,24 s de CPU,
+**RTF 0,037** (~27× tempo real), tudo em CPU.
+
+#### A palavra precisa ser da língua do modelo
+
+O modelo que acompanha o projeto é o `kws-zipformer-gigaspeech-3.3M`, treinado
+em **inglês**. O que foi medido nesta instalação, com áudio sintetizado:
+
+| Palavra | Resultado |
+|---|---|
+| `light up` | **detectado** aos 3,04 s de um áudio de 6,62 s |
+| `hello world` | **detectado** |
+| `assistant` | **detectado** |
+| `assistente` (pt-BR) | **não detectado**, em nenhum limiar testado |
+
+Não é ajuste de sensibilidade: a sequência de sons de "assistente" não existe no
+vocabulário do modelo. Com esse modelo, use uma palavra em inglês, ou instale um
+modelo treinado em português.
+
+#### Usar um modelo de outra língua
+
+Basta copiar os arquivos para `/models/wakeword/` — nada no código fixa idioma
+nem palavra:
+
+```
+/models/wakeword/
+├── encoder-*.onnx      ← o modelo acústico
+├── decoder-*.onnx
+├── joiner-*.onnx
+├── tokens.txt
+└── bpe.model           ← opcional, mas melhora a segmentação
+```
+
+O detector lê o `model_type` do próprio ONNX (`zipformer2`, `zipformer`, `lstm`),
+então não é preciso dizer o tipo na mão. Depois de copiar, ajuste `word` em
+`/config/wake_word.yaml` e reinicie:
+
+```bash
+sudo rc-service wake-word restart      # Alpine
+sudo systemctl restart wake-word.service  # Debian/Ubuntu
+```
+
+#### Ajustar a pronúncia à mão
+
+Se a palavra não existir no vocabulário do modelo, dá para escrever a sequência
+de tokens em vez da palavra. O `config/wake_word.yaml` aceita:
+
+```yaml
+word: "assistente"
+tokens: "▁ A S IS T EN CH I"   # vazio = usa a palavra e o bpe.model
+```
+
+Útil para aproximar um som de outra língua. Os tokens possíveis estão no
+`tokens.txt` do modelo, um por linha, no formato `token número`.
 
 ### É seguro deixar aberto na rede?
 

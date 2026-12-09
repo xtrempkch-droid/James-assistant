@@ -110,6 +110,20 @@ COMPONENTS: tuple[Component, ...] = (
                     "/opt/james-assistant/packages/wakeword/",
         bundle_files=("sherpa-onnx-wake", "wakeword_pt.onnx"),
     ),
+    Component(
+        component_id="audio",
+        name="Audio do microfone (arecord)",
+        purpose="Grava o microfone para o detector de palavra-gatilho. Vem no "
+                "pacote porque a maquina pode nao ter como instalar alsa-utils.",
+        # O shim que o instalador escreve; o binario real fica em lib/james-audio.
+        binary="/usr/local/bin/arecord",
+        # Sem unit: nao e' um servico, e' uma dependencia da palavra-gatilho.
+        unit="",
+        required_paths=("/usr/local/lib/james-audio",),
+        bundle_hint="Copie o pacote de audio para "
+                    "/opt/james-assistant/packages/audio/",
+        bundle_files=("arecord", "libasound.so.2.0.0"),
+    ),
 )
 
 _BY_ID = {component.component_id: component for component in COMPONENTS}

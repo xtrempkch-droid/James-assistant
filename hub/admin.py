@@ -185,7 +185,11 @@ class AdminState:
         self.components = ComponentManager(state_dir=components_dir)  # None = padrao
         state_root = (Path(components_dir) if components_dir is not None
                       else Path("/var/lib/hub/components"))
-        self.catalog = Catalog(self._config_dir, state_root)
+        # O cache do catalogo e' escrito pelo painel (usuario hub). O diretorio
+        # de estado em si e' root:hub de proposito -- para o painel nao poder
+        # trocar os arquivos que o instalador grava -- entao o cache mora num
+        # subdiretorio proprio, que e' hub:hub.
+        self.catalog = Catalog(self._config_dir, state_root / "cache")
         self.downloads = DownloadManager(state_root / "downloads")
         # Intencao "instalar quando o download terminar", por componente.
         self._pending_install: dict[str, str] = {}

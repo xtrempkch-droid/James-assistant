@@ -24,6 +24,10 @@ After=james-affinity.service
 Type=simple
 User=hub
 Group=hub
+# Definir Group= impede o systemd de inicializar os grupos suplementares, e
+# /dev/snd/* e' root:audio 0660. Sem esta linha o detector sobe e recebe
+# "Permission denied" ao abrir o microfone.
+SupplementaryGroups=audio
 
 # CPUAffinity NAO e' fixado aqui de proposito. O valor depende do perfil E
 # do hardware: um perfil que pede mais nucleos do que a maquina tem faz o

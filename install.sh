@@ -265,6 +265,20 @@ ensure_user() {
     log "usuario hub criado"
 }
 
+# /dev/snd/* e' root:audio 0660: o Hub (usuario hub) so' grava o microfone se
+# estiver neste grupo. Feito na instalacao base e de novo ao instalar o pacote
+# de audio, para maquinas que ja' estavam instaladas.
+ensure_audio_group() {
+    if ! grep -q "^audio:" /etc/group; then
+        groupadd -r audio 2>/dev/null || addgroup -S audio 2>/dev/null || true
+    fi
+    if id -nG hub 2>/dev/null | tr ' ' '\n' | grep -qx audio; then
+        return 0
+    fi
+    usermod -a -G audio hub 2>/dev/null || addgroup hub audio 2>/dev/null || true
+    log "usuario hub adicionado ao grupo audio"
+}
+
 ensure_dirs() {
     local dirs=(
         "$CONFIG_DIR" "$CONFIG_DIR/profiles"
@@ -275,7 +289,7 @@ ensure_dirs() {
         # painel). O admin.service escreve em requests/; james-installer.path
         # observa esse diretorio e dispara a unit privilegiada.
         "$COMPONENTS_DIR" "$COMPONENTS_DIR/requests" "$COMPONENTS_DIR/downloads"
-        "$PACKAGES_DIR"
+        "$COMPONENTS_DIR/cache" "$PACKAGES_DIR"
         /usr/share/james-assistant
         /usr/local/bin
     )
@@ -296,10 +310,12 @@ ensure_dirs() {
     # "outros" fora.
     chown root:hub "$COMPONENTS_DIR" 2>/dev/null || true
     chmod 0755 "$COMPONENTS_DIR" 2>/dev/null || true
-    # requests/ e downloads/ sao escritos pelo painel (usuario hub); o pai fica
-    # com root para o painel nao poder criar outros diretorios nem trocar os
-    # arquivos de estado que o instalador grava.
-    for sub in requests downloads; do
+    # requests/, downloads/ e cache/ sao escritos pelo painel (usuario hub); o
+    # pai fica com root para o painel nao poder criar outros diretorios nem
+    # trocar os arquivos de estado que o instalador grava. cache/ guarda a
+    # ultima consulta ao catalogo (inclusive as falhas), para o painel nao pagar
+    # o timeout de rede a cada carregamento de pagina.
+    for sub in requests downloads cache; do
         chown hub:hub "$COMPONENTS_DIR/$sub" 2>/dev/null || true
         chmod 0750 "$COMPONENTS_DIR/$sub" 2>/dev/null || true
     done
@@ -835,10 +851,18 @@ description="James-assistant wake word"
 # james-wake-word traduz, lendo a palavra de /config/wake_word.yaml.
 command="/usr/local/bin/james-wake-word"
 command_args="--model /models/wakeword --output-pipe /run/wake-word/event.pipe"
-command_user="hub:hub"
+# Grupo primario 'audio' de proposito: /dev/snd/* e' root:audio 0660 e o
+# supervise-daemon nao inicializa grupos suplementares -- com "hub:hub" o
+# detector sobe, mas recebe "Permission denied" ao abrir o microfone.
+command_user="hub:audio"
 supervisor=supervise-daemon
 respawn_delay=5
-respawn_max=0
+# 0 significaria reiniciar para sempre. Uma falha permanente (modelo ausente,
+# por exemplo) virava um laco de 5 s enchando /var/log indefinidamente; medido
+# no servidor real. 10 tentativas em 5 min e' espaco para um tropeco passageiro
+# e depois o openrc marca o servico como falho, que e' o que o painel mostra.
+respawn_max=10
+respawn_period=300
 pidfile="/run/wake-word.pid"
 output_log="/var/log/wake-word.log"
 error_log="/var/log/wake-word.log"
@@ -1232,6 +1256,7 @@ main() {
     require_root
     ensure_python
     ensure_user
+    ensure_audio_group
 
     if [ "$SERVICES_ONLY" -eq 1 ]; then
         # stage_repo garante que $OPT_DIR tem as units que vamos copiar; sem

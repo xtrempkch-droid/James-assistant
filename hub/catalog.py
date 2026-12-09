@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 
 GITHUB_API = "https://api.github.com"
 CACHE_TTL_S = 6 * 3600
+# Quando a consulta falha (maquina sem internet, cota da API esgotada) guardamos
+# a falha por menos tempo. Sem isso cada abertura do painel pagava o timeout
+# inteiro: medido no servidor real, GET /admin levava 5011 ms -- 5 s de tela em
+# branco por nao ter internet. Com o cache negativo volta a ser instantaneo.
+FAILURE_TTL_S = 300
 HTTP_TIMEOUT_S = 15.0
 USER_AGENT = "James-assistant/1.0"
 COMPONENT_SOURCES_FILE = "component-sources.json"
@@ -193,12 +198,17 @@ class Catalog:
         return block if isinstance(block, dict) else {}
 
     def _read_cache(self, component_id: str) -> dict:
-        """Entrada de cache ainda valida, ou ``{}``."""
+        """Entrada de cache ainda valida, ou ``{}``.
+
+        Uma falha registrada vale ``FAILURE_TTL_S``; um sucesso vale
+        ``CACHE_TTL_S``.
+        """
         cache = _read_json(self._cache_path)
         entry = cache.get(component_id)
         if not isinstance(entry, dict):
             return {}
-        if time.time() - float(entry.get("_cached_ts") or 0) > CACHE_TTL_S:
+        ttl = FAILURE_TTL_S if entry.get("_failed") else CACHE_TTL_S
+        if time.time() - float(entry.get("_cached_ts") or 0) > ttl:
             return {}
         return entry
 
@@ -215,7 +225,10 @@ class Catalog:
                            encoding="utf-8")
             tmp.replace(self._cache_path)
         except OSError as exc:
-            logger.debug("nao consegui gravar o cache do catalogo: %s", exc)
+            # Nao e' detalhe: sem o cache o painel pagina em 5 s (o timeout da
+            # API). Ja' passou despercebido uma vez por estar em debug.
+            logger.warning("%s: nao consegui gravar o cache do catalogo: %s",
+                           self._cache_path, exc)
 
     def _github_releases(self, repo: str) -> list[dict]:
         """Lista de releases do repositorio (pode levantar ``DownloadError``)."""
@@ -248,6 +261,11 @@ class Catalog:
 
         if not refresh:
             cached = self._read_cache(component_id)
+            if cached.get("_failed"):
+                return ReleaseResolution(
+                    component_id, fallback_tag, "fallback",
+                    _items_from_fallback(repo, fallback_tag, assets),
+                    [str(cached.get("_note") or "sem acesso a internet")])
             if cached and cached.get("tag"):
                 return ReleaseResolution(component_id, str(cached["tag"]), "cache",
                                          _items_from_assets(cached.get("assets"), assets),
@@ -282,6 +300,8 @@ class Catalog:
                          "usando a versao fixa")
             logger.warning("resolucao de %s falhou: %s", component_id, exc)
 
+        self._write_cache(component_id, {"_failed": True,
+                                         "_note": notes[-1] if notes else ""})
         items = _items_from_fallback(repo, fallback_tag, assets)
         return ReleaseResolution(component_id, fallback_tag, "fallback", items, notes)
 
