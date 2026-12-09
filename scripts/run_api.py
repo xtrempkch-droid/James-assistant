@@ -21,12 +21,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from hub import __version__
-from hub.api import HubState, serve
+from hub.api import SOCKET_PORT, HubState, serve
 
 logger = logging.getLogger("scripts.run_api")
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
+DEFAULT_SOCKET_PORT = SOCKET_PORT
 DEFAULT_CONFIG_DIR = "/config"
 DEFAULT_MEMORIA_DIR = "/memoria"
 DEFAULT_SCHEMA_DIR = "/usr/share/james-assistant/schemas"
@@ -43,7 +44,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--host", default=DEFAULT_HOST,
                         help=f"bind address (default {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
-                        help=f"porta (default {DEFAULT_PORT})")
+                        help=f"porta HTTP (default {DEFAULT_PORT})")
+    parser.add_argument("--socket-port", type=int, default=DEFAULT_SOCKET_PORT,
+                        help=f"porta do socket TCP com linha JSON (default "
+                             f"{DEFAULT_SOCKET_PORT}; 0 desliga)")
     parser.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR,
                         help=f"diretorio de configuracao (default {DEFAULT_CONFIG_DIR})")
     parser.add_argument("--memoria-dir", default=DEFAULT_MEMORIA_DIR,
@@ -68,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FATAL
 
     try:
-        serve(state, host=args.host, port=args.port)
+        serve(state, host=args.host, port=args.port,
+              socket_port=args.socket_port)
     except KeyboardInterrupt:
         logger.info("interrompido pelo usuario")
         return EXIT_OK

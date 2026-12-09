@@ -14,11 +14,12 @@ Se você é quem está desenvolvendo o projeto, o guia técnico é o
 ## 1. O que a sua máquina está rodando
 
 O James-assistant é um servidor que fica ligado na sua rede local. Ele escuta
-em três portas:
+nestas portas:
 
 | Porta | O que é | Precisa de senha? |
 |---|---|---|
-| `8080` | **Hub** — é por aqui que os aparelhos da casa conversam com ele | sim, `X-API-Key` |
+| `8080` | **Hub (HTTP)** — é por aqui que os aparelhos da casa conversam com ele | sim, `X-API-Key` |
+| `5001` | **Hub (socket TCP)** — o mesmo Hub, para aparelho sem pilha HTTP | sim, `X-API-Key` |
 | `8090` | **Painel admin** — ajustar o sistema sem terminal | sim, usuário e senha |
 | `22` | **SSH** — acesso ao terminal, para você administrar | sim, usuário `hub` |
 
@@ -333,7 +334,49 @@ curl -s http://192.168.0.3:8080/v1/models
 ```
 
 `available: false` quer dizer que o `.gguf` ainda não está em `/models` ou que o
-programa que o carrega (`llama-server`) não está instalado.
+processo que o carrega (`llama-server`) não está de pé. No Alpine isso tinha uma
+causa específica: existia a unit do `systemd` mas **nenhum** serviço equivalente
+no `openrc`, então o modelo nunca era carregado. Hoje o `install.sh` escreve um
+serviço por GPU (`llama-server-0`, `llama-server-1`, …) e o habilita. Se
+`available` continuar `false`:
+
+```bash
+sudo rc-service llama-server-0 status      # Alpine
+sudo tail -20 /var/log/llama-0.log         # por que nao subiu
+sudo /opt/james-assistant/install.sh --services-only   # recria os servicos
+```
+
+### Abrir a base da URL
+
+Abrir `http://192.168.0.3:8080/` no navegador devolve um **índice em JSON** com
+todas as rotas, o cabeçalho de autenticação e a porta do socket. É o jeito mais
+rápido de confirmar que o Hub está no ar — antes essa URL devolvia `404`, o que
+parecia "serviço fora do ar" com o serviço funcionando.
+
+### Por socket TCP (porta 5001)
+
+O mesmo Hub também atende em socket puro, uma linha JSON de cada vez, para
+aparelhos que não têm pilha HTTP:
+
+```bash
+printf '{"api_key":"COLE_A_CHAVE_AQUI","path":"/v1/health"}\n' | nc 192.168.0.3 5001
+```
+
+```json
+{"status": 200, "body": {"ok": true, "version": "1.0.0", "models": {...}}}
+```
+
+As rotas e a chave são as mesmas do HTTP. Só o áudio fica de fora (é WAV, não
+cabe numa linha de texto).
+
+> **O endereço é o da máquina.** Use sempre o IP que a máquina tem na sua rede
+> — `192.168.0.3` na instalação padrão. Se você vê outro endereço no seu
+> cliente (por exemplo `192.168.1.2`), é o IP do computador *cliente*: o Hub não
+> escuta ali. Para conferir o IP da máquina:
+>
+> ```bash
+> ip -4 -o addr show | grep -v " lo "
+> ```
 
 ### Fazer uma pergunta de texto
 
@@ -346,14 +389,23 @@ curl -s -X POST http://192.168.0.3:8080/v1/ask \
   -d '{"input_mode":"text","input_text":"que horas sao","response_mode":"text"}'
 ```
 
-Enquanto não houver modelo carregado, a resposta é:
+Com o modelo carregado a resposta é (medida nesta instalação, CPU, Qwen2.5-3B
+Q4_K_M — 971 ms):
+
+```json
+{"ok": true, "window_id": "w_..._testepc___anon__", "turn_num": 1,
+ "response_text": "2+2 igual a 4.", "response_audio_b64": null,
+ "latency_ms": 971, "model": "assistente-principal"}
+```
+
+Se a resposta for:
 
 ```json
 {"ok": false, "error": "servico indisponivel", "detail": "modelo 'assistente-principal' indisponivel"}
 ```
 
-**Isso não é defeito.** É o Hub recusando um pedido que ele não conseguiria
-atender, em vez de travar. Veja a seção 11.
+é o Hub recusando um pedido que ele não conseguiria atender, em vez de travar —
+o `llama-server` não está de pé. Veja a seção 11.
 
 ---
 

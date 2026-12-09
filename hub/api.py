@@ -78,6 +78,47 @@ def _utcnow() -> datetime.datetime:
     return datetime.datetime.utcnow()
 
 
+# Porta do socket TCP (linha JSON). Fica ao lado do HTTP porque os satelites
+# simples -- microcontrolador sem pilha HTTP, netcat, script de teste -- nao
+# tem cliente HTTP a mao. Mesma autenticacao: X-API-Key no corpo ou no cabecalho.
+SOCKET_PORT = 5001
+
+
+def api_index() -> dict:
+    """Descricao da API, segura para mostrar sem autenticacao."""
+    return {
+        "service": "james-assistant",
+        "version": __version__,
+        "git_commit": GIT_COMMIT,
+        "auth": {
+            "header": "X-API-Key",
+            "note": "toda rota /v1 exige a chave; cada chave identifica um "
+                    "device_id e o canal de audio de volta",
+        },
+        "endpoints": [
+            {"method": "GET", "path": "/v1/health", "auth": False,
+             "purpose": "sinal de vida e disponibilidade de cada modelo"},
+            {"method": "GET", "path": "/v1/version", "auth": False,
+             "purpose": "versao e commit"},
+            {"method": "GET", "path": "/v1/models", "auth": False,
+             "purpose": "modelos do registry com estado"},
+            {"method": "GET", "path": "/v1/greeting", "auth": True,
+             "purpose": "saudacao em audio (WAV) para o device"},
+            {"method": "GET", "path": "/v1/chime", "auth": True,
+             "purpose": "bipe de confirmacao (WAV)"},
+            {"method": "POST", "path": "/v1/ask", "auth": True,
+             "purpose": "pergunta em texto; devolve a resposta"},
+            {"method": "POST", "path": "/v1/forget", "auth": True,
+             "purpose": "apaga memoria de um intervalo"},
+        ],
+        "socket": {
+            "port": SOCKET_PORT,
+            "protocol": "uma requisicao JSON por linha; uma resposta JSON por linha",
+            "example": '{"api_key": "<chave>", "path": "/v1/health"}',
+        },
+    }
+
+
 class HubState:
     """Dependencias do Hub ja construidas e prontas para servir.
 
@@ -447,6 +488,22 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
 # --------------------------- HTTP plumbing --------------------------------
 
 
+def _handle_forget_impl(state: "HubState", body: dict) -> dict:
+    """Valida e executa ``/v1/forget``; ``ValueError`` quando o corpo e' invalido.
+
+    Separado do handler HTTP para o socket TCP reusar a mesma regra -- duas
+    validacoes diferentes para o mesmo verbo acabariam divergindo.
+    """
+    date_from, date_to = body.get("date_from"), body.get("date_to")
+    target = body.get("device_id")
+    if not isinstance(date_from, str) or not isinstance(date_to, str):
+        raise ValueError("date_from e date_to sao obrigatorios (YYYY-MM-DD)")
+    if target is not None and not isinstance(target, str):
+        raise ValueError("device_id deve ser string")
+    counts = state.memory.forget(date_from, date_to, target or None)
+    return {"ok": True, "counts": counts}
+
+
 class HubRequestHandler(http.server.BaseHTTPRequestHandler):
     """Handler HTTP do Hub; ``hub_state`` e injetado por :func:`serve`."""
 
@@ -561,7 +618,12 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         status = 200
 
         try:
-            if route == "/v1/health":
+            if route in ("/", "/v1"):
+                # Sem isso, abrir http://<maquina>:8080/ dava 404 e parecia que
+                # o Hub estava fora do ar. O indice prova que ele responde e diz
+                # o que existe.
+                self._send_json(200, api_index())
+            elif route == "/v1/health":
                 self._send_json(200, self._health_payload(state))
             elif route == "/v1/version":
                 self._send_json(200, {"version": __version__, "git_commit": GIT_COMMIT})
@@ -709,18 +771,8 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         if error or body is None:
             return error or 400, label
 
-        date_from, date_to = body.get("date_from"), body.get("date_to")
-        target = body.get("device_id")
-        if not isinstance(date_from, str) or not isinstance(date_to, str):
-            self._send_error(400, "requisicao invalida",
-                             "date_from e date_to sao obrigatorios (YYYY-MM-DD)")
-            return 400, label
-        if target is not None and not isinstance(target, str):
-            self._send_error(400, "requisicao invalida", "device_id deve ser string")
-            return 400, label
-
         try:
-            counts = state.memory.forget(date_from, date_to, target or None)
+            result = _handle_forget_impl(state, body)
         except ValueError as exc:
             self._send_error(400, "requisicao invalida", str(exc))
             return 400, label
@@ -729,22 +781,36 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_error(500, "erro interno")
             return 500, label
 
-        self._send_json(200, {"ok": True, "counts": counts})
+        self._send_json(200, result)
         return 200, label
 
 
 # ------------------------------- servidor ---------------------------------
 
 
-def serve(state: HubState, host: str = "127.0.0.1", port: int = 8080) -> None:
+def serve(state: HubState, host: str = "127.0.0.1", port: int = 8080,
+          socket_port: int = SOCKET_PORT, socket_host: str = "0.0.0.0") -> None:
     """Sobe o Hub e bloqueia ate SIGTERM/SIGINT.
 
     Cada pedido roda em sua thread; o shutdown roda em outra porque
     ``shutdown()`` nao pode ser chamado de dentro do ``serve_forever()``.
+
+    O socket TCP (linha JSON) sobe na mesma chamada, em thread propria. Ele
+    existe para os satelites sem pilha HTTP e usa a mesma autenticacao. Falha ao
+    abrir a porta dele nao impede o HTTP: um recurso opcional nao derruba o
+    principal.
     """
     HubRequestHandler.hub_state = state
     server = http.server.ThreadingHTTPServer((host, port), HubRequestHandler)
     server.daemon_threads = True
+
+    stop = threading.Event()
+    if socket_port > 0:
+        from hub import tcpsocket
+        threading.Thread(
+            target=tcpsocket.serve,
+            args=(state, socket_host, socket_port, stop),
+            name="hub-socket", daemon=True).start()
 
     def _shutdown(signum: int, _frame: object) -> None:
         logger.info("sinal %d recebido; encerrando o Hub", signum)
@@ -764,6 +830,7 @@ def serve(state: HubState, host: str = "127.0.0.1", port: int = 8080) -> None:
     except KeyboardInterrupt:
         logger.info("interrompido pelo teclado")
     finally:
+        stop.set()
         server.server_close()
         try:
             state.memory.close()

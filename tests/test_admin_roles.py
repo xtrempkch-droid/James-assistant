@@ -1003,6 +1003,128 @@ class WakeWordWrapperTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             load_wake_config(self.dir / "nao-existe.yaml")
 
+# ------------------------- socket TCP e indice da API ----------------------
+
+
+class ApiIndexTests(unittest.TestCase):
+    """`/` e `/v1` precisam dizer o que existe, nao devolver 404.
+
+    No servidor real, abrir http://192.168.0.3:8080/ devolvia 404 e a conclusao
+    obvia era "o Hub esta fora do ar" -- o servico estava no ar o tempo todo.
+    """
+
+    def test_index_lists_the_endpoints(self) -> None:
+        from hub.api import api_index
+        payload = api_index()
+        paths = {entry["path"] for entry in payload["endpoints"]}
+        self.assertIn("/v1/health", paths)
+        self.assertIn("/v1/ask", paths)
+        self.assertEqual(payload["auth"]["header"], "X-API-Key")
+        self.assertTrue(payload["socket"]["port"])
+
+    def test_index_does_not_leak_device_keys(self) -> None:
+        """O indice e' publico: nada de chave real nem nome de device."""
+        import json as _json
+        import re
+        from hub.api import api_index
+        text = _json.dumps(api_index())
+        # A palavra "api_key" aparece no exemplo do socket, de proposito. O que
+        # nao pode aparecer e' um valor com cara de chave (32 hexadecimais) nem
+        # o nome de um device cadastrado.
+        self.assertIsNone(re.search(r"[0-9a-f]{32}", text))
+        for name in ("sala", "quarto", "cozinha_esp32", "testepc"):
+            self.assertNotIn(name, text)
+
+
+class TcpSocketProtocolTests(unittest.TestCase):
+    """O socket e' um transporte alternativo para o mesmo contrato."""
+
+    def _state(self, devices: dict | None = None):
+        """HubState sem tocar em /memoria nem no banco.
+
+        `handle_request` autentica antes de despachar, entao o estado precisa de
+        um DeviceStore de verdade -- um stub esconderia justamente a regra de
+        autenticacao que e' compartilhada com o HTTP.
+        """
+        from hub.api import HubState
+        state = HubState.__new__(HubState)  # nao roda __init__ (abre /memoria)
+
+        class _Devices:
+            def __init__(self, entries: dict) -> None:
+                self._by_key = entries
+
+            def get_by_api_key(self, key: str):
+                return self._by_key.get(key)
+
+        state.devices = _Devices(devices or {})
+        return state
+
+    def test_parse_rejects_garbage(self) -> None:
+        from hub.tcpsocket import ProtocolError, _parse_request
+        for payload in (b"", b"nao e json", b"[]", b'{"path": "sem-barra"}'):
+            with self.assertRaises(ProtocolError):
+                _parse_request(payload)
+
+    def test_parse_accepts_a_request(self) -> None:
+        from hub.tcpsocket import _parse_request
+        request = _parse_request(b'{"api_key": "k", "path": "/v1/health"}')
+        self.assertEqual(request["path"], "/v1/health")
+
+    def test_api_key_goes_into_the_same_header_as_http(self) -> None:
+        """A chave do TCP e' a mesma do HTTP: um lugar so' de autenticacao."""
+        from hub.tcpsocket import _headers
+        self.assertEqual(_headers({"api_key": "abc"}), {"X-API-Key": "abc"})
+        self.assertEqual(_headers({"x-api-key": "abc"}), {"X-API-Key": "abc"})
+        self.assertEqual(_headers({}), {})
+
+    def test_unknown_route_is_404_not_a_crash(self) -> None:
+        from hub.tcpsocket import handle_request
+        state = self._state({"k": {"device_id": "teste", "enabled": True}})
+        response = handle_request(state, {"path": "/v1/nao-existe",
+                                          "api_key": "k"})
+        self.assertEqual(response["status"], 404)
+        self.assertFalse(response["body"]["ok"])
+
+    def test_audio_routes_explain_themselves(self) -> None:
+        """WAV nao cabe numa linha JSON: o cliente precisa saber por que."""
+        from hub.tcpsocket import handle_request
+        state = self._state({"k": {"device_id": "teste", "enabled": True}})
+        response = handle_request(state, {"path": "/v1/greeting",
+                                          "api_key": "k"})
+        self.assertEqual(response["status"], 400)
+        self.assertIn("HTTP", response["body"]["detail"])
+
+    def test_protected_route_rejects_a_bad_key(self) -> None:
+        """Chave errada em rota protegida e' 401 -- igual ao HTTP."""
+        from hub.tcpsocket import handle_request
+        state = self._state({"k": {"device_id": "teste", "enabled": True}})
+        response = handle_request(state, {"path": "/v1/ask", "api_key": "outra",
+                                          "body": {"input_text": "oi"}})
+        self.assertEqual(response["status"], 401)
+
+    def test_models_is_public_like_http(self) -> None:
+        """Divergir entre os transportes confunde quem testa por um e usa no outro."""
+        from hub.tcpsocket import handle_request
+        state = self._state()
+        state.registry = type("R", (), {"all": staticmethod(lambda: [])})()
+        self.assertEqual(handle_request(state, {"path": "/v1/models"})["status"], 200)
+
+    def test_index_is_public_over_the_socket(self) -> None:
+        from hub.tcpsocket import handle_request
+        response = handle_request(self._state(), {"path": "/"})
+        self.assertEqual(response["status"], 200)
+        self.assertEqual(response["body"]["service"], "james-assistant")
+
+
+class ForgetBodyTests(unittest.TestCase):
+    """A validacao de /v1/forget e' uma so', usada pelo HTTP e pelo socket."""
+
+    def test_missing_dates_is_value_error(self) -> None:
+        from hub.api import _handle_forget_impl
+        state = type("S", (), {"memory": None})()
+        with self.assertRaises(ValueError):
+            _handle_forget_impl(state, {"device_id": "sala"})
+
 
 if __name__ == "__main__":
     unittest.main()

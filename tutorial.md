@@ -176,9 +176,15 @@ sudo rc-service james-admin start
 | Porta | Processo | Quem fala com ele | Auth |
 |---|---|---|---|
 | `:8080` | Hub (`hub.service`) | devices na rede local | `X-API-Key` |
+| `:5001` | Hub, socket TCP | satélites sem pilha HTTP | `X-API-Key` (na linha) |
 | `:8090` | Admin (`admin.service`) | você, no loopback | login + cookie |
 | `:8880` | Kokoro TTS | só o Hub | nenhum (loopback) |
-| `:8081+` | `llama-server@N` | só o Hub | nenhum (loopback) |
+| `:8081+` | `llama-server` (um por GPU) | só o Hub | nenhum (loopback) |
+
+As portas `:8080` e `:5001` são o **mesmo** Hub, com a mesma autenticação e as
+mesmas rotas — mudam só o transporte. `http://<ip>:8080/` e `http://<ip>:8080/v1`
+devolvem um índice em JSON com todas as rotas, para não deixar dúvida sobre o
+que existe quando se abre a base da URL no navegador.
 
 Nenhum device fala com o `llama-server` direto. O Hub é a única porta de
 entrada, e tudo o que roda fora do loopback passa por `X-API-Key`.
@@ -197,7 +203,28 @@ cd /opt/james-assistant && python3 -m scripts.detect_gpu --config-dir /config
 ```
 
 `/v1/health` sem auth retorna `ok`, `uptime_s`, `version` e um objeto
-`models` com `available` e `queue_size` por modelo. Se um modelo estiver
+`models` com `available` e `queue_size` por modelo.
+
+### Socket TCP (porta 5001)
+
+Para quem não tem cliente HTTP à mão (microcontrolador, `nc`, script de teste),
+o mesmo Hub atende em socket puro: **uma requisição JSON por linha, uma resposta
+JSON por linha**.
+
+```bash
+printf '{"api_key":"<chave>","path":"/v1/ask","body":{"input_text":"oi","input_mode":"text"}}\n' \
+  | nc 192.168.0.3 5001
+```
+
+```json
+{"status": 200, "body": {"ok": true, "response_text": "Olá! ...", "model": "assistente-principal"}}
+```
+
+Rotas e autenticação são idênticas às do HTTP: `/v1/health`, `/v1/version` e
+`/v1/models` são públicas; `/v1/ask` e `/v1/forget` exigem a chave, enviada como
+`"api_key"` no JSON (ou no cabeçalho `X-API-Key`, se o cliente o mandar). Áudio
+(`/v1/greeting`, `/v1/chime`) só existe no HTTP, porque é stream WAV e não cabe
+numa linha de texto. Se um modelo estiver
 `available: false`, veja a Seção 9.
 
 ## 3. Cadastrando devices

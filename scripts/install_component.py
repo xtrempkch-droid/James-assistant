@@ -409,7 +409,53 @@ def install_llama(bundle: Path, downloaded: list[Path] | None = None,
     _log(f"  verificado: {version}")
 
     service_reload()
+    restart_llama_services()
     _log("llama-server instalado. O .gguf vai em /models; veja o README.")
+
+
+def llama_gpus() -> list[int]:
+    """Indices de GPU que tem modelo llm com porta em ``models.json``."""
+    try:
+        payload = json.loads(Path("/config/models.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    gpus: set[int] = set()
+    for model in payload.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        raw = model.get("gpu")
+        if isinstance(raw, int) and model.get("port") and model.get("model_file"):
+            if str(model.get("role") or "llm") == "llm":
+                gpus.add(raw)
+    return sorted(gpus)
+
+
+def restart_llama_services() -> None:
+    """(Re)inicia o llama-server de cada GPU depois de instalar binario/modelo.
+
+    Sem isto o modelo entra em /models e nada acontece: o Hub continua
+    respondendo 503 "modelo indisponivel" e o operador nao tem como saber que
+    faltou reiniciar. Foi o que aconteceu no servidor real -- o .gguf estava em
+    /models e o painel dizia que o componente estava instalado.
+    """
+    gpus = llama_gpus()
+    if not gpus:
+        _log("  nenhum modelo llm em /config/models.json; llama-server nao iniciado")
+        return
+    for gpu in gpus:
+        if _have("systemctl"):
+            _run(["systemctl", "enable", "--now", f"llama-server@{gpu}.service"],
+                 check=False)
+            _run(["systemctl", "restart", f"llama-server@{gpu}.service"], check=False)
+        elif _have("rc-service"):
+            script = Path(f"/etc/init.d/llama-server-{gpu}")
+            if not script.is_file():
+                _log(f"  {script} ausente; rode 'install.sh --services-only' para "
+                     f"criar o servico da gpu {gpu}")
+                continue
+            _run(["rc-update", "add", f"llama-server-{gpu}", "default"], check=False)
+            _run(["rc-service", f"llama-server-{gpu}", "restart"], check=False)
+        _log(f"  llama-server da gpu {gpu} (re)iniciado")
 
 
 def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
@@ -623,6 +669,8 @@ def promote_model(downloaded: list[Path], save_as: str) -> str:
     else:
         message += f"; models.json espera exatamente este arquivo ({registry})"
         _log(f"  models.json referencia {registry}")
+    # O modelo so' entra em memoria quando o llama-server reinicia.
+    restart_llama_services()
     return message
 
 

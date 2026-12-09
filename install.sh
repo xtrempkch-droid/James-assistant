@@ -889,6 +889,85 @@ INIT
     # que o binario existe. Quem faz `rc-update add` e' o instalador de
     # componentes, ao terminar com sucesso.
     log "init scripts de componente escritos: kokoro, wake-word"
+
+    write_openrc_llama_scripts
+}
+
+# Equivalente openrc de `llama-server@.service`: um servico por GPU.
+#
+# Faltava por completo. No Alpine o Hub subia, /v1/health respondia e todo
+# modelo aparecia "available": false -- porque nada nunca iniciava o
+# llama-server: a unit do systemd nao existe no openrc e nenhum script a
+# substituia. Resultado pratico: /v1/ask respondia 503 "modelo indisponivel"
+# para sempre.
+#
+# As GPUs sao descobertas em /config/models.json (campo "gpu"), nao no hardware:
+# e' o mesmo criterio do ExecCondition da unit, e assim uma maquina CPU-only com
+# "gpu": 0 tambem sobe (o llama.cpp ignora -ngl sem GPU).
+write_openrc_llama_scripts() {
+    local gpus
+    gpus=$(python3 - <<'PY' 2>/dev/null
+import json
+try:
+    models = json.load(open("/config/models.json")).get("models") or []
+except (OSError, ValueError):
+    models = []
+seen = sorted({int(m["gpu"]) for m in models
+               if str(m.get("gpu", "")).isdigit() and m.get("model_file")
+               and m.get("port")})
+print(" ".join(str(g) for g in seen))
+PY
+)
+    if [ -z "$gpus" ]; then
+        warn "nenhum modelo com gpu/porta em /config/models.json; llama-server nao sera' habilitado"
+        return 0
+    fi
+
+    local gpu index
+    for gpu in $gpus; do
+        cat > "/etc/init.d/llama-server-$gpu" <<INIT
+#!/sbin/openrc-run
+# Gerado por install.sh - llama-server da GPU $gpu (porta vem de /config/models.json).
+description="James-assistant llama-server (gpu $gpu)"
+# run_llama faz execvp: o PID acompanhado e' o do llama-server de verdade.
+command="/usr/bin/python3"
+command_args="-m scripts.run_llama --gpu $gpu"
+directory="/opt/james-assistant"
+# CUDA_VISIBLE_DEVICES separa as placas: 1 GPU = 1 instancia, sem tensor split.
+env="CUDA_VISIBLE_DEVICES=$gpu HIP_VISIBLE_DEVICES=$gpu"
+command_user="hub:hub"
+supervisor=supervise-daemon
+respawn_delay=10
+respawn_max=10
+respawn_period=600
+pidfile="/run/llama-$gpu.pid"
+output_log="/var/log/llama-$gpu.log"
+error_log="/var/log/llama-$gpu.log"
+
+depend() {
+    need net
+    # Carregar um GGUF de 2-5 GB depende de /models estar montado.
+    after localmount
+    # O Hub responde 503 enquanto o modelo nao carrega; subir depois e' o
+    # esperado (o Hub atende /v1/health desde o primeiro segundo).
+    before james-hub
+}
+
+start_pre() {
+    checkpath --directory --owner hub:hub --mode 0750 /run/llama
+    touch "\$output_log"
+    chown hub:hub "\$output_log"
+}
+INIT
+        chmod 0755 "/etc/init.d/llama-server-$gpu"
+        if [ -x /usr/local/bin/llama-server ]; then
+            rc-update add "llama-server-$gpu" default >/dev/null 2>&1 \
+                || warn "nao consegui habilitar llama-server-$gpu"
+            log "llama-server-$gpu habilitado (modelo em /config/models.json)"
+        else
+            log "llama-server-$gpu escrito; sobe quando o binario existir"
+        fi
+    done
 }
 
 # OpenRC nao tem equivalente ao `.path` do systemd: nao existe um observador de
