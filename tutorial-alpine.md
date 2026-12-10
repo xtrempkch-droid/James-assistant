@@ -373,6 +373,11 @@ tokens: ""          # opcional: escrever a pronúncia à mão
 Trocar a palavra é editar o arquivo e reiniciar `wake-word`. As GPUs não são
 tocadas.
 
+> **Tudo sobre a palavra-gatilho está em
+> [tutorial-palavra-gatilho.md](tutorial-palavra-gatilho.md)** — como testar sem
+> falar na máquina, o que fazer quando não dispara, por que a língua do modelo
+> manda, e como instalar um modelo de português.
+
 ---
 
 ## 10. A API (para aparelhos)

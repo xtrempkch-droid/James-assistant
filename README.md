@@ -18,6 +18,10 @@ Cada tutorial cobre, do zero: gravar o pendrive, abrir em máquina virtual,
 primeiro boot, login, colocar o modelo `.gguf`, conversar por texto, painel web,
 serviços, componentes e solução de problemas.
 
+A palavra-gatilho tem um tutorial próprio, porque é a parte que mais confunde —
+ela funciona sem erro aparente mesmo quando não ouve nada:
+[tutorial-palavra-gatilho.md](tutorial-palavra-gatilho.md).
+
 > **Quer que ele fale?** Use Ubuntu. O motor da voz (`onnxruntime`) só é
 > publicado compilado para glibc; não há como carregá-lo em Alpine/musl. No
 > Alpine o assistente conversa por texto, painel e API — mas não fala.
@@ -602,6 +606,9 @@ conhecimento de Linux):
   `systemctl`, e a voz (Kokoro) funcionando.
 - [`tutorial-alpine.md`](tutorial-alpine.md) - **imagem Alpine**: openrc,
   `rc-service`, e a explicação de por que a voz não roda ali.
+- [`tutorial-palavra-gatilho.md`](tutorial-palavra-gatilho.md) - **a palavra que
+  acorda o assistente**: como testar, como trocar, por que a língua importa e
+  como instalar um modelo de outro idioma.
 
 **Operar ou desenvolver** — vale para as duas:
 

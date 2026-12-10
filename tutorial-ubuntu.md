@@ -397,6 +397,11 @@ sensitivity: 0.6
 tokens: ""          # opcional: escrever a pronúncia à mão
 ```
 
+> **Tudo sobre a palavra-gatilho está em
+> [tutorial-palavra-gatilho.md](tutorial-palavra-gatilho.md)** — como testar sem
+> falar na máquina, o que fazer quando não dispara, por que a língua do modelo
+> manda, e como instalar um modelo de português.
+
 ---
 
 ## 11. A API (para aparelhos)

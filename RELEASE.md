@@ -45,6 +45,10 @@ Os dois tutoriais cobrem: gravar o pendrive, abrir em máquina virtual, primeiro
 boot, login, colocar o modelo `.gguf`, conversar por texto, abrir o painel,
 instalar componentes e resolver os problemas mais comuns.
 
+A palavra-gatilho tem um terceiro tutorial, mais detalhado, porque é a parte que
+falha em silêncio (o serviço fica `started` mesmo sem ouvir nada):
+[tutorial-palavra-gatilho.md](https://github.com/xtrempkch-droid/James-assistant/blob/main/tutorial-palavra-gatilho.md)
+
 ## Gravação
 
 **Atenção:** o comando abaixo apaga o pendrive inteiro. Confira o `/dev/sdX` com

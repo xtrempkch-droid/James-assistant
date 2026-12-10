@@ -1500,5 +1500,65 @@ class WebHealthExposureTests(unittest.TestCase):
         self.assertIs(payload["internet"]["enabled"], False)
 
 
+class WakeWordDocumentationTests(unittest.TestCase):
+    """O tutorial da palavra-gatilho cita comandos e saidas concretas.
+
+    Estes testes existem para o texto nao envelhecer em silencio: se alguem
+    mudar o formato do log, a palavra de exemplo ou o campo do yaml, o teste
+    quebra antes do usuario descobrir lendo um tutorial errado.
+    """
+
+    def test_example_config_has_the_documented_fields(self) -> None:
+        from hub.greetings import _parse_yaml_minimal
+        text = (REPO / "config" / "wake_word.yaml").read_text(encoding="utf-8")
+        config = _parse_yaml_minimal(text)
+        for field in ("word", "model_dir", "sensitivity", "tokens", "device"):
+            self.assertIn(field, config, f"campo documentado ausente: {field}")
+        self.assertEqual(config["model_dir"], "/models/wakeword")
+        self.assertEqual(config["device"], "",
+                         "vazio = descoberta automatica pelo /dev/snd")
+
+    def test_words_the_tutorial_calls_safe_do_tokenize(self) -> None:
+        """Sao as palavras que o tutorial manda usar com o modelo padrao."""
+        from scripts.sherpa_wake import build_keyword_line
+        tokens = REPO / "packages" / "wakeword" / "model" / "tokens.txt"
+        if not tokens.is_file():
+            self.skipTest("pacote do wake word ausente")
+        for word in ("light up", "hello world", "assistant", "play music",
+                     "go home", "alexa"):
+            self.assertTrue(build_keyword_line(word, tokens), word)
+
+    def test_foreign_word_tokenizes_but_is_not_rejected(self) -> None:
+        """`assistente` NAO da erro -- e' o ponto do tutorial.
+
+        Ele vira `▁AS S IST ENT E`, o detector sobe, e nao dispara. Se isto
+        passasse a levantar excecao, o tutorial estaria errado.
+        """
+        from scripts.sherpa_wake import build_keyword_line
+        tokens = REPO / "packages" / "wakeword" / "model" / "tokens.txt"
+        if not tokens.is_file():
+            self.skipTest("pacote do wake word ausente")
+        self.assertEqual(build_keyword_line("assistente", tokens),
+                         "\u2581AS S IST ENT E")
+
+    def test_word_outside_vocabulary_raises(self) -> None:
+        """Letra que nao existe no vocabulario tem que virar erro explicito."""
+        import tempfile
+        from scripts.sherpa_wake import ConfigurationError, build_keyword_line
+        with tempfile.TemporaryDirectory() as tmp:
+            tokens = Path(tmp) / "tokens.txt"
+            tokens.write_text("<blk> 0\n\u2581 1\nA 2\n", encoding="utf-8")
+            with self.assertRaises(ConfigurationError):
+                build_keyword_line("açaí", tokens)
+
+    def test_vocabulary_hint_matches_the_bundled_model(self) -> None:
+        """O tutorial diz "vocabulario em ingles, tudo em MAIUSCULA"."""
+        from scripts.sherpa_wake import vocabulary_hint
+        tokens = REPO / "packages" / "wakeword" / "model" / "tokens.txt"
+        if not tokens.is_file():
+            self.skipTest("pacote do wake word ausente")
+        self.assertEqual(vocabulary_hint(tokens), "ingles/maiusculas")
+
+
 if __name__ == "__main__":
     unittest.main()
