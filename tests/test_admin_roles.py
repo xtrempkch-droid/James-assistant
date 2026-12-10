@@ -1553,11 +1553,39 @@ class WakeWordDocumentationTests(unittest.TestCase):
 
     def test_vocabulary_hint_matches_the_bundled_model(self) -> None:
         """O tutorial diz "vocabulario em ingles, tudo em MAIUSCULA"."""
-        from scripts.sherpa_wake import vocabulary_hint
+        from scripts.sherpa_wake import UPPERCASE_HINT, vocabulary_hint
         tokens = REPO / "packages" / "wakeword" / "model" / "tokens.txt"
         if not tokens.is_file():
             self.skipTest("pacote do wake word ausente")
-        self.assertEqual(vocabulary_hint(tokens), "ingles/maiusculas")
+        self.assertEqual(vocabulary_hint(tokens), UPPERCASE_HINT)
+
+    def test_accented_vocabulary_is_never_called_english(self) -> None:
+        """Corpus pt-BR em caixa alta com acento nao pode virar "ingles".
+
+        Foi o que este teste pegou: um BPE treinado em pt-BR com transcricoes
+        maiusculas (``ASSISTENTE``, ``ACAO`` com cedilha) tem a mesma caixa do
+        gigaspeech, entao a heuristica antiga -- que so' olhava caixa -- dizia
+        "ingles/maiusculas" e mandava o operador cacar um problema inexistente.
+        """
+        import tempfile
+        from scripts.sherpa_wake import looks_english, vocabulary_hint
+        with tempfile.TemporaryDirectory() as tmp:
+            tokens = Path(tmp) / "tokens.txt"
+            tokens.write_text("<blk> 0\n\u2581 1\n\u2581A 2\nA 3\n\u00c7 4\n\u00c3 5\n"
+                              "\u2581A\u00c7\u00c3O 6\n\u2581AS 7\nS 8\n", encoding="utf-8")
+            hint = vocabulary_hint(tokens)
+            self.assertEqual(hint, "com acentos (nao-ingles)")
+            self.assertFalse(looks_english(hint))
+
+    def test_plain_uppercase_vocabulary_stays_ambiguous(self) -> None:
+        """Sem acento, caixa alta e' indistinguivel de ingles -- e deve dizer isso."""
+        import tempfile
+        from scripts.sherpa_wake import UPPERCASE_HINT, looks_english, vocabulary_hint
+        with tempfile.TemporaryDirectory() as tmp:
+            tokens = Path(tmp) / "tokens.txt"
+            tokens.write_text("<blk> 0\n\u2581 1\nA 2\nS 3\n\u2581AS 4\n", encoding="utf-8")
+            self.assertEqual(vocabulary_hint(tokens), UPPERCASE_HINT)
+            self.assertTrue(looks_english(UPPERCASE_HINT))
 
 
 if __name__ == "__main__":

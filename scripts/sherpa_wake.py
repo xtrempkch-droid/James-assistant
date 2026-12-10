@@ -124,6 +124,13 @@ def load_wake_config(path: Path) -> dict:
 KNOWN_MODEL_TYPES = ("zipformer2", "zipformer", "lstm", "conformer", "wenet_ctc",
                      "nemo_ctc")
 
+# Letras acentuadas que nao existem em ingles. Uma so' ja' descarta o modelo
+# ingles -- e' prova, nao palpite, ao contrario da caixa das letras.
+ACCENTED_LETTERS = frozenset("áàâãäéèêëíìîïóòôõöúùûüçñÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑ")
+
+# O rotulo que descreve o modelo de gigaspeech que acompanha o projeto.
+UPPERCASE_HINT = "so maiusculas (ingles, ou corpus em caixa alta)"
+
 
 def declared_model_type(encoder: Path) -> str:
     """``model_type`` que o proprio ONNX declara nos metadados.
@@ -735,26 +742,40 @@ CAPTURE_RETRY_S = 60.0
 def vocabulary_hint(tokens_path: Path) -> str:
     """Diz, pelo vocabulario, para que lingua o modelo parece ter sido treinado.
 
-    Nao ha' metadado de idioma no ONNX. Mas da' para separar dois casos que
-    importam na pratica: vocabulario so' com MAIUSCULAS e' ingles (o de
-    gigaspeech traz ``\u2581THE``, ``\u2581HE``); com minusculas e acentos e'
-    iberico. E' o suficiente para avisar o operador em vez de deixa-lo falando
-    com uma maquina surda.
+    Nao ha' metadado de idioma no ONNX, entao isto e' um palpite -- e um palpite
+    que precisa saber onde esta' chutando. Acento e' prova: ``\u00c3`` e ``\u00c7``
+    nao existem em vocabulario ingles, portanto um unico pedaco acentuado ja'
+    decide que o modelo nao e' ingles. Caixa, por outro lado, **nao** decide
+    nada: um corpus Kaldi em pt-BR costuma vir todo em maiuscula (``A\u00c7\u00c3O``,
+    ``ASSISTENTE``), identico ao de gigaspeech. Rotular caixa alta como "ingles"
+    faria o operador cacar um problema que nao existe.
     """
     try:
         vocabulary = load_vocabulary(tokens_path)
     except ConfigurationError:
         return "desconhecido"
+    if any(ch in ACCENTED_LETTERS for token in vocabulary for ch in token):
+        return "com acentos (nao-ingles)"
     letters = [token for token in vocabulary if len(token) == 1 and token.isalpha()]
     if not letters:
         return "desconhecido"
     upper = sum(1 for token in letters if token.isupper())
     lower = sum(1 for token in letters if token.islower())
     if upper and not lower:
-        return "ingles/maiusculas"
+        # Ingles e um corpus em caixa alta sao indistinguiveis por aqui.
+        return "so maiusculas (ingles, ou corpus em caixa alta)"
     if lower and not upper:
-        return "minusculas (iberico)"
+        return "minusculas (sem acentos)"
     return "misto"
+
+
+def looks_english(vocabulary_hint_text: str) -> bool:
+    """O palpite e' compativel com um modelo ingles?
+
+    Existe para o aviso de palavra estrangeira saber quando calar a boca: um
+    vocabulario com acentos nunca e' ingles, entao avisar ali seria ruido.
+    """
+    return vocabulary_hint_text == UPPERCASE_HINT
 
 
 def warn_if_word_foreign(tokens_path: Path, word: str, explicit: str) -> None:
@@ -770,7 +791,7 @@ def warn_if_word_foreign(tokens_path: Path, word: str, explicit: str) -> None:
     logger.info("vocabulario: %s", hint)
     if explicit:
         return
-    if hint != "ingles/maiusculas":
+    if not looks_english(hint):
         return
     logger.warning(
         "o modelo tem vocabulario em ingles e a palavra %r nao e' inglesa: "
@@ -778,7 +799,8 @@ def warn_if_word_foreign(tokens_path: Path, word: str, explicit: str) -> None:
         "disparar (medido: 'assistente' em pt-BR nao dispara). Opcoes: usar "
         "uma palavra em ingles, preencher 'tokens:' em config/wake_word.yaml, "
         "ou copiar para /models/wakeword um modelo treinado na lingua da "
-        "palavra", word)
+        "palavra. Se o modelo ja' for em portugues, treinado com transcricoes "
+        "em caixa alta e sem acento, ignore este aviso", word)
 
 
 def wait_for_capture(config: dict, retry_s: float = CAPTURE_RETRY_S) -> list[str]:

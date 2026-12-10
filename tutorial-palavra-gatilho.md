@@ -188,7 +188,7 @@ INFO sherpa_wake: palavra 'assistente' segmentada em 5 token(s): ▁AS S IST ENT
 INFO sherpa_wake: palavra-gatilho: 'assistente' (palavra do yaml) | familia: zipformer2 | limiar: 0.60
 INFO sherpa_wake: configuracao valida (--check-only)
 INFO sherpa_wake: detector: zipformer2 (biblioteca /usr/local/lib/james-wakeword/libsherpa-onnx-c-api.so)
-INFO sherpa_wake: vocabulario: ingles/maiusculas
+INFO sherpa_wake: vocabulario: so maiusculas (ingles, ou corpus em caixa alta)
 WARNING sherpa_wake: o modelo tem vocabulario em ingles e a palavra
         'assistente' nao e' inglesa: ela foi escrita letra a letra, e o detector
         provavelmente nao vai disparar (...)
@@ -203,6 +203,19 @@ Esse `WARNING` **é o diagnóstico pronto**. Se ele aparece, o detector está
 instalado e configurado corretamente — o problema é só a língua (seção 6). Se
 ele **não** aparecer, o vocabulário do modelo combina com a palavra, o que é bom
 sinal: siga para o passo 2.
+
+> **A leitura do vocabulário é um palpite, e agora ela diz onde está chutando.**
+> Acento é prova: `Ã` e `Ç` não existem em vocabulário inglês, então um único
+> pedaço acentuado já decide que o modelo **não** é inglês — o log mostra
+> `vocabulario: com acentos (nao-ingles)` e o `WARNING` fica calado.
+> Caixa, por outro lado, **não** decide nada: um corpus Kaldi em português
+> costuma vir todo em maiúscula (`ASSISTENTE`, `AÇÃO`), idêntico ao do
+> gigaspeech. Nesse caso o log mostra
+> `so maiusculas (ingles, ou corpus em caixa alta)` e o `WARNING` aparece mesmo
+> que o modelo seja português — se você treinou o pack com transcrições em
+> caixa alta **e sem acento**, ignore o aviso. Manter os acentos no corpus (o
+> que você quer de qualquer forma, por causa de `coração`, `ação`, `não`) faz o
+> detector acertar a própria língua.
 
 Se em vez disso aparecer:
 
