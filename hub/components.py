@@ -203,6 +203,28 @@ class ComponentStatus:
     log_tail: list[str] = field(default_factory=list)
 
 
+def _is_dir(path: Path) -> bool:
+    """``Path.is_dir()`` que trata falta de permissao como "nao e' diretorio".
+
+    ``is_dir()`` levanta ``PermissionError`` quando um diretorio do caminho nao
+    e' atravessavel. Para sondar pastas candidatas -- varias delas em lugares
+    arbitrarios como ``/home/<outro usuario>`` -- "nao consigo olhar" e' a
+    mesma resposta pratica que "nao existe": siga para a proxima.
+    """
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _is_file(path: Path) -> bool:
+    """``Path.is_file()`` que trata falta de permissao como "nao e' arquivo"."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 class ComponentManager:
     """Consulta estado, pede instalacao e le o log de cada componente.
 
@@ -256,10 +278,19 @@ class ComponentManager:
     # -- estado ------------------------------------------------------------
 
     def find_bundle(self, component: Component) -> Path | None:
-        """Primeira pasta de pacote que contem o binario esperado."""
+        """Primeira pasta de pacote que contem o binario esperado.
+
+        Nunca levanta por causa de permissao. ``EXTRA_PACKAGES_DIRS`` inclui
+        ``/home/hub`` (a pasta onde o operador largaria um pendrive/pacote a
+        mao), e ``Path.is_dir()`` levanta ``PermissionError`` quando um
+        diretorio do caminho nao e' atravessavel -- nao devolve ``False``. Era
+        o que derrubava o painel inteiro com 500 na imagem: o servico roda como
+        ``hub``, cuja home e' ``/var/lib/hub``, e ``/home/hub`` existia sem
+        permissao para ele.
+        """
         candidates = [self._packages_dir / component.component_id]
         for base in self._extra_packages:
-            if not base.is_dir():
+            if not _is_dir(base):
                 continue
             try:
                 entries = sorted(base.iterdir())
@@ -278,11 +309,11 @@ class ComponentManager:
                 "llama-server": ("llama-server-musl",),
                 "kokoro-server": ("kokoro_server.py",)}.get(binary_name, ())
         for candidate in candidates:
-            if (candidate / binary_name).is_file():
+            if _is_file(candidate / binary_name):
                 return candidate
-            if any((candidate / name).is_file() for name in also):
+            if any(_is_file(candidate / name) for name in also):
                 return candidate
-            if (candidate / "models").is_dir():
+            if _is_dir(candidate / "models"):
                 return candidate
         return None
 
@@ -327,8 +358,8 @@ class ComponentManager:
     def status(self, component: Component, check_health: bool = True) -> ComponentStatus:
         """Estado atual de um componente."""
         missing = [path for path in component.required_paths
-                   if not Path(path).exists()]
-        binary_ok = Path(component.binary).is_file()
+                   if not _is_file(Path(path))]
+        binary_ok = _is_file(Path(component.binary))
         bundle = self.find_bundle(component)
         result = ComponentStatus(component_id=component.component_id,
                                  name=component.name, purpose=component.purpose,

@@ -2025,6 +2025,57 @@ class ChatPageTests(FixtureCase):
         self.assertNotIn("Sala & Cia", page)
 
 
+class ComponentProbeTests(unittest.TestCase):
+    """Sondar pastas de pacote nunca pode derrubar o painel.
+
+    O defeito real: `EXTRA_PACKAGES_DIRS` inclui `/home/hub`, e
+    `Path.is_dir()` levanta `PermissionError` (nao devolve `False`) quando um
+    diretorio do caminho nao e' atravessavel. Na imagem o servico roda como
+    `hub` (home `/var/lib/hub`) e `/home/hub` existia sem permissao para ele --
+    resultado: `GET /admin/` respondia 500 e o operador concluia que "o painel
+    nao entra", quando o login ja' tinha funcionado.
+    """
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="james-probe-"))
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self) -> None:
+        import stat
+        for path in self.root.rglob("*"):
+            try:
+                path.chmod(0o755)
+            except OSError:
+                pass
+        try:
+            self.root.chmod(0o755)
+        except OSError:
+            pass
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_untraversable_extra_dir_does_not_raise(self) -> None:
+        from hub.components import ComponentManager
+        blocked = self.root / "home_hub"
+        (blocked / "packages").mkdir(parents=True)
+        blocked.chmod(0o000)
+        manager = ComponentManager(
+            state_dir=str(self.root / "state"),
+            packages_dir=str(self.root / "pk"),
+            extra_packages_dirs=(blocked, blocked / "packages"))
+        # Nao pode levantar PermissionError; sem pacote, todos ficam ABSENT.
+        statuses = manager.all_status(check_health=False)
+        self.assertTrue(statuses)
+        self.assertTrue(all(s.bundle_found is None for s in statuses))
+
+    def test_helpers_treat_permission_denied_as_absent(self) -> None:
+        from hub.components import _is_dir, _is_file
+        blocked = self.root / "home_hub"
+        (blocked / "packages").mkdir(parents=True)
+        blocked.chmod(0o000)
+        self.assertFalse(_is_dir(blocked / "packages"))
+        self.assertFalse(_is_file(blocked / "packages" / "x"))
+
+
 class LoginLockoutTests(FixtureCase):
     """Bloqueio por tentativas: o operador tem que entender o que houve.
 

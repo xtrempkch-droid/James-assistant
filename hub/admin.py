@@ -1175,7 +1175,18 @@ class AdminState:
             data["greetings"] = {"categories": [], "preserved": []}
             data["greetings_error"] = str(exc)
 
-        data["components"] = self.components_status()
+        # Degrada em vez de derrubar: uma pasta ilegivel nao pode custar o
+        # painel inteiro (foi o que aconteceu quando /home/hub existia sem
+        # permissao para o usuario do servico -- GET /admin/ respondia 500 e a
+        # pessoa concluia que o painel "nao entra", quando na verdade o login
+        # ja' tinha funcionado).
+        try:
+            data["components"] = self.components_status()
+        except Exception:
+            logger.exception("falha ao ler o estado dos componentes")
+            data["components"] = []
+            data["components_error"] = ("nao foi possivel ler o estado dos "
+                                        "componentes; veja o log do admin")
         # Downloads e oferta da voz: qualquer conta pode ver o estado (e' o que
         # explica por que o assistente esta' mudo); so' o admin dispara.
         try:
