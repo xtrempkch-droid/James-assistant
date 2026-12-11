@@ -539,7 +539,26 @@ sudo james-install-to-disk
 Ele copia o sistema para o disco escolhido. **Apaga o disco de destino** — leia a
 confirmação antes de aceitar.
 
+<details>
+<summary>Fazer o mesmo à mão (sem o script)</summary>
+
+```bash
+lsblk                                            # pendrive = sdb, HD = sda
+sudo dd if=/dev/sdb of=/dev/sda bs=8M            # ~7 min
+sync
+sudo sfdisk -N 2 --force /dev/sda <<< ",+"       # particao 2 ate' o fim
+sudo blockdev --rereadpt /dev/sda                # ou reinicie
+sudo e2fsck -f /dev/sda2                         # responda sim
+sudo resize2fs /dev/sda2
+```
+
+Num disco maior, `sfdisk` + `e2fsck` + `resize2fs` são necessários; os três
+existem na imagem Alpine. Se a cópia foi feita com o sistema em uso, o
+`e2fsck` corrige contadores — isso é esperado.
+
+</details>
 ---
+
 
 ## 14. Problemas comuns
 
