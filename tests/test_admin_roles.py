@@ -224,6 +224,28 @@ class AdminRoleTests(FixtureCase):
     def test_root_account_is_admin(self) -> None:
         self.assertEqual(self.state.authenticate("admin", ADMIN_PASSWORD), ROLE_ADMIN)
 
+    def test_reset_password_takes_effect_without_restart(self) -> None:
+        """`james-reset-admin-password` reescreve o admin.json com o painel no ar.
+
+        Antes, o hash era lido uma unica vez no __init__: a senha nova so' valia
+        depois de reiniciar o servico, e quem esquecia (ou cujo restart travava)
+        concluia que o reset nao funcionava.
+        """
+        new_password = "SenhaNovaDoReset1"
+        admin_path = self.fx.config / "admin.json"
+        payload = json.loads(admin_path.read_text(encoding="utf-8"))
+        payload["password_hash"] = make_password_hash(new_password)
+        admin_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        self.assertEqual(self.state.authenticate("admin", new_password), ROLE_ADMIN)
+        self.assertIsNone(self.state.authenticate("admin", ADMIN_PASSWORD))
+
+    def test_reload_ignores_a_broken_admin_json(self) -> None:
+        """Um arquivo invalido nao pode derrubar o acesso ja' funcionando."""
+        admin_path = self.fx.config / "admin.json"
+        admin_path.write_text("{ isto nao e' json", encoding="utf-8")
+        self.assertEqual(self.state.authenticate("admin", ADMIN_PASSWORD), ROLE_ADMIN)
+
     def test_unknown_account_rejected(self) -> None:
         self.assertIsNone(self.state.authenticate("ninguem", "senha12345"))
 
@@ -1596,7 +1618,6 @@ class ImageCredentialsTests(unittest.TestCase):
     (um) e `l` (ele) ao mesmo tempo, que numa fonte de console tem o mesmo
     desenho. Ninguem consegue digitar o que nao consegue ler.
     """
-
     SCRIPT = REPO / "scripts" / "build-image.sh"
     AMBIGUOUS = set("0Oo1lIi")
 
@@ -1651,6 +1672,79 @@ class ImageCredentialsTests(unittest.TestCase):
         # Alpine: getty do busybox nao expande; um `\4` literal seria pior.
         self.assertNotIn(r"\4", results["alpine"])
         self.assertIn("nmap", results["alpine"])
+
+
+class OperatorPasswordTests(unittest.TestCase):
+    """Toda senha que o operador precisa DIGITAR sai de ``hub.passwords``.
+
+    Havia tres geradores independentes (`build-image.sh`, `install.sh` e
+    `reset_admin_password.py`), todos baseados em base64/base64url, cujo
+    alfabeto inclui os pares que se confundem no console. Unificar e' o que
+    impede a divergencia de voltar.
+    """
+
+    AMBIGUOUS = set("0Oo1lI_")
+
+    def test_generated_passwords_avoid_confusable_glyphs(self) -> None:
+        from hub.passwords import generate_password
+        for _ in range(500):
+            password = generate_password()
+            self.assertEqual(len(password), 16)
+            self.assertFalse(set(password) & self.AMBIGUOUS, password)
+
+    def test_alphabet_itself_has_no_confusable_glyph(self) -> None:
+        """Nao basta o sorteio: o proprio alfabeto nao pode conter os pares."""
+        from hub.passwords import ALPHABET
+        self.assertFalse(set(ALPHABET) & self.AMBIGUOUS)
+        self.assertEqual(len(ALPHABET), len(set(ALPHABET)), "alfabeto com repetidos")
+
+    def test_ambiguous_detection_matches_real_passwords(self) -> None:
+        """As duas senhas reais que causaram o relato tem que ser detectadas."""
+        from hub.passwords import has_ambiguous_characters
+        # senha da imagem: `1` (um) e `l` (ele) na mesma senha
+        self.assertTrue(has_ambiguous_characters("q7uaKlwxON1jftgZ"))
+        # senha do reset do painel: `I` (i maiusculo) duas vezes
+        self.assertTrue(has_ambiguous_characters("s9kIkN79TJS_GZDIbnrVQKZJ"))
+        self.assertFalse(has_ambiguous_characters("B3Ev4JF6UTbpRWTPtpJYs4sq"))
+
+    def test_reset_script_uses_the_shared_generator(self) -> None:
+        """O reset de senha do painel nao pode voltar a sortear do base64url."""
+        source = (REPO / "scripts" / "reset_admin_password.py").read_text(encoding="utf-8")
+        self.assertIn("from hub.passwords import", source)
+        self.assertIn("return generate_password(", source)
+        # So' a linha que PRODUZ a senha importa: os comentarios citam o
+        # token_urlsafe antigo para explicar por que ele saiu.
+        producers = [line for line in source.splitlines()
+                     if "token_urlsafe" in line and not line.lstrip().startswith("#")
+                     and "return" in line]
+        self.assertEqual(producers, [])
+
+    def test_installer_uses_the_shared_generator(self) -> None:
+        """Nem a senha do admin nem a do morador podem voltar ao token_urlsafe."""
+        source = (REPO / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("james_generate_password", source)
+        # `secrets.token_urlsafe` nao pode aparecer em codigo executavel.
+        code_lines = [line for line in source.splitlines()
+                      if "secrets.token_urlsafe" in line
+                      and not line.lstrip().startswith("#")]
+        self.assertEqual(code_lines, [])
+
+    def test_reset_script_names_the_init_system_of_this_machine(self) -> None:
+        """Uma linha de comando, a desta maquina -- nao as duas e' o operador escolhe."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "reset_admin_password", REPO / "scripts" / "reset_admin_password.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        kind = module.init_system()
+        self.assertIn(kind, ("systemd", "openrc", "desconhecido"))
+        command = module._service_command("restart")
+        if kind == "systemd":
+            self.assertIn("systemctl restart admin.service", command)
+            self.assertNotIn("rc-service", command)
+        elif kind == "openrc":
+            self.assertIn("rc-service james-admin restart", command)
+            self.assertNotIn("systemctl", command)
 
 
 if __name__ == "__main__":

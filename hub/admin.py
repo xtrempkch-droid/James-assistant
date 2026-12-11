@@ -170,6 +170,7 @@ class AdminState:
         self._secret_path = SECRET_PATH if secret_path is None else Path(secret_path)
         self.hub_state = hub_state
         self._config, self._raw_config = self._load_config()
+        self._config_stamp = self._config_file_stamp()
         self._secret = self._load_secret()
         self._sessions: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -198,6 +199,48 @@ class AdminState:
         self._watcher.start()
 
     # -- configuracao ------------------------------------------------------
+
+    def _config_file_stamp(self) -> tuple[int, int] | None:
+        """``(mtime_ns, tamanho)`` do ``admin.json``, ou ``None`` se ilegivel.
+
+        Serve para detectar que o arquivo mudou por fora -- o caso real e'
+        ``james-reset-admin-password``, que reescreve o hash enquanto o painel
+        esta' rodando. Sem esta checagem a senha nova so' valia depois de
+        reiniciar o servico, e o operador que esquecia (ou cujo restart
+        travava) concluia que o reset nao funcionou.
+        """
+        try:
+            stat = (self._config_dir / "admin.json").stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _refresh_config_if_changed(self) -> None:
+        """Recarrega ``admin.json`` quando ele muda no disco.
+
+        Deliberadamente tolerante: se o arquivo estiver sendo reescrito no
+        momento da leitura, ou se ficar invalido, mantem a configuracao em
+        memoria e apenas registra o aviso. Derrubar o painel por causa de uma
+        edicao manual ruim seria pior do que continuar com a senha antiga.
+        """
+        stamp = self._config_file_stamp()
+        if stamp is None or stamp == self._config_stamp:
+            return
+        try:
+            config, raw = self._load_config()
+        except ValueError as exc:
+            logger.warning("admin.json mudou mas nao pode ser lido (%s); "
+                           "mantendo a configuracao anterior", exc)
+            # Marca como visto para nao repetir o aviso a cada login.
+            self._config_stamp = stamp
+            return
+        # listen_host/listen_port NAO passam a valer aqui: o socket ja' esta'
+        # ligado. Só o que muda em memoria (senha, usuario, ttl) e' util sem
+        # reiniciar -- e' exatamente o que o reset de senha precisa.
+        with self._lock:
+            self._config, self._raw_config = config, raw
+            self._config_stamp = stamp
+        logger.info("admin.json recarregado (senha/usuario/ttl em vigor)")
 
     def _load_config(self) -> tuple[dict, dict]:
         """Le e valida ``admin.json``.
@@ -319,6 +362,10 @@ class AdminState:
         password = password or ""
         if not name:
             return None
+
+        # Antes de comparar: o hash pode ter sido trocado por
+        # james-reset-admin-password com o painel ainda rodando.
+        self._refresh_config_if_changed()
 
         if name == self.config_username:
             root_ok = verify_password(password, str(self._config["password_hash"]))

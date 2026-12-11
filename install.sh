@@ -89,6 +89,27 @@ die() {
     exit "$code"
 }
 
+# Senha para o operador DIGITAR: sem 0/O/o, 1/l/I nem sublinhado (ver
+# hub/passwords.py). Usa o modulo do proprio projeto em vez de repetir o
+# alfabeto aqui -- duas copias divergem, e a divergencia so' aparece quando
+# alguem tenta digitar a senha no console e nao consegue.
+#
+# $OPT_DIR ainda pode nao existir quando esta funcao e' chamada (as senhas sao
+# geradas antes do stage_repo em alguns fluxos), entao a busca cai para o
+# diretorio do proprio install.sh.
+james_generate_password() {
+    local length="${1:-16}" root=""
+    for root in "$OPT_DIR" "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; do
+        if [ -f "$root/hub/passwords.py" ]; then
+            python3 -c "import sys; sys.path.insert(0, '$root'); from hub.passwords import generate_password; print(generate_password($length))"
+            return 0
+        fi
+    done
+    # Ultimo recurso: o alfabeto sem ambiguos, inline. Nao e' duplicacao por
+    # gosto -- e' o caso em que o repositorio nao esta' acessivel.
+    python3 -c "import secrets; a='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'; print(''.join(secrets.choice(a) for _ in range($length)))"
+}
+
 # set -E (acima) e' o que faz este trap valer dentro de funcoes: sem errtrace,
 # o ERR so' dispara no escopo principal e um `false` dentro de funcao matava o
 # script sem mensagem nenhuma.
@@ -546,7 +567,10 @@ stage_admin_credentials() {
     fi
 
     local password
-    password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+    # hub.passwords: alfabeto sem 0/O/o, 1/l/I e sem sublinhado. O token_urlsafe
+    # que estava aqui sortea de base64url, que tem os tres pares confundiveis --
+    # e o operador digita essa senha no console ou no celular.
+    password="$(james_generate_password 24)"
 
     python3 - "$path" "$password" "$ADMIN_LISTEN_HOST" "$ADMIN_LISTEN_PORT" <<'PY'
 import hashlib
@@ -602,7 +626,7 @@ stage_user_account() {
     fi
 
     local password
-    password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
+    password="$(james_generate_password 16)"
 
     if ! python3 - "$path" "$password" <<'PY'
 import hashlib

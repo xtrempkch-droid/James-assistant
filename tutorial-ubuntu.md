@@ -639,8 +639,20 @@ sudo python3 /opt/james-assistant/scripts/prerender_greetings.py \
 
 ```bash
 sudo james-reset-admin-password
-sudo systemctl restart admin.service
 ```
+
+A senha nova aparece na tela e é registrada em `/root/james-credentials.txt`.
+**Não precisa reiniciar nada**: o painel relê o `admin.json` quando ele muda e
+passa a aceitar a senha nova já no próximo login.
+
+Se você receber uma senha antiga desta máquina (de antes desta mudança) e ela
+não funcionar, o `0`/`O`, `1`/`l`/`I` e o `_` são o motivo mais provável — numa
+fonte de console esses pares têm o mesmo desenho. Rode o reset de novo para
+receber uma senha gerada sem eles, ou digite a senha num editor e cole no
+navegador.
+
+O script imprime só o comando do init system que existe nesta máquina, então o
+que aparecer na tela é o que vale aqui.
 
 ---
 

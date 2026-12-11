@@ -25,8 +25,29 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import sys
 from pathlib import Path
+
+# O `install.sh` copia este arquivo para /usr/local/bin, entao
+# `Path(__file__).parent.parent` daria /usr/local e `import hub` falharia.
+# Mesmo bootstrap de `scripts/install_component.py`.
+def _find_repo_root() -> Path:
+    candidates = [
+        Path(os.environ.get("JAMES_REPO", "") or "/nonexistent"),
+        Path(__file__).resolve().parent.parent,
+        Path("/opt/james-assistant"),
+    ]
+    for candidate in candidates:
+        if (candidate / "hub" / "passwords.py").is_file():
+            return candidate
+    return Path(__file__).resolve().parent.parent
+
+
+if str(_find_repo_root()) not in sys.path:
+    sys.path.insert(0, str(_find_repo_root()))
+
+from hub.passwords import generate_password, has_ambiguous_characters
 
 DEFAULT_CONFIG_DIR = "/config"
 DEFAULT_CRED_FILE = "/root/james-credentials.txt"
@@ -40,6 +61,8 @@ EXIT_CONFIG = 2
 HASH_ALGORITHM = "pbkdf2_sha256"
 HASH_ITERATIONS = 600000
 MIN_PASSWORD_LENGTH = 8
+# Porta de escuta usada quando o admin.json nao existe ou nao tem a chave.
+DEFAULT_LISTEN_PORT = 8090
 
 CRED_HEADER = "# James-assistant - credenciais desta instalacao"
 
@@ -62,8 +85,80 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _generate_password() -> str:
-    """Senha aleatoria de 18 bytes em base64url (24 caracteres)."""
-    return secrets.token_urlsafe(18)
+    """Senha aleatoria sem glifos ambiguos (ver ``hub.passwords``).
+
+    Antes era ``secrets.token_urlsafe(18)``, cujo alfabeto inclui `1` e `l` --
+    indistinguiveis no console. A senha ``s9kIkN79TJS_GZDIbnrVQKZJ`` impressa em
+    um reset real tem `I` duas vezes: quem digitasse `l` ou `1` no lugar dele
+    recebia "senha incorreta" com a senha certa na mao.
+    """
+    return generate_password(24)
+
+
+def _ambiguous_warning(password: str) -> str | None:
+    """Aviso quando o operador escolheu uma senha com glifos ambiguos."""
+    if not has_ambiguous_characters(password):
+        return None
+    return ("aviso: a senha tem caracteres que se confundem no console "
+            "(0/O/o, 1/l/I ou _); digite-a num editor e cole")
+
+
+# --- descobrir o init system real ------------------------------------------
+#
+# O script imprimia as DUAS linhas de restart (rc-service e systemctl) e deixava
+# o operador escolher. Numa maquina real isso e' ruido: uma das duas nao existe.
+# Os diretorios abaixo sao os que o proprio init system cria, entao a deteccao
+# nao depende de adivinhar pela distro.
+SYSTEMD_RUNTIME = Path("/run/systemd/system")
+OPENRC_RUNTIME = Path("/run/openrc")
+
+
+def init_system() -> str:
+    """``systemd``, ``openrc`` ou ``desconhecido``, pelo que existe em /run."""
+    if SYSTEMD_RUNTIME.is_dir():
+        return "systemd"
+    if OPENRC_RUNTIME.is_dir():
+        return "openrc"
+    return "desconhecido"
+
+
+def _service_command(action: str) -> str:
+    """Comando de ``start``/``restart`` do painel no init system desta maquina."""
+    kind = init_system()
+    if kind == "systemd":
+        return "sudo systemctl %s admin.service" % action
+    if kind == "openrc":
+        return "sudo rc-service james-admin %s" % action
+    return "sudo systemctl %s admin.service   # ou: sudo rc-service james-admin %s" % (
+        action, action)
+
+
+def _start_command() -> str:
+    """Comando para subir o painel."""
+    return _service_command("start")
+
+
+def _port_open(port: int) -> bool:
+    """Tenta conectar em ``127.0.0.1:port`` com timeout curto."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def _panel_is_running(admin_path: Path) -> bool:
+    """``True`` se o painel parece estar no ar agora.
+
+    Usa a ``listen_port`` do ``admin.json`` -- e' a porta que o servico de fato
+    usa. Sem configuracao legivel, testa a porta padrao. Serve para a mensagem
+    final falar do estado real da maquina em vez de mandar reiniciar por
+    precaucao.
+    """
+    port = _load_payload(admin_path).get("listen_port", DEFAULT_LISTEN_PORT)
+    if isinstance(port, bool) or not isinstance(port, int):
+        port = DEFAULT_LISTEN_PORT
+    return _port_open(port)
 
 
 def make_hash(password: str) -> str:
@@ -190,14 +285,24 @@ def main(argv: list[str] | None = None) -> int:
     print("senha do admin definida")
     print("  usuario : %s" % username)
     print("  senha   : %s" % password)
+    # Só quando o operador escolheu a senha: a gerada por nos ja' e' limpa.
+    warning = _ambiguous_warning(password) if args.password else None
+    if warning:
+        print(warning, file=sys.stderr)
     if cred_written:
         print("  arquivo : %s (0600)" % cred_path)
     else:
         print("  arquivo : (nao gravado -- anote a senha acima)")
     print("")
-    print("reinicie o painel para aplicar:")
-    print("  sudo rc-service james-admin restart      # Alpine")
-    print("  sudo systemctl restart admin.service     # Debian/Ubuntu")
+    if _panel_is_running(admin_path):
+        # O painel relê admin.json quando ele muda (hub.admin), então o reset
+        # vale no próximo login. Isto só' e' verdade a partir da versao que tem
+        # essa recarga; instalacoes anteriores precisam de um restart.
+        print("O painel ja' em execucao passa a aceitar esta senha no proximo")
+        print("login -- nao precisa reiniciar.")
+    else:
+        print("O painel nao esta' em execucao agora; suba-o quando quiser:")
+        print("  %s" % _start_command())
     return EXIT_OK
 
 
