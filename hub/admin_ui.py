@@ -153,6 +153,13 @@ def _page(title: str, body: str, head_extra: str = "") -> str:
     )
 
 
+# Paginas do painel que podem ser destino de um login. Lista fechada: `next`
+# vem do navegador, entao aceitar qualquer string seria redirecionamento aberto.
+NEXT_CHAT = "/admin/chat"
+NEXT_PANEL = "/admin/"
+ALLOWED_NEXT = (NEXT_PANEL, NEXT_CHAT)
+
+
 def render_page(title: str, body: str, head_extra: str = "") -> str:
     """Documento HTML completo; API publica para as outras paginas do painel.
 
@@ -178,10 +185,19 @@ def html_login(error: str | None = None, next_path: str = "") -> str:
     message = f'<p class="msg err">{_esc(error)}</p>' if error else ""
     hidden = (f'<input type="hidden" name="next" value="{_esc(next_path)}">'
               if next_path else "")
+    # Quem chega aqui vindo do chat precisa saber que este formulario e' o
+    # caminho para conversar. "ajustar o assistente" descreve o painel, nao a
+    # conversa, e faria a pessoa achar que errou de endereco.
+    if next_path == NEXT_CHAT:
+        subtitle = "Entre para conversar com o assistente."
+    elif next_path:
+        subtitle = "Entre para continuar."
+    else:
+        subtitle = "Entre para ajustar o assistente da casa."
     body = (
         '<main style="max-width:380px;padding-top:3rem">'
         "<h2>James-assistant</h2>"
-        '<p class="hint">Entre para ajustar o assistente da casa.</p>'
+        f'<p class="hint">{subtitle}</p>'
         f'<div class="card">{message}'
         '<form method="post" action="/admin/login">'
         f"{hidden}"

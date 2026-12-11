@@ -1975,6 +1975,21 @@ class LoginNextTests(unittest.TestCase):
     redirecionamento aberto classico.
     """
 
+    def test_login_says_why_the_person_is_being_asked_for_a_password(self) -> None:
+        """Quem vem do chat nao pode ler "ajustar o assistente" e achar que errou."""
+        from hub.admin_ui import html_login
+        import re
+
+        def subtitle(page: str) -> str:
+            return re.search(r'class="hint">([^<]*)', page).group(1)
+
+        self.assertEqual(subtitle(html_login(next_path="/admin/chat")),
+                         "Entre para conversar com o assistente.")
+        self.assertEqual(subtitle(html_login(next_path="/admin/")),
+                         "Entre para continuar.")
+        self.assertEqual(subtitle(html_login()),
+                         "Entre para ajustar o assistente da casa.")
+
     def test_allowed_targets_pass(self) -> None:
         from hub.admin import safe_next
         for target in ("/admin/", "/admin/chat"):

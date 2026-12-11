@@ -48,7 +48,8 @@ from pathlib import Path, PurePosixPath
 
 from hub import __version__
 from hub import hubclient, rawlog
-from hub.admin_ui import html_dashboard, html_login
+from hub.admin_ui import (ALLOWED_NEXT as UI_ALLOWED_NEXT, NEXT_CHAT,
+                           html_dashboard, html_login)
 from hub.chat_ui import html_chat
 from hub.catalog import Catalog, DownloadItem
 from hub.components import (STATE_ABSENT, STATE_INSTALLED, STATE_QUEUED,
@@ -87,10 +88,10 @@ PRIORITIES_SECTIONS = ("by_model", "by_device", "aging", "retention")
 HUB_URL_ENV = "JAMES_HUB_URL"
 # Nome do cookie/parametro que leva o destino depois do login.
 NEXT_FIELD = "next"
-# Paginas do proprio painel que podem ser destino de um login. Lista fechada de
-# proposito: `next` vem do navegador, entao aceitar qualquer string seria um
-# redirecionamento aberto (o classico "login no site do atacante").
-ALLOWED_NEXT = ("/admin/", "/admin/chat")
+# Paginas do proprio painel que podem ser destino de um login. A lista mora em
+# `hub.admin_ui` porque o formulario tambem precisa dela (para escrever o campo
+# escondido com o destino certo); duplicar aqui faria as duas divergirem.
+ALLOWED_NEXT = UI_ALLOWED_NEXT
 BANNER = ("Alteracoes em models.json/priorities.json exigem restart do Hub "
           "(systemctl restart hub) para ter efeito.")
 # Rota de escrita -> onde guardar o resultado, para o log nao precisar de
@@ -1525,7 +1526,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         """Pagina de conversa; manda ao login quem nao tem sessao."""
         session = self._get_session()
         if session is None:
-            self._send_redirect(f"/admin/login?{NEXT_FIELD}=/admin/chat")
+            self._send_redirect(f"/admin/login?{NEXT_FIELD}={NEXT_CHAT}")
             return
         username, role, token = session
         devices = self.admin_state.chat_devices()
