@@ -262,6 +262,68 @@ class WindowManager:
         """Retorna a janela de id ``window_id`` ou ``None``."""
         return self._windows.get(window_id)
 
+    def reopen(
+        self,
+        device_id: str,
+        user_id: str,
+        window_id: str,
+        context_budget_tokens: int,
+        turns: list[dict],
+    ) -> Window:
+        """Reinstala uma janela antiga, com o mesmo id, a partir do raw.
+
+        E' o que faz "continuar aquela conversa" no navegador funcionar: o raw
+        em ``/memoria`` e' a fonte da verdade (o projeto ja' trata o SQLite como
+        indice derivado), entao uma janela encerrada pode ser reconstruida em
+        memoria com o mesmo ``window_id``.
+
+        Devolve a janela ja' aberta. Se ela ainda estiver viva, devolve a que
+        existe -- reidratar por cima duplicaria os turnos.
+        """
+        with self._lock:
+            existing = self._windows.get(window_id)
+            if existing is not None and existing.state == WindowState.ABERTA:
+                return existing
+
+            key = (device_id, user_id)
+            # A janela corrente do aparelho sai do registro: o par
+            # ``(device, user)`` aponta para uma so', e deixar a antiga
+            # ocupando vaga em ``_max_windows`` faria a retomada consumir
+            # duas vagas.
+            current_id = self._by_device_user.get(key)
+            if current_id is not None and current_id != window_id:
+                previous = self._windows.pop(current_id, None)
+                if previous is not None and previous.state == WindowState.ABERTA:
+                    # A maquina de estados nao tem atalho ABERTA -> FECHADA;
+                    # o caminho e' ABERTA -> ENCERRANDO -> SUMARIZANDO ->
+                    # FECHADA (o mesmo que `finalize` percorre). Ir direto
+                    # levantaria ValueError e a retomada falharia sempre que
+                    # houvesse conversa aberta -- que e' o caso normal de quem
+                    # clica numa conversa antiga na barra lateral.
+                    #
+                    # Nao chama `finalize`: ele pega `self._lock` e ja' estamos
+                    # com o lock na mao (o Lock nao e' reentrante).
+                    previous._end_reason = "goodbye"
+                    previous.ended_ts = _utcnow()
+                    previous.transition_to(WindowState.ENCERRANDO)
+                    previous.transition_to(WindowState.SUMARIZANDO)
+                    previous.transition_to(WindowState.FECHADA)
+                    logger.info("janela %s fechada para retomar %s",
+                                current_id, window_id)
+
+            window = Window(window_id, device_id, user_id, context_budget_tokens)
+            window.window_ttl_s = self._window_ttl_s
+            window.open()
+            for turn in turns:
+                window.add_turn(str(turn.get("text_in") or ""),
+                                str(turn.get("text_out") or ""))
+
+            self._windows[window_id] = window
+            self._by_device_user[key] = window_id
+            logger.info("janela %s retomada (device=%s, turnos=%d)",
+                        window_id, device_id, len(window.turns))
+            return window
+
     def close(self, window_id: str, reason: str) -> None:
         """Encerra a janela com ``reason`` e libera o par ``(device, user)``.
 

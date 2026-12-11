@@ -35,7 +35,7 @@ arquivo (`body_path`), então publicar pela tag ou à mão nunca diverge.
 externas (`llama-server`, `kokoro-server`, `sherpa-onnx-wake`) e os modelos GGUF
 para o sistema rodar de ponta a ponta.
 
-- 12 módulos em `hub/`, 9 scripts, 12 units (8 services, 2 targets, 2 timers)
+- 24 módulos em `hub/`, 9 scripts, 12 units (8 services, 2 targets, 2 timers)
   e 5 perfis. Sem `pip` nem `venv`: Python stdlib puro.
 - Hardware validado: **1 GPU** (AMD Radeon RX 580, 8 GiB) + CPU. Multi-GPU está
   implementado e testado em laboratório, não em produção.
@@ -59,6 +59,14 @@ cuida só dos aparelhos e das saudações. A separação é feita no servidor, n
 CSS: as rotas de administração respondem `403` para o morador. A aba *Voz e
 componentes* instala o Kokoro com um clique, a partir de um pacote local (nada é
 baixado — o sistema continua 100% offline).
+
+**Conversa por texto no navegador, no formato ChatGPT.** `/admin/chat`, no mesmo
+login do painel, funciona do celular ou de outro PC da casa: barra lateral com as
+conversas salvas, *Conversa nova*, e clicar numa conversa antiga **continua de
+onde parou** — o Hub reconstrói a janela a partir de `/memoria/raw`
+(`POST /v1/windows/resume`), então o modelo recebe o contexto de volta em vez de
+recomeçar. A chave de API **não vai para o navegador**: quem fala com o Hub é o
+servidor do painel, com a chave lida de `/config/devices.json`.
 
 **Conversa por texto, com memória.** `james-chat` mantém a janela: o Hub
 devolve os turnos anteriores ao modelo, então "qual é o meu nome?" sabe a

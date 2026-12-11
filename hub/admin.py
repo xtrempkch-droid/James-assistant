@@ -47,7 +47,9 @@ import urllib.parse
 from pathlib import Path, PurePosixPath
 
 from hub import __version__
+from hub import hubclient, rawlog
 from hub.admin_ui import html_dashboard, html_login
+from hub.chat_ui import html_chat
 from hub.catalog import Catalog, DownloadItem
 from hub.components import (STATE_ABSENT, STATE_INSTALLED, STATE_QUEUED,
                             ComponentManager, describe_state,
@@ -74,8 +76,21 @@ DEFAULT_LISTEN_PORT = 8090
 MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_S = 60.0
 MAX_BODY_BYTES = 1024 * 1024
+# Teto de uma mensagem na pagina de conversa. Acima disso e' colagem de arquivo,
+# nao pergunta -- e o contexto do modelo nao comporta de qualquer forma.
+MAX_CHAT_CHARS = 4000
 PRIORITY_LEVELS = frozenset({"low", "normal", "high"})
 PRIORITIES_SECTIONS = ("by_model", "by_device", "aging", "retention")
+# Para onde o painel manda a pergunta da pagina de conversa. Loopback: o Hub
+# esta' na mesma maquina. A variavel de ambiente existe para quem roda o painel
+# em outra porta (teste, ou Hub com --port).
+HUB_URL_ENV = "JAMES_HUB_URL"
+# Nome do cookie/parametro que leva o destino depois do login.
+NEXT_FIELD = "next"
+# Paginas do proprio painel que podem ser destino de um login. Lista fechada de
+# proposito: `next` vem do navegador, entao aceitar qualquer string seria um
+# redirecionamento aberto (o classico "login no site do atacante").
+ALLOWED_NEXT = ("/admin/", "/admin/chat")
 BANNER = ("Alteracoes em models.json/priorities.json exigem restart do Hub "
           "(systemctl restart hub) para ter efeito.")
 # Rota de escrita -> onde guardar o resultado, para o log nao precisar de
@@ -148,6 +163,18 @@ def _parse_priority_hash(password_hash: str) -> tuple[str, int, bytes, bytes] | 
     return PBKDF2_PREFIX, iterations, salt, digest
 
 
+def safe_next(target: str) -> str:
+    """Destino pos-login, se estiver na lista fechada; senao ``""``.
+
+    ``next`` chega da URL **e** do formulario, os dois controlados pelo
+    navegador. Aceitar qualquer valor seria um redirecionamento aberto: um link
+    ``/admin/login?next=https://outro.site`` faria a pessoa digitar a senha
+    aqui e cair num site parecido, ja' autenticada. A lista e' fechada
+    (``ALLOWED_NEXT``) justamente para nao depender de analisar a string.
+    """
+    return target if target in ALLOWED_NEXT else ""
+
+
 class AdminState:
     """Configuracao, sessoes e acesso aos arquivos editaveis da interface web.
 
@@ -157,17 +184,25 @@ class AdminState:
 
     def __init__(self, config_dir: str, memoria_dir: str, schema_dir: str,
                  hub_state=None, secret_path: str | None = None,
-                 components_dir: str | None = None) -> None:
+                 components_dir: str | None = None,
+                 hub_url: str | None = None,
+                 chat_timeout: float | None = None) -> None:
         """Carrega ``admin.json`` e a chave HMAC; ``ValueError``/``RuntimeError``.
 
-        ``secret_path`` e ``components_dir`` sao injetaveis para testes, como
-        ``cache_dir`` em ``greetings.GreetingSelector``: ``None`` usa os defaults
-        de producao (``/etc/hub/secret`` e ``/var/lib/hub/components``).
+        ``secret_path``, ``components_dir``, ``hub_url`` e ``chat_timeout`` sao
+        injetaveis para testes, como ``cache_dir`` em
+        ``greetings.GreetingSelector``: ``None`` usa os defaults de producao
+        (``/etc/hub/secret``, ``/var/lib/hub/components``,
+        ``http://127.0.0.1:8080``).
         """
         self._config_dir = Path(config_dir)
         self._memoria_dir = Path(memoria_dir)
         self._schema_dir = Path(schema_dir)
         self._secret_path = SECRET_PATH if secret_path is None else Path(secret_path)
+        self._hub_url = (hub_url or os.environ.get(HUB_URL_ENV)
+                         or hubclient.DEFAULT_HUB_URL)
+        self._chat_timeout = (hubclient.DEFAULT_TIMEOUT_S if chat_timeout is None
+                              else float(chat_timeout))
         self.hub_state = hub_state
         self._config, self._raw_config = self._load_config()
         self._config_stamp = self._config_file_stamp()
@@ -776,6 +811,88 @@ class AdminState:
         logger.info("painel configurado para escutar em %s:%d", host, listen_port)
         return {"listen_host": host, "listen_port": listen_port}
 
+    # -- conversa por texto ------------------------------------------------
+
+    @property
+    def hub_url(self) -> str:
+        """Endereco do Hub para a pagina de conversa."""
+        return self._hub_url
+
+    def chat_devices(self) -> list[dict]:
+        """Aparelhos que podem conversar: habilitados e **sem** a chave.
+
+        A chave nao entra no JSON da pagina de proposito. Ela fica no servidor e
+        e' usada so' aqui, na chamada ao Hub -- o navegador nunca a ve'.
+        """
+        try:
+            devices = self.devices.read(include_keys=False)["devices"]
+        except ValueError as exc:
+            logger.warning("devices.json ilegivel para a conversa: %s", exc)
+            return []
+        return [device for device in devices if device.get("enabled")]
+
+    def chat_device_ids(self) -> list[str]:
+        """Ids dos aparelhos habilitados, na ordem do arquivo."""
+        return [str(device["device_id"]) for device in self.chat_devices()
+                if device.get("device_id")]
+
+    def chat_conversations(self, device_id: str) -> list[dict]:
+        """Conversas do aparelho, da mais recente para a mais antiga.
+
+        Lido do raw em ``/memoria`` -- a mesma fonte que o Hub usa. A barra
+        lateral mostra conversa de verdade, nao um historico paralelo que
+        poderia divergir do que o assistente lembra.
+        """
+        try:
+            return rawlog.conversations(self._memoria_dir, device_id)
+        except rawlog.RawLogError as exc:
+            logger.warning("historico ilegivel para %s: %s", device_id, exc)
+            return []
+
+    def chat_transcript(self, device_id: str, window_id: str) -> list[dict]:
+        """Mensagens de uma conversa, prontas para a tela."""
+        try:
+            turns = rawlog.window_turns(self._memoria_dir, device_id, window_id)
+        except rawlog.RawLogError as exc:
+            raise ValueError(str(exc)) from None
+        return rawlog.messages_for_display(turns)
+
+    def chat_resume(self, device_id: str, window_id: str) -> dict:
+        """Pede ao Hub que reabra a conversa, para continuar com contexto."""
+        device = self.chat_device(device_id)
+        return hubclient.resume(self._hub_url, str(device.get("api_key") or ""),
+                                window_id=window_id, timeout=self._chat_timeout)
+
+    def chat_device(self, device_id: str) -> dict:
+        """Aparelho habilitado com chave, ou ``ValueError``.
+
+        Centralizado porque as tres operacoes de conversa (responder, retomar)
+        precisam exatamente da mesma validacao -- e tres copias divergiriam.
+        """
+        if not isinstance(device_id, str) or not device_id:
+            raise ValueError("aparelho nao informado")
+        device = self.devices.get(device_id)
+        if device is None:
+            raise ValueError(f"aparelho {device_id!r} nao existe em devices.json")
+        if not device.get("enabled"):
+            raise ValueError(f"o aparelho {device_id!r} esta' desabilitado")
+        if not device.get("api_key"):
+            raise ValueError(f"o aparelho {device_id!r} nao tem api_key")
+        return device
+
+    def chat_reply(self, device_id: str, message: str,
+                   new_window: bool = False) -> dict:
+        """Envia ``message`` ao Hub em nome de ``device_id`` e devolve a resposta.
+
+        Levanta ``ValueError`` quando o aparelho nao existe/esta' desabilitado
+        (erro do pedido, vira 400) e ``HubError`` quando o Hub falha (vira 502
+        ou o status que ele mesmo devolveu).
+        """
+        device = self.chat_device(device_id)
+        return hubclient.ask(self._hub_url, str(device.get("api_key") or ""),
+                             message=message, new_window=new_window,
+                             timeout=self._chat_timeout)
+
     # -- componentes externos ----------------------------------------------
 
     def components_status(self) -> list[dict]:
@@ -1282,6 +1399,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/login": self._get_login,
             "/admin/logout": self._do_logout,
             "/admin": self._get_dashboard,
+            "/admin/chat": self._get_chat,
             "/admin/api/models": self._get_models,
             "/admin/api/priorities": self._get_priorities,
             "/admin/api/metrics": self._get_metrics,
@@ -1293,6 +1411,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/components/kokoro/refresh": self._post_kokoro_refresh,
             "/admin/api/downloads": self._get_downloads,
             "/admin/api/models/catalog": self._get_model_catalog,
+            "/admin/api/chat/conversations": self._get_chat_conversations,
+            "/admin/api/chat/history": self._get_chat_history,
         })
 
     def do_POST(self) -> None:
@@ -1307,6 +1427,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/sessions/revoke": self._post_revoke_sessions,
             "/admin/api/components/kokoro/download": self._post_kokoro_download,
             "/admin/api/models/download": self._post_model_download,
+            "/admin/api/chat": self._post_chat,
         })
 
     def do_PUT(self) -> None:
@@ -1324,12 +1445,18 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
 
     # -- login/logout ------------------------------------------------------
 
+    def _next_target(self) -> str:
+        """Destino pos-login pedido na URL, ja' validado (ou vazio)."""
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        return safe_next((query.get(NEXT_FIELD) or [""])[0])
+
     def _get_login(self) -> None:
         """Mostra o formulario, ou redireciona quando ja autenticado."""
+        target = self._next_target()
         if self._get_session() is not None:
-            self._send_redirect("/admin/")
+            self._send_redirect(target or "/admin/")
             return
-        self._send_html(200, html_login())
+        self._send_html(200, html_login(next_path=target))
 
     def _post_login(self) -> None:
         """Valida credenciais, aplica rate limit e abre a sessao."""
@@ -1358,7 +1485,12 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         token, expires = self.admin_state.create_session(username, role)
         cookie = self.admin_state.sign_cookie(token, expires)
         ttl = max(int(expires - time.time()), 1)
-        self._send_redirect("/admin/", {"Set-Cookie": self._session_cookie(cookie, ttl)})
+        # `next` volta do formulario (campo hidden), nao da URL. Validar de novo
+        # aqui e' o que fecha o buraco: o campo hidden pode ser reescrito pelo
+        # navegador antes do POST.
+        destination = safe_next((form.get(NEXT_FIELD) or [""])[0]) or "/admin/"
+        self._send_redirect(destination,
+                            {"Set-Cookie": self._session_cookie(cookie, ttl)})
 
     def _do_logout(self) -> None:
         """Encerra a sessao e limpa o cookie (idempotente, sem auth)."""
@@ -1386,6 +1518,178 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                                             "veja o log do admin"))
             return
         self._send_html(200, html_dashboard(data))
+
+    # -- conversa por texto ------------------------------------------------
+
+    def _get_chat(self) -> None:
+        """Pagina de conversa; manda ao login quem nao tem sessao."""
+        session = self._get_session()
+        if session is None:
+            self._send_redirect(f"/admin/login?{NEXT_FIELD}=/admin/chat")
+            return
+        username, role, token = session
+        devices = self.admin_state.chat_devices()
+        ids = [str(device["device_id"]) for device in devices
+               if device.get("device_id")]
+        selected = ids[0] if ids else ""
+        self._send_html(200, html_chat({
+            "username": username, "role": role,
+            "csrf": self.admin_state.make_csrf_token(token),
+            "devices": devices,
+            "selected_device": selected,
+            # O historico entra ja' renderizado: sem isto a barra lateral
+            # apareceria vazia por um instante em toda abertura de pagina.
+            "conversations": (self.admin_state.chat_conversations(selected)
+                              if selected else []),
+        }))
+
+    def _post_chat(self) -> None:
+        """Uma pergunta para o assistente, respondida pelo Hub.
+
+        Quem fala com o Hub e' este processo, com a chave do aparelho lida do
+        disco: o navegador so' ve' a resposta.
+        """
+        if self._require_auth(need_csrf=True) is None:
+            return
+        raw = self._read_body()
+        if raw is None:
+            return
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"ok": False, "error": "corpo nao e' JSON valido"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"ok": False, "error": "esperado um objeto JSON"})
+            return
+
+        message = body.get("message")
+        device_id = body.get("device_id")
+        new_window = body.get("new_window", False)
+        # Retomar antes de perguntar, quando a pagina esta' continuando uma
+        # conversa antiga. Sem isto o Hub abriria uma janela nova e o modelo
+        # nao lembraria do contexto que a tela esta' mostrando.
+        resume_window = body.get("resume_window")
+        if not isinstance(message, str) or not message.strip():
+            self._send_json(400, {"ok": False, "error": "mensagem vazia"})
+            return
+        if len(message) > MAX_CHAT_CHARS:
+            self._send_json(400, {"ok": False,
+                                  "error": f"mensagem acima de {MAX_CHAT_CHARS} "
+                                           "caracteres"})
+            return
+        if not isinstance(device_id, str) or not device_id:
+            self._send_json(400, {"ok": False, "error": "aparelho nao informado"})
+            return
+        if not isinstance(new_window, bool):
+            self._send_json(400, {"ok": False,
+                                  "error": "new_window deve ser booleano"})
+            return
+        if resume_window is not None and (not isinstance(resume_window, str)
+                                          or not resume_window):
+            self._send_json(400, {"ok": False,
+                                  "error": "resume_window deve ser string"})
+            return
+
+        if isinstance(resume_window, str) and resume_window and not new_window:
+            try:
+                self.admin_state.chat_resume(device_id, resume_window)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            except hubclient.HubError as exc:
+                # Conversa apagada pela retencao ou Hub fora do ar: seguir sem
+                # contexto seria pior que avisar, porque a tela mostraria o
+                # historico e o modelo responderia como se fosse a primeira
+                # mensagem.
+                #
+                # 400 do Hub aqui significa "essa conversa nao existe no raw",
+                # que e' um 404 do ponto de vista da pagina -- nao uma falha do
+                # Hub. Culpar o Hub mandaria o operador reiniciar o que esta'
+                # funcionando.
+                if exc.status == 400:
+                    self._send_json(404, {"ok": False, "error": "conversa nao encontrada",
+                                          "detail": exc.detail})
+                    return
+                status = exc.status if exc.status in (429, 503) else 502
+                self._send_json(status, {
+                    "ok": False, "error": "nao consegui retomar a conversa",
+                    "detail": exc.detail})
+                return
+
+        try:
+            result = self.admin_state.chat_reply(device_id, message.strip(),
+                                                 new_window=new_window)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except hubclient.HubError as exc:
+            # 429 e 503 sao do Hub e significam coisas que o operador resolve
+            # (fila cheia, modelo ausente).
+            #
+            # 400 do Hub em /v1/ask e' configuracao do servidor (o caso comum
+            # e' "nenhum modelo 'llm' no registry"), nao pedido invalido da
+            # pagina -- o corpo quem monta e' este processo. Vira 503 para a
+            # tela dizer "o assistente ainda nao tem modelo carregado", que e'
+            # a acao certa.
+            #
+            # 401 e' chave errada: 502, nunca 401, senao o navegador acharia
+            # que a sessao do painel caiu e mandaria a pessoa logar de novo.
+            if exc.status == 400:
+                status = 503
+            else:
+                status = exc.status if exc.status in (429, 503) else 502
+            logger.warning("conversa com %s falhou (%s): %s", device_id,
+                           exc.status, exc.detail)
+            self._send_json(status, {"ok": False, "error": "falha no Hub",
+                                     "detail": exc.detail})
+            return
+
+        self._send_json(200, {
+            "ok": True,
+            "response_text": result.get("response_text", ""),
+            "turn_num": result.get("turn_num"),
+            "window_id": result.get("window_id"),
+        })
+
+    def _chat_query(self) -> tuple[str, str]:
+        """``(device_id, window_id)`` da query string."""
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        return ((query.get("device") or [""])[0],
+                (query.get("window") or [""])[0])
+
+    def _get_chat_conversations(self) -> None:
+        """Lista de conversas do aparelho para a barra lateral."""
+        if self._require_auth() is None:
+            return
+        device_id, _ = self._chat_query()
+        if not device_id:
+            self._send_json(400, {"ok": False, "error": "aparelho nao informado"})
+            return
+        try:
+            self.admin_state.chat_device(device_id)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(200, {"ok": True,
+                              "conversations": self.admin_state.chat_conversations(device_id)})
+
+    def _get_chat_history(self) -> None:
+        """Mensagens de uma conversa (somente leitura do historico)."""
+        if self._require_auth() is None:
+            return
+        device_id, window_id = self._chat_query()
+        if not device_id or not window_id:
+            self._send_json(400, {"ok": False,
+                                  "error": "aparelho e window sao obrigatorios"})
+            return
+        try:
+            messages = self.admin_state.chat_transcript(device_id, window_id)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(200, {"ok": True, "window_id": window_id,
+                              "messages": messages})
 
     # -- leitura -----------------------------------------------------------
 

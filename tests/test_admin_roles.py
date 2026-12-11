@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from hub.admin import AdminState
@@ -84,6 +85,32 @@ class AdminFixture:
         return AdminState(str(self.config), str(self.memoria), str(self.schemas),
                           secret_path=str(self.etc / "secret"),
                           components_dir=str(self.root / "components"))
+
+    # Campos que o Hub exige em cada aparelho. Os testes de conversa so' se
+    # importam com `device_id`/`enabled`; o resto e' preenchido com valor
+    # valido para o arquivo passar na validacao de verdade.
+    DEVICE_DEFAULTS = {
+        "display_name": "Aparelho",
+        "greeting_enabled": False,
+        "playful_enabled": False,
+        "output_type": "none",
+        "output_target": "",
+    }
+
+    def write_devices(self, devices: list[dict]) -> None:
+        """Reescreve ``devices.json`` com a lista dada.
+
+        Existe para os testes de conversa: eles precisam de aparelho habilitado
+        e desabilitado lado a lado, e o arquivo de exemplo do repositorio nao
+        garante essa combinacao.
+        """
+        complete = []
+        for device in devices:
+            item = dict(self.DEVICE_DEFAULTS)
+            item.update(device)
+            complete.append(item)
+        (self.config / "devices.json").write_text(
+            json.dumps({"devices": complete}, indent=2) + "\n", encoding="utf-8")
 
     def cleanup(self) -> None:
         """Apaga o diretorio temporario."""
@@ -1745,6 +1772,346 @@ class OperatorPasswordTests(unittest.TestCase):
         elif kind == "openrc":
             self.assertIn("rc-service james-admin restart", command)
             self.assertNotIn("systemctl", command)
+
+
+class ChatPageTests(FixtureCase):
+    """Pagina de conversa: sessao obrigatoria e chave de API que nao vaza.
+
+    O desenho e' "o navegador nunca ve' a X-API-Key": quem fala com o Hub e' o
+    servidor admin, com a chave lida de devices.json. Se a chave aparecesse no
+    HTML, qualquer pessoa da casa que abrisse o codigo-fonte teria acesso
+    permanente ao assistente.
+    """
+
+    def test_only_enabled_devices_can_chat(self) -> None:
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"},
+            {"device_id": "quarto", "display_name": "Quarto", "enabled": False,
+             "api_key": "chave_quarto"},
+        ])
+        self.assertEqual(self.state.chat_device_ids(), ["sala"])
+
+    def test_device_list_does_not_carry_the_api_key(self) -> None:
+        """A chave fica no servidor; o JSON da pagina nao pode conte-la."""
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_secretissima"},
+        ])
+        payload = self.state.chat_devices()
+        self.assertEqual(payload[0]["device_id"], "sala")
+        self.assertNotIn("api_key", payload[0])
+        self.assertNotIn("chave_secretissima", json.dumps(payload))
+
+    def test_unknown_device_is_a_request_error(self) -> None:
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"},
+        ])
+        with self.assertRaises(ValueError):
+            self.state.chat_reply("naoexiste", "oi")
+
+    def test_disabled_device_is_a_request_error(self) -> None:
+        """Aparelho desabilitado nao tem sessao no Hub; melhor recusar aqui."""
+        self.fx.write_devices([
+            {"device_id": "quarto", "display_name": "Quarto", "enabled": False,
+             "api_key": "chave_quarto"},
+        ])
+        with self.assertRaises(ValueError):
+            self.state.chat_reply("quarto", "oi")
+
+    def test_reply_uses_the_device_key_and_forwards_new_window(self) -> None:
+        """A chamada ao Hub tem que levar a chave daquele aparelho."""
+        from hub import hubclient
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"},
+        ])
+        captured: dict = {}
+
+        def fake_ask(base_url, api_key, **kwargs):
+            captured.update(base_url=base_url, api_key=api_key, **kwargs)
+            return {"ok": True, "response_text": "oi", "turn_num": 1}
+
+        original = hubclient.ask
+        hubclient.ask = fake_ask
+        try:
+            result = self.state.chat_reply("sala", "bom dia", new_window=True)
+        finally:
+            hubclient.ask = original
+        self.assertEqual(result["response_text"], "oi")
+        self.assertEqual(captured["api_key"], "chave_sala")
+        self.assertEqual(captured["message"], "bom dia")
+        self.assertTrue(captured["new_window"])
+
+    def test_hub_failure_keeps_its_status(self) -> None:
+        """503 do Hub (modelo ausente) tem que chegar como 503, nao 502."""
+        from hub import hubclient
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"},
+        ])
+
+        def failing(*args, **kwargs):
+            raise hubclient.HubError("sem modelo", status=503,
+                                     detail="nenhum modelo carregado")
+
+        original = hubclient.ask
+        hubclient.ask = failing
+        try:
+            with self.assertRaises(hubclient.HubError) as caught:
+                self.state.chat_reply("sala", "oi")
+        finally:
+            hubclient.ask = original
+        self.assertEqual(caught.exception.status, 503)
+
+    def test_conversations_come_from_the_real_raw_log(self) -> None:
+        """A barra lateral mostra o que o assistente gravou, nao um caderninho."""
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"}])
+        from hub import rawlog
+        today = datetime.now(timezone.utc).date()
+        path = rawlog.raw_path(self.fx.memoria, today, "sala")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "ts": "2026-12-11T10:00:00Z", "window": "w_1", "turn": 1,
+            "text_in": "meu gato se chama Mimi", "text_out": "que fofo"}) + "\n",
+            encoding="utf-8")
+
+        conversations = self.state.chat_conversations("sala")
+        self.assertEqual(len(conversations), 1)
+        self.assertEqual(conversations[0]["window_id"], "w_1")
+        self.assertEqual(conversations[0]["title"], "meu gato se chama Mimi")
+
+        transcript = self.state.chat_transcript("sala", "w_1")
+        self.assertEqual([m["role"] for m in transcript], ["user", "assistant"])
+        self.assertEqual(transcript[0]["text"], "meu gato se chama Mimi")
+
+    def test_transcript_refuses_path_traversal(self) -> None:
+        """``window`` vem da query string e vira caminho de arquivo."""
+        with self.assertRaises(ValueError):
+            self.state.chat_transcript("sala", "../../etc/passwd")
+
+    def test_resume_sends_the_device_key_to_the_hub(self) -> None:
+        from hub import hubclient
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"}])
+        captured: dict = {}
+
+        def fake_resume(base_url, api_key, **kwargs):
+            captured.update(api_key=api_key, **kwargs)
+            return {"ok": True, "resumed": True}
+
+        original = hubclient.resume
+        hubclient.resume = fake_resume
+        try:
+            self.state.chat_resume("sala", "w_velha")
+        finally:
+            hubclient.resume = original
+        self.assertEqual(captured["api_key"], "chave_sala")
+        self.assertEqual(captured["window_id"], "w_velha")
+
+    def test_resume_refuses_disabled_device(self) -> None:
+        self.fx.write_devices([
+            {"device_id": "quarto", "display_name": "Quarto", "enabled": False,
+             "api_key": "chave_quarto"}])
+        with self.assertRaises(ValueError):
+            self.state.chat_resume("quarto", "w_velha")
+
+    def test_chat_page_lists_conversations_in_the_sidebar(self) -> None:
+        from hub.chat_ui import html_chat
+        page = html_chat({
+            "username": "admin", "role": ROLE_ADMIN, "csrf": "tok",
+            "devices": [{"device_id": "sala", "display_name": "Sala",
+                         "enabled": True}],
+            "selected_device": "sala",
+            "conversations": [
+                {"window_id": "w_1", "title": "Meu gato", "turns": 2,
+                 "last_ts": "2026-12-11T10:00:00Z"},
+                {"window_id": "w_2", "title": "Cafe", "turns": 1,
+                 "last_ts": "2026-12-10T09:00:00Z"},
+            ],
+        })
+        self.assertIn('data-window="w_1"', page)
+        self.assertIn("Meu gato", page)
+        self.assertIn("2 turnos", page)
+        # Singular/plural: "1 turno" e' o que o operador le.
+        self.assertIn("1 turno<", page)
+        self.assertIn("+ Conversa nova", page)
+
+    def test_chat_page_without_history_shows_an_empty_hint(self) -> None:
+        from hub.chat_ui import html_chat
+        page = html_chat({
+            "username": "morador", "role": ROLE_USER, "csrf": "tok",
+            "devices": [{"device_id": "sala", "display_name": "Sala",
+                         "enabled": True}],
+            "selected_device": "sala", "conversations": [],
+        })
+        self.assertIn("Nenhuma conversa ainda", page)
+
+    def test_chat_page_is_rendered_with_csrf_and_panel_link(self) -> None:
+        from hub.chat_ui import html_chat
+        page = html_chat({
+            "username": "admin", "role": ROLE_ADMIN, "csrf": "token123",
+            "devices": [{"device_id": "sala", "display_name": "Sala & Cia",
+                         "enabled": True}],
+            "selected_device": "sala",
+        })
+        self.assertIn('name="csrf-token" content="token123"', page)
+        # Link de volta para o painel, que e' o pedido explicito da pagina.
+        self.assertIn('href="/admin/"', page)
+        # Nome de aparelho com & tem que sair escapado, nao cru.
+        self.assertIn("Sala &amp; Cia", page)
+        self.assertNotIn("Sala & Cia", page)
+
+
+class LoginNextTests(unittest.TestCase):
+    """`next` do login so' aceita paginas do proprio painel.
+
+    Sem a lista fechada, `/admin/login?next=https://outro.site` faria a pessoa
+    digitar a senha aqui e cair num site parecido ja' autenticada -- o
+    redirecionamento aberto classico.
+    """
+
+    def test_allowed_targets_pass(self) -> None:
+        from hub.admin import safe_next
+        for target in ("/admin/", "/admin/chat"):
+            self.assertEqual(safe_next(target), target, target)
+
+    def test_everything_else_is_dropped(self) -> None:
+        from hub.admin import safe_next
+        for target in ("https://evil.example", "//evil.example", "/admin",
+                       "/admin/chat?x=1", "admin/chat", "", "/"):
+            self.assertEqual(safe_next(target), "", target)
+
+
+class RawLogTests(unittest.TestCase):
+    """Leitura do log cru: a barra lateral do chat depende dela.
+
+    O raw e' append-only; uma queda de energia deixa a ultima linha pela
+    metade. Perder a conversa inteira por causa de uma linha truncada seria
+    pior que ignorar a linha.
+    """
+
+    def _write(self, root: Path, device: str, rows: list[dict],
+               trailing: str = "") -> None:
+        from hub import rawlog
+        today = datetime.now(timezone.utc).date()
+        path = rawlog.raw_path(root, today, device)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = "\n".join(json.dumps(row) for row in rows)
+        path.write_text(body + "\n" + trailing, encoding="utf-8")
+
+    def test_conversations_group_by_window_newest_first(self) -> None:
+        from hub import rawlog
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp), "sala", [
+                {"ts": "2026-12-11T10:00:00Z", "window": "w_a", "turn": 1,
+                 "text_in": "primeira pergunta", "text_out": "r1"},
+                {"ts": "2026-12-11T10:00:05Z", "window": "w_a", "turn": 2,
+                 "text_in": "segunda", "text_out": "r2"},
+                {"ts": "2026-12-11T11:00:00Z", "window": "w_b", "turn": 1,
+                 "text_in": "outro assunto", "text_out": "r3"},
+            ])
+            conversations = rawlog.conversations(Path(tmp), "sala")
+        self.assertEqual([c["window_id"] for c in conversations], ["w_b", "w_a"])
+        self.assertEqual(conversations[0]["turns"], 1)
+        self.assertEqual(conversations[1]["turns"], 2)
+        # Titulo e' a primeira pergunta da conversa, nao a ultima.
+        self.assertEqual(conversations[1]["title"], "primeira pergunta")
+
+    def test_truncated_last_line_does_not_lose_the_conversation(self) -> None:
+        from hub import rawlog
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp), "sala", [
+                {"ts": "2026-12-11T10:00:00Z", "window": "w_a", "turn": 1,
+                 "text_in": "pergunta", "text_out": "resposta"},
+            ], trailing='{"ts": "2026-12-11T10:00:09Z", "wind')
+            turns = rawlog.window_turns(Path(tmp), "sala", "w_a")
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["text_in"], "pergunta")
+
+    def test_window_turns_come_in_turn_order(self) -> None:
+        """O log e' lido por dia; a ordem da conversa vem do campo ``turn``."""
+        from hub import rawlog
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp), "sala", [
+                {"ts": "2026-12-11T10:00:02Z", "window": "w_a", "turn": 2,
+                 "text_in": "segunda", "text_out": "r2"},
+                {"ts": "2026-12-11T10:00:01Z", "window": "w_a", "turn": 1,
+                 "text_in": "primeira", "text_out": "r1"},
+            ])
+            turns = rawlog.window_turns(Path(tmp), "sala", "w_a")
+        self.assertEqual([t["text_in"] for t in turns], ["primeira", "segunda"])
+
+    def test_display_pairs_user_and_assistant(self) -> None:
+        from hub import rawlog
+        turns = [{"text_in": "oi", "text_out": "ola", "ts": "t"},
+                 {"text_in": "tudo bem?", "text_out": "tudo", "ts": "t"}]
+        messages = rawlog.messages_for_display(turns)
+        self.assertEqual([m["role"] for m in messages],
+                         ["user", "assistant", "user", "assistant"])
+        self.assertEqual(messages[0]["text"], "oi")
+
+    def test_path_traversal_is_refused(self) -> None:
+        """``window_id`` vem do pedido HTTP e acaba em caminho de arquivo."""
+        from hub import rawlog
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("../../etc/passwd", "a/b", "..", "", "x\x00y"):
+                with self.assertRaises(rawlog.RawLogError, msg=bad):
+                    rawlog.window_turns(Path(tmp), "sala", bad)
+
+    def test_missing_conversation_returns_empty(self) -> None:
+        from hub import rawlog
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(rawlog.window_turns(Path(tmp), "sala", "w_nada"), [])
+            self.assertEqual(rawlog.conversations(Path(tmp), "sala"), [])
+
+
+class WindowReopenTests(unittest.TestCase):
+    """Retomar uma conversa antiga: o caminho do "continuar de onde parei"."""
+
+    def test_reopen_restores_turns_and_opens(self) -> None:
+        from hub.window import WindowManager, WindowState
+        manager = WindowManager(max_windows=5, window_ttl_s=60.0)
+        window = manager.reopen("sala", "__anon__", "w_velha", 4096,
+                                [{"text_in": "p1", "text_out": "r1"},
+                                 {"text_in": "p2", "text_out": "r2"}])
+        self.assertEqual(window.state, WindowState.ABERTA)
+        self.assertEqual([t["text_in"] for t in window.turns], ["p1", "p2"])
+        self.assertEqual(manager.count(), 1)
+
+    def test_reopen_twice_does_not_duplicate_turns(self) -> None:
+        from hub.window import WindowManager
+        manager = WindowManager(max_windows=5, window_ttl_s=60.0)
+        turns = [{"text_in": "p1", "text_out": "r1"}]
+        manager.reopen("sala", "__anon__", "w_velha", 4096, turns)
+        again = manager.reopen("sala", "__anon__", "w_velha", 4096, turns)
+        self.assertEqual(len(again.turns), 1)
+        self.assertEqual(manager.count(), 1)
+
+    def test_reopen_replaces_the_current_window_of_the_device(self) -> None:
+        """O par (device, user) aponta para UMA janela; a antiga sai do registro."""
+        from hub.window import WindowManager
+        manager = WindowManager(max_windows=5, window_ttl_s=60.0)
+        current = manager.get_or_create("sala", "__anon__", 4096)
+        self.assertIsNotNone(current)
+        manager.reopen("sala", "__anon__", "w_velha", 4096,
+                       [{"text_in": "p1", "text_out": "r1"}])
+        # get_or_create agora devolve a janela retomada, nao a anterior.
+        reused = manager.get_or_create("sala", "__anon__", 4096)
+        self.assertEqual(reused.window_id, "w_velha")
+        self.assertEqual(manager.count(), 1)
+
+    def test_reopen_keeps_other_devices_alone(self) -> None:
+        from hub.window import WindowManager
+        manager = WindowManager(max_windows=5, window_ttl_s=60.0)
+        quarto = manager.get_or_create("quarto", "__anon__", 4096)
+        manager.reopen("sala", "__anon__", "w_velha", 4096, [{"text_in": "p", "text_out": "r"}])
+        self.assertEqual(manager.get(quarto.window_id).device_id, "quarto")
+        self.assertEqual(manager.count(), 2)
 
 
 if __name__ == "__main__":

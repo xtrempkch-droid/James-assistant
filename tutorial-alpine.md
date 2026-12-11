@@ -231,6 +231,63 @@ james-chat --host 192.168.0.3 --ask "quanto é 7x8?"    # uma pergunta e sai
 > **O `--host` é o servidor.** Sem ele, o programa fala com `127.0.0.1`, que só
 > funciona logado na própria máquina.
 
+### Pelo navegador (celular, tablet, outro PC)
+
+Abra o painel e clique em **Conversar** — ou vá direto:
+
+```
+http://192.168.0.3:8090/admin/chat
+```
+
+```
+┌──────────────┬──────────────────────────────────────────────┐
+│ James        │ Conversa nova                    turno 3     │
+│ + Conversa   ├──────────────────────────────────────────────┤
+│              │                    ┌───────────────────────┐ │
+│ Aparelho     │                    │ como se chama meu gato?│ │
+│ [Sala    ▾]  │                    └───────────────────────┘ │
+│              │ ┌──────────────────────────────────────────┐ │
+│ RECENTES     │ │ Seu gato se chama Mimi.                  │ │
+│ Meu gato ·2  │ └──────────────────────────────────────────┘ │
+│ Café ·1      │                                              │
+│              │ [ Mande uma mensagem…              ] [Enviar]│
+└──────────────┴──────────────────────────────────────────────┘
+```
+
+O login é **o mesmo do painel**. Quem não tem sessão é levado ao formulário e
+volta direto para a conversa depois de entrar.
+
+| Controle | O que faz |
+|---|---|
+| **+ Conversa nova** | começa do zero; a anterior continua na lista |
+| **Recentes** | todas as conversas salvas, da mais nova para a mais antiga |
+| **Aparelho** | cada aparelho de `devices.json` tem as **próprias** conversas |
+| **Enter** / **Shift+Enter** | envia / quebra linha |
+
+**Clicar numa conversa antiga mostra o histórico e continua de onde parou.**
+Não é só visual: o painel pede ao Hub que reconstrua aquela janela a partir de
+`/memoria/raw` (`POST /v1/windows/resume`), então o modelo recebe de volta o
+contexto daquela conversa — não é uma conversa nova disfarçada.
+
+> **A chave de API não vai para o navegador.** Quem fala com o Hub é o próprio
+> painel, no servidor, com a chave do aparelho que está em `/config/devices.json`.
+> A página recebe só o texto da resposta. É por isso que ela fica no painel (porta
+> `8090`) e não no Hub (`8080`): abrir o código-fonte da página não entrega chave
+> nenhuma, e quem entra precisa da senha do painel.
+
+> **O histórico é o mesmo que o assistente gravou.** A lista sai de
+> `/memoria/raw`, a fonte da verdade da memória. Se a retenção apagar uma
+> conversa, ela some da lista — e aí é a verdade, não uma cópia desatualizada.
+
+Se o assistente responder com erro, a mensagem diz qual dos casos é:
+
+| Na tela | O que significa |
+|---|---|
+| `O assistente ainda nao tem modelo carregado` | falta o `.gguf` (seção 5) |
+| `O Hub nao respondeu` | `james-hub` caiu: `sudo rc-service james-hub restart` |
+| `Esta conversa nao esta' mais no historico` | a retenção apagou; comece outra |
+| `Sessao expirada` | recarregue e entre de novo |
+
 ---
 
 ## 7. Os serviços (openrc)
@@ -328,6 +385,10 @@ ação mesmo que alguém tente pela força. As senhas estão em
 | **Minha senha** | trocar a própria senha |
 | **Contas** | criar/remover contas, trocar papel, resetar senha |
 | **Sistema** | `models.json`, `priorities.json`, encerrar sessões |
+
+No topo de toda página do painel há o atalho **Conversar**, que abre
+`/admin/chat` — a conversa por texto no navegador (seção 6). É a mesma sessão:
+quem entrou no painel já pode conversar, e quem sair do painel sai da conversa.
 
 ### No Alpine, a voz não instala
 

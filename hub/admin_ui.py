@@ -51,6 +51,7 @@ header h1 { font-size:1.05rem; margin:0; letter-spacing:-0.01em; }
 .badge.user { color:#0a5f7f; border-color:#bcdcea; background:#eef8fc; }
 header .right { margin-left:auto; display:flex; align-items:center; gap:0.6rem;
                 font-size:0.85rem; color:var(--muted); }
+header .top-link { font-weight:600; }
 nav { background:var(--card); border-bottom:1px solid var(--line);
       padding:0 1.2rem; display:flex; gap:0.2rem; overflow-x:auto; }
 .tab-btn { border:0; background:none; padding:0.75rem 0.9rem; cursor:pointer;
@@ -152,15 +153,38 @@ def _page(title: str, body: str, head_extra: str = "") -> str:
     )
 
 
-def html_login(error: str | None = None) -> str:
-    """Formulario de login; ``error`` aparece em vermelho quando presente."""
+def render_page(title: str, body: str, head_extra: str = "") -> str:
+    """Documento HTML completo; API publica para as outras paginas do painel.
+
+    Existe para ``hub/chat_ui.py`` reaproveitar a mesma folha de estilo e o
+    mesmo ``<head>`` sem alcancar ``_page``/``_CSS``, que sao detalhe interno
+    deste modulo.
+    """
+    return _page(title, body, head_extra)
+
+
+def stylesheet() -> str:
+    """A folha de estilo do painel, para paginas que a estendem."""
+    return _CSS
+
+
+def html_login(error: str | None = None, next_path: str = "") -> str:
+    """Formulario de login; ``error`` aparece em vermelho quando presente.
+
+    ``next_path`` leva o destino desejado (``/admin/chat``, por exemplo) junto
+    com o formulario, para quem foi mandado ao login voltar para a pagina que
+    pediu em vez de cair no painel.
+    """
     message = f'<p class="msg err">{_esc(error)}</p>' if error else ""
+    hidden = (f'<input type="hidden" name="next" value="{_esc(next_path)}">'
+              if next_path else "")
     body = (
         '<main style="max-width:380px;padding-top:3rem">'
         "<h2>James-assistant</h2>"
         '<p class="hint">Entre para ajustar o assistente da casa.</p>'
         f'<div class="card">{message}'
         '<form method="post" action="/admin/login">'
+        f"{hidden}"
         '<label class="field"><span>Usuário</span>'
         '<input name="username" autocomplete="username" required autofocus></label>'
         '<label class="field"><span>Senha</span>'
@@ -1182,6 +1206,9 @@ def html_dashboard(data: dict) -> str:
         f'<span class="badge {badge}">{badge_text}</span>'
         '<div class="right">'
         f'<span>{_esc(data["username"])}</span>'
+        # Conversa por texto fica ao lado do painel: mesma sessao, mesma
+        # pagina de login, mas sem expor a chave de API ao navegador.
+        '<a class="top-link" href="/admin/chat">Conversar</a>'
         '<a href="/admin/logout">Sair</a></div>'
         "</header>"
         f"<nav>{nav}</nav>"

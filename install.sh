@@ -1232,7 +1232,7 @@ verify_install() {
     # Modulos do painel novo. Um import quebrado (ex.: nome errado num import
     # relativo) so' apareceria quando alguem abrisse o painel - e nesse momento
     # o admin.service ja' estaria em loop de restart.
-    python3 -c "import sys; sys.path.insert(0, '$OPT_DIR'); import hub.users, hub.components, hub.admin_ui, hub.device_editor, hub.greeting_editor, hub.admin" \
+    python3 -c "import sys; sys.path.insert(0, '$OPT_DIR'); import hub.users, hub.components, hub.admin_ui, hub.device_editor, hub.greeting_editor, hub.admin, hub.chat_ui, hub.hubclient, hub.passwords, hub.rawlog" \
         >/dev/null 2>&1 || { err "imports do painel falharam (PYTHONPATH=$OPT_DIR)"; problems=1; }
 
     # A UI e o instalador precisam do proprio script no lugar certo.

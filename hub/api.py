@@ -30,7 +30,7 @@ import urllib.request
 import uuid
 from typing import Any
 
-from hub import __version__
+from hub import __version__, rawlog
 from hub.auth import AuthError, DeviceStore, authenticate
 from hub.budget import compute_for_model
 from hub.greetings import GreetingSelector
@@ -111,6 +111,8 @@ def api_index() -> dict:
              "purpose": "pergunta em texto; devolve a resposta"},
             {"method": "POST", "path": "/v1/forget", "auth": True,
              "purpose": "apaga memoria de um intervalo"},
+            {"method": "POST", "path": "/v1/windows/resume", "auth": True,
+             "purpose": "reabre uma conversa anterior a partir do historico"},
         ],
         "socket": {
             "port": SOCKET_PORT,
@@ -131,6 +133,9 @@ class HubState:
     def __init__(self, memoria_dir: str, config_dir: str, schema_dir: str,
                  state_dir: str = "/var/lib/hub") -> None:
         """Monta as dependencias e inicializa o armazenamento."""
+        # Guardado tambem como caminho: retomar uma conversa le o raw direto
+        # (``hub.rawlog``), sem passar pelo SQLite.
+        self.memoria_dir = str(memoria_dir)
         self.memory = MemoryStore(memoria_dir, schema_dir)
         self.devices = DeviceStore(f"{config_dir}/devices.json")
         self.registry = ModelRegistry(f"{config_dir}/models.json")
@@ -626,6 +631,43 @@ def _handle_forget_impl(state: "HubState", body: dict) -> dict:
     return {"ok": True, "counts": counts}
 
 
+def _handle_resume_impl(state: "HubState", device: dict, body: dict) -> dict:
+    """Reabre uma conversa antiga a partir do raw; ``ValueError`` se invalido.
+
+    A conversa e' do aparelho da chave: ``window_id`` de outro aparelho nao e'
+    encontrado (a busca e' no arquivo daquele device), o que impede uma chave
+    de ler a conversa de outro comodo.
+    """
+    window_id = body.get("window_id")
+    if not isinstance(window_id, str) or not window_id.strip():
+        raise ValueError("window_id obrigatorio")
+    window_id = window_id.strip()
+    device_id = str(device["device_id"])
+
+    current = state.windows.get(window_id)
+    if current is not None and current.state == "ABERTA" \
+            and current.device_id == device_id:
+        return {"ok": True, "window_id": window_id, "resumed": True,
+                "already_open": True, "turns": len(current.turns)}
+
+    try:
+        turns = rawlog.window_turns(state.memoria_dir, device_id, window_id)
+    except rawlog.RawLogError as exc:
+        raise ValueError(str(exc)) from None
+    if not turns:
+        raise ValueError(f"conversa {window_id!r} nao encontrada no historico")
+
+    # NAO usa _resolve_llm: retomar uma conversa antiga tem que funcionar com o
+    # llama-server fora do ar -- e' justamente quando alguem quer reler o que ja'
+    # foi dito. Sem modelo sauda'vel o budget fica 0, o que apenas desliga o
+    # resumo antecipado da janela.
+    model = _first_with_role(state.registry, "llm") or {}
+    budget = state.budget_tokens(model) if model else 0
+    window = state.windows.reopen(device_id, "__anon__", window_id, budget, turns)
+    return {"ok": True, "window_id": window.window_id, "resumed": True,
+            "already_open": False, "turns": len(window.turns)}
+
+
 class HubRequestHandler(http.server.BaseHTTPRequestHandler):
     """Handler HTTP do Hub; ``hub_state`` e injetado por :func:`serve`."""
 
@@ -779,6 +821,8 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
                 status, device_label = self._post_ask(state)
             elif route == "/v1/forget":
                 status, device_label = self._post_forget(state)
+            elif route == "/v1/windows/resume":
+                status, device_label = self._post_resume(state)
             else:
                 status = 404
                 self._send_error(404, "rota inexistente", route)
@@ -886,6 +930,25 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
             return 503, label
         except Exception:
             logger.exception("falha inesperada em /v1/ask")
+            self._send_error(500, "erro interno")
+            return 500, label
+
+        self._send_json(200, result)
+        return 200, label
+
+    def _post_resume(self, state: HubState) -> tuple[int, str]:
+        """Executa ``/v1/windows/resume`` (retomar conversa anterior)."""
+        error, body, device, label = self._prepare_post(state)
+        if error or body is None or device is None:
+            return error or 400, label
+
+        try:
+            result = _handle_resume_impl(state, device, body)
+        except ValueError as exc:
+            self._send_error(400, "requisicao invalida", str(exc))
+            return 400, label
+        except Exception:
+            logger.exception("falha inesperada em /v1/windows/resume")
             self._send_error(500, "erro interno")
             return 500, label
 
