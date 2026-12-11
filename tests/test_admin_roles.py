@@ -1588,5 +1588,70 @@ class WakeWordDocumentationTests(unittest.TestCase):
             self.assertTrue(looks_english(UPPERCASE_HINT))
 
 
+class ImageCredentialsTests(unittest.TestCase):
+    """A senha da imagem tem que ser digitavel no console.
+
+    O relato que originou estes testes: "as senhas do credentials.txt nao
+    funcionam". A senha estava correta -- o problema e' que ela continha `1`
+    (um) e `l` (ele) ao mesmo tempo, que numa fonte de console tem o mesmo
+    desenho. Ninguem consegue digitar o que nao consegue ler.
+    """
+
+    SCRIPT = REPO / "scripts" / "build-image.sh"
+    AMBIGUOUS = set("0Oo1lIi")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not cls.SCRIPT.is_file():
+            raise unittest.SkipTest("build-image.sh ausente")
+
+    def _function_source(self, name: str) -> str:
+        import re
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        match = re.search(rf"^{name}\(\) \{{.*?^\}}\n", text, re.S | re.M)
+        self.assertIsNotNone(match, f"funcao {name} nao encontrada")
+        return match.group(0)
+
+    def test_password_has_no_ambiguous_characters(self) -> None:
+        """`0/O/o` e `1/l/I` nao podem aparecer: o console nao os distingue."""
+        import subprocess
+        harness = ("#!/usr/bin/env bash\n" + self._function_source("random_password")
+                   + "\nfor i in $(seq 1 120); do random_password; echo; done\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "pw.sh"
+            script.write_text(harness, encoding="utf-8")
+            out = subprocess.run(["bash", str(script)], capture_output=True,
+                                 text=True, timeout=120, check=True).stdout
+        passwords = [line for line in out.splitlines() if line]
+        self.assertEqual(len(passwords), 120)
+        for password in passwords:
+            self.assertEqual(len(password), 16, password)
+            self.assertFalse(set(password) & self.AMBIGUOUS, password)
+
+    def test_login_banner_shows_the_address_only_where_getty_expands_it(self) -> None:
+        """`\\4` so' vai para base cujo getty expande -- busybox imprime literal."""
+        import subprocess
+        source = self._function_source("write_login_banner")
+        harness = ("#!/usr/bin/env bash\nset -euo pipefail\nDRY_RUN=0\n"
+                   'BASE="$1"\nrootfs="$2"\n'
+                   'rootfs_do() { "$@"; }\nlog() { :; }\n'
+                   + source + '\nwrite_login_banner "$rootfs"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "banner.sh"
+            script.write_text(harness, encoding="utf-8")
+            results = {}
+            for base in ("ubuntu", "alpine"):
+                rootfs = Path(tmp) / base
+                (rootfs / "etc").mkdir(parents=True)
+                subprocess.run(["bash", str(script), base, str(rootfs)],
+                               check=True, timeout=60)
+                results[base] = (rootfs / "etc" / "issue").read_text(encoding="utf-8")
+        # Ubuntu: agetty resolve o IP no momento de imprimir o prompt.
+        self.assertIn(r"\4", results["ubuntu"])
+        # Alpine: getty do busybox nao expande; um `\4` literal seria pior.
+        self.assertNotIn(r"\4", results["alpine"])
+        self.assertIn("nmap", results["alpine"])
+
+
 if __name__ == "__main__":
     unittest.main()

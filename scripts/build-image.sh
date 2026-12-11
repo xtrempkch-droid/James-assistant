@@ -496,9 +496,27 @@ preflight() {
 
 random_password() {
     # 16 chars de [A-Za-z0-9]: base64 sem os caracteres que quebram shell.
+    #
+    # `0`, `O` e `o` tem o mesmo desenho numa fonte de console 8x16, assim como
+    # `1`, `l` e `I`. A imagem anterior saiu com `q7uaKlwxON1jftgZ`, que tem
+    # `1` (um) e `l` (ele) na mesma senha -- e o operador digitando no console
+    # de uma maquina sem monitor decente nao tem como distinguir. O sintoma que
+    # isso produz e' exatamente "a senha do credentials.txt nao funciona".
+    #
+    # Tirando os 7 ambiguos sobram 55 simbolos; 16 deles dao ~92 bits, muito
+    # acima do que essa senha precisa.
     local pw
-    pw=$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)
-    [ ${#pw} -eq 16 ] || pw="hub$(date +%s | tail -c 9)"
+    pw=$(head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | tr -d '0Oo1lIi' \
+        | head -c 16)
+    if [ ${#pw} -ne 16 ]; then
+        # Sem ambiguos tambem: o fallback antigo gerava `hub` + epoch, que e'
+        # adivinhavel e podia ficar curto.
+        pw=""
+        while [ ${#pw} -lt 16 ]; do
+            pw="$pw$(head -c 8 /dev/urandom | od -An -tx1 | tr -dc 'a-f2-9')"
+        done
+        pw=$(printf '%s' "$pw" | head -c 16)
+    fi
     printf '%s' "$pw"
 }
 
@@ -582,6 +600,13 @@ Usuario: hub
 Senha:   $password
 
 $como_logar
+
+A senha diferencia maiuscula de minuscula. Se o seu teclado ou a fonte do
+console confundir letras parecidas, digite num editor e cole.
+
+Nao sabe o IP da maquina? Ele aparece no proprio prompt de login do console
+(imagem Ubuntu). Tambem da' para achar pela lista de clientes DHCP do roteador
+ou com:  nmap -p22 --open 192.168.0.0/24
 
 Depois de entrar, para virar root:
     sudo -i
@@ -866,6 +891,54 @@ set_image_accounts() {
 }
 
 
+# Banner de login com o endereco da maquina.
+#
+# Sem isto, uma maquina headless recem-ligada mostra `login:` na tela e o
+# operador nao tem como saber o IP para o SSH -- foi o relato real: "as senhas
+# do credentials.txt nao funcionam (ssh 192.168.0.3)" quando a maquina tinha
+# pego outro endereco por DHCP. A senha estava certa; o alvo e' que nao.
+#
+# `\4` e' escape do agetty (util-linux): ele resolve o IPv4 da interface no
+# momento em que IMPRIME o prompt, entao o banner nunca fica velho, mesmo com
+# o DHCP renovando o lease. O getty do busybox (Alpine) NAO expande escape --
+# imprimiria `\4` literal, pior que nao ter banner. Por isso o texto muda
+# conforme a base.
+write_login_banner() {
+    local rootfs="$1"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] escreveria /etc/issue com o IP do login em %s\n' "$rootfs"
+        return 0
+    fi
+
+    local tmpissue
+    tmpissue=$(mktemp)
+    if [ "$BASE" = "alpine" ]; then
+        # busybox getty: sem escapes. Diz onde olhar em vez de fingir um IP.
+        cat > "$tmpissue" <<'ISSUE'
+James-assistant
+
+Se nao souber o IP desta maquina, veja a lista de clientes DHCP do roteador
+ou rode, de outro computador da mesma rede:
+    nmap -p22 --open 192.168.0.0/24
+
+ISSUE
+    else
+        cat > "$tmpissue" <<'ISSUE'
+James-assistant   |   IP: \4   |   host: \n
+
+Acesso pelo console: usuario `hub` e a senha de credentials.txt
+Acesso por SSH, da sua rede:  ssh hub@\4
+
+ISSUE
+    fi
+    rootfs_do cp "$tmpissue" "$rootfs/etc/issue"
+    rootfs_do chmod 0644 "$rootfs/etc/issue"
+    rm -f "$tmpissue"
+    log "banner de login escrito (/etc/issue)"
+}
+
+
 # Escreve o .sha256 ao lado da imagem. Usa temp + as_root porque $outdir
 # pode ser root-owned; um redirecionamento direto falha depois que a imagem
 # ja' esta' pronta, o que e' o pior momento possivel para abortar.
@@ -938,6 +1011,7 @@ build_ubuntu() {
     run_install_in_chroot "$rootfs"
     purge_affinity_dropins "$rootfs"
     set_image_accounts "$rootfs" "$password"
+    write_login_banner "$rootfs"
     # Depois do install.sh: ele nao mexe em systemd-networkd, mas o rootfs
     # precisa existir primeiro.
     write_live_network "$rootfs"
@@ -1296,6 +1370,7 @@ build_alpine() {
 
     run_install_in_chroot "$rootfs"
     set_image_accounts "$rootfs" "$password"
+    write_login_banner "$rootfs"
     install_growroot_openrc "$rootfs"
 
     # --- disco cru ---------------------------------------------------------

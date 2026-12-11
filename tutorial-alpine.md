@@ -68,8 +68,37 @@ Para sair: `Ctrl+A`, depois `X`.
 A máquina inicia sozinha, sem menu. No console aparece:
 
 ```
-Welcome to Alpine Linux
+James-assistant
+
+Se nao souber o IP desta maquina, veja a lista de clientes DHCP do roteador
+ou rode, de outro computador da mesma rede:
+    nmap -p22 --open 192.168.0.0/24
+
 localhost login:
+```
+
+> **O Alpine não mostra o IP no prompt.** O `getty` do busybox imprime o
+> `/etc/issue` ao pé da letra e não expande escape, então o banner só orienta.
+> No Ubuntu o mesmo banner traz o endereço real (`IP: 192.168.0.37`), porque
+> lá o `getty` é o `agetty` do util-linux. Se você quer o IP na tela do Alpine,
+> entre e rode `ip -4 addr`; ou use um dos caminhos da seção
+> "Não sei o IP da máquina".
+
+### Não sei o IP da máquina
+
+1. **Olhe o roteador.** A lista de clientes DHCP tem o hostname
+   `james-assistant`.
+2. **Varra a rede** de outro computador Linux:
+
+```bash
+nmap -p22 --open 192.168.0.0/24
+```
+
+Sem `nmap`, o `arp-scan` ou o `ip neigh` depois de um `ping` no broadcast
+resolvem:
+
+```bash
+ping -c 2 -b 192.168.0.255 2>/dev/null; ip neigh | head
 ```
 
 ### Login
@@ -86,6 +115,12 @@ acompanha o `.img`. Se você recebeu só a máquina já instalada, ela está em:
 ```bash
 sudo cat /root/james-credentials.txt
 ```
+
+> **Se a senha for recusada, verifique a confusão de letras antes de qualquer
+> outra coisa.** As imagens mais antigas podem ter senhas com `1` (um) e `l`
+> (ele) ou `0` (zero) e `O` (letra) — numa fonte de console esses pares são
+> idênticos. Digite a senha num editor de texto no seu computador e cole no
+> console, ou troque-a entrando por SSH.
 
 ### Virar root
 

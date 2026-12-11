@@ -68,12 +68,26 @@ Sem ambiente gráfico, acrescente `-nographic` (a imagem já vem com
 A máquina inicia sozinha, sem menu de instalação. É um sistema **live**: roda
 direto do pendrive, sem instalar no disco.
 
-No console aparece:
+No console aparece o endereço da própria máquina antes do prompt:
 
 ```
-Ubuntu 24.04 LTS james-assistant ttyS0
+James-assistant   |   IP: 192.168.0.37   |   host: james-assistant
+
+Acesso pelo console: usuario `hub` e a senha de credentials.txt
+Acesso por SSH, da sua rede:  ssh hub@192.168.0.37
+
 james-assistant login:
 ```
+
+> **O IP é o dado que você precisa anotar.** Ele vem do DHCP do seu roteador e
+> **muda de máquina para máquina** — não presuma o endereço de uma instalação
+> anterior. O banner mostra o endereço real porque o `agetty` resolve `\4` no
+> momento em que imprime o prompt; se o DHCP trocar o IP, o banner acompanha no
+> próximo login.
+>
+> O banner só é impresso quando o `getty` inicia e depois de cada `logout`.
+> Se você errar a senha, o prompt seguinte não repete o banner — aperte `Enter`
+> ou faça login para vê-lo de novo.
 
 ### Login
 
@@ -84,6 +98,32 @@ Senha:   (está em credentials.txt, ao lado da imagem)
 
 A senha gerada na construção está em `credentials.txt`, no mesmo diretório do
 `.img`.
+
+> **Se a senha for recusada, verifique a confusão de letras antes de qualquer
+> outra coisa.** As imagens mais antigas podem ter senhas com `1` (um) e `l`
+> (ele) ou `0` (zero) e `O` (letra) — numa fonte de console esses pares são
+> idênticos. Digite a senha num editor de texto no seu computador e cole no
+> console, ou troque-a entrando por SSH.
+
+### Não sei o IP da máquina
+
+Três caminhos, do mais rápido ao mais lento:
+
+1. **Olhe o console.** O banner acima mostra o IP.
+2. **Olhe o roteador.** A lista de clientes DHCP tem o hostname
+   `james-assistant`.
+3. **Varra a rede** de outro computador Linux:
+
+```bash
+nmap -p22 --open 192.168.0.0/24
+```
+
+Sem `nmap`, o `arp-scan` ou o `ip neigh` depois de um `ping` no broadcast
+resolvem:
+
+```bash
+ping -c 2 -b 192.168.0.255 2>/dev/null; ip neigh | grep -i "james\|:" | head
+```
 
 ### Virar root
 
