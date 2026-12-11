@@ -52,6 +52,10 @@ header h1 { font-size:1.05rem; margin:0; letter-spacing:-0.01em; }
 header .right { margin-left:auto; display:flex; align-items:center; gap:0.6rem;
                 font-size:0.85rem; color:var(--muted); }
 header .top-link { font-weight:600; }
+.hint.small { font-size:0.78rem; color:var(--muted); margin-top:-0.4rem; }
+.msg.warn { color:var(--warn); background:var(--warnbg); border:1px solid #f0d99a;
+            border-radius:8px; padding:0.55rem 0.7rem; font-size:0.85rem;
+            margin:0 0 0.7rem; }
 nav { background:var(--card); border-bottom:1px solid var(--line);
       padding:0 1.2rem; display:flex; gap:0.2rem; overflow-x:auto; }
 .tab-btn { border:0; background:none; padding:0.75rem 0.9rem; cursor:pointer;
@@ -175,7 +179,8 @@ def stylesheet() -> str:
     return _CSS
 
 
-def html_login(error: str | None = None, next_path: str = "") -> str:
+def html_login(error: str | None = None, next_path: str = "",
+               notice: str | None = None) -> str:
     """Formulario de login; ``error`` aparece em vermelho quando presente.
 
     ``next_path`` leva o destino desejado (``/admin/chat``, por exemplo) junto
@@ -183,6 +188,11 @@ def html_login(error: str | None = None, next_path: str = "") -> str:
     pediu em vez de cair no painel.
     """
     message = f'<p class="msg err">{_esc(error)}</p>' if error else ""
+    # `notice` e' diferente de `error`: bloqueio por tentativas nao significa
+    # senha errada, e dizer "senha incorreta" ali faria a pessoa continuar
+    # tentando com a senha certa.
+    if notice:
+        message = f'<p class="msg warn">{_esc(notice)}</p>' + message
     hidden = (f'<input type="hidden" name="next" value="{_esc(next_path)}">'
               if next_path else "")
     # Quem chega aqui vindo do chat precisa saber que este formulario e' o
@@ -198,6 +208,14 @@ def html_login(error: str | None = None, next_path: str = "") -> str:
         '<main style="max-width:380px;padding-top:3rem">'
         "<h2>James-assistant</h2>"
         f'<p class="hint">{subtitle}</p>'
+        # A duvida mais comum e' qual usuario: `hub` e' a conta do SISTEMA
+        # (console e SSH) e nao serve no painel. Dizer isso aqui evita a
+        # sequencia "tentei hub, tentei a senha do hub, tentei de novo" que
+        # termina em bloqueio por tentativas.
+        '<p class="hint small">Conta do painel: <b>admin</b> ou '
+        '<b>morador</b>. A conta <b>hub</b> e\' do sistema (console e SSH) e '
+        "nao entra aqui.</p>"
+
         f'<div class="card">{message}'
         '<form method="post" action="/admin/login">'
         f"{hidden}"

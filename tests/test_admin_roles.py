@@ -1676,6 +1676,64 @@ class ImageCredentialsTests(unittest.TestCase):
             self.assertEqual(len(password), 16, password)
             self.assertFalse(set(password) & self.AMBIGUOUS, password)
 
+    def _run_write_credentials(self, tmp: str, with_rootfs: bool) -> str:
+        """Executa ``write_credentials`` de verdade num diretorio temporario."""
+        import subprocess
+        source = self._function_source("write_credentials")
+        own = self._function_source("own_output")
+        harness = "\n".join([
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            "DRY_RUN=0",
+            "BASE=ubuntu",
+            "PROFILE=cpu-only",
+            'SUDO=""',
+            'run() { "$@"; }',
+            'as_root() { "$@"; }',
+            "log() { :; }",
+            own,
+            source,
+            'rm -rf "$T/rootfs" "$T/out"',
+            'mkdir -p "$T/rootfs/root" "$T/out"',
+            "printf 'admin        usuario admin / senha SENHA_DO_PAINEL\\n'"
+            ' > "$T/rootfs/root/james-credentials.txt"',
+            ('write_credentials "$T/out" "SENHA_DO_HUB" "$T/rootfs"'
+             if with_rootfs else 'write_credentials "$T/out" "SENHA_DO_HUB"'),
+            "",
+        ])
+        script = Path(tmp) / "cred.sh"
+        script.write_text(harness, encoding="utf-8")
+        subprocess.run(["bash", str(script)], check=True, timeout=60,
+                       env={**os.environ, "T": tmp},
+                       capture_output=True, text=True)
+        return (Path(tmp) / "out" / "credentials.txt").read_text(encoding="utf-8")
+
+    def test_credentials_file_lists_the_panel_accounts(self) -> None:
+        """A imagem precisa dizer que a conta do painel nao e' a do sistema.
+
+        O `credentials.txt` trazia so' a senha do `hub`. O operador tentava
+        `hub` + essa senha em http://<ip>:8090/admin/ , o painel recusava (a
+        conta `hub` e' a do sistema) e a conclusao era "o painel nao entra".
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = self._run_write_credentials(tmp, with_rootfs=True)
+        # As duas senhas aparecem, em secoes separadas.
+        self.assertIn("SENHA_DO_HUB", generated)
+        self.assertIn("SENHA_DO_PAINEL", generated)
+        self.assertIn("PAINEL WEB", generated)
+        # E o texto diz explicitamente que `hub` nao entra no painel.
+        self.assertIn("NAO entra no painel", generated)
+        # A secao do painel vem depois da do hub: a do hub e' console/SSH.
+        self.assertLess(generated.index("SENHA_DO_HUB"),
+                        generated.index("PAINEL WEB"))
+
+    def test_credentials_file_degrades_without_the_rootfs(self) -> None:
+        """Sem o rootfs, nao pode inventar uma senha de painel."""
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = self._run_write_credentials(tmp, with_rootfs=False)
+        self.assertIn("james-credentials.txt", generated)
+        self.assertIn("SENHA_DO_HUB", generated)
+
     def test_login_banner_shows_the_address_only_where_getty_expands_it(self) -> None:
         """`\\4` so' vai para base cujo getty expande -- busybox imprime literal."""
         import subprocess
@@ -1965,6 +2023,82 @@ class ChatPageTests(FixtureCase):
         # Nome de aparelho com & tem que sair escapado, nao cru.
         self.assertIn("Sala &amp; Cia", page)
         self.assertNotIn("Sala & Cia", page)
+
+
+class LoginLockoutTests(FixtureCase):
+    """Bloqueio por tentativas: o operador tem que entender o que houve.
+
+    O relato real foi "o painel nao entra". A causa mais provavel: a pessoa
+    errou a senha algumas vezes (havia tres senhas circulando -- hub, admin e
+    morador), esgotou as 5 tentativas e passou a receber `{"ok": false,
+    "error": "muitas tentativas"}` cru na tela -- que parece falha do programa
+    e convida a tentar de novo, renovando o bloqueio. Mesmo a senha CERTA e'
+    recusada durante o bloqueio.
+    """
+
+    def test_lockout_counts_down_after_each_failure(self) -> None:
+        ip = "10.0.0.9"
+        self.assertEqual(self.state.login_attempts_left(ip), 5)
+        for esperado in (4, 3, 2, 1, 0):
+            self.state.note_login_failure(ip)
+            self.assertEqual(self.state.login_attempts_left(ip), esperado)
+
+    def test_lockout_is_active_after_five_failures(self) -> None:
+        ip = "10.0.0.10"
+        for _ in range(5):
+            self.state.note_login_failure(ip)
+        self.assertGreater(self.state.login_retry_after(ip), 0)
+
+    def test_correct_password_does_not_clear_an_active_lockout(self) -> None:
+        """Bloqueio vale antes da senha: e' o que torna o limite util.
+
+        O efeito colateral e' que a senha certa tambem falha -- por isso a tela
+        precisa dizer que a senha pode estar correta.
+        """
+        ip = "10.0.0.11"
+        for _ in range(5):
+            self.state.note_login_failure(ip)
+        self.assertGreater(self.state.login_retry_after(ip), 0)
+        # autenticar nao zera o contador; so' o handler zera, depois do sucesso
+        self.state.authenticate("admin", ADMIN_PASSWORD)
+        self.assertGreater(self.state.login_retry_after(ip), 0)
+
+    def test_success_clears_the_counter(self) -> None:
+        ip = "10.0.0.12"
+        for _ in range(3):
+            self.state.note_login_failure(ip)
+        self.state.clear_login_failures(ip)
+        self.assertEqual(self.state.login_attempts_left(ip), 5)
+        self.assertEqual(self.state.login_retry_after(ip), 0)
+
+
+class LoginPageTests(unittest.TestCase):
+    """A pagina de login tem que ensinar qual conta usar e o que aconteceu."""
+
+    def test_page_names_the_panel_accounts(self) -> None:
+        """`hub` e' a conta do sistema; tentar ela no painel e' o erro classico."""
+        from hub.admin_ui import html_login
+        page = html_login()
+        self.assertIn("<b>admin</b>", page)
+        self.assertIn("<b>morador</b>", page)
+        self.assertIn("e' do sistema", page)
+
+    def test_lockout_notice_is_not_reported_as_wrong_password(self) -> None:
+        """Dizer "senha incorreta" no bloqueio faria a pessoa trocar a senha boa."""
+        from hub.admin_ui import html_login
+        page = html_login(notice="Muitas tentativas seguidas. Aguarde 42 segundos.")
+        self.assertIn("msg warn", page)
+        self.assertIn("Aguarde 42 segundos", page)
+        # O aviso de bloqueio nao usa a cor de erro, para nao se confundir com
+        # "usuario ou senha nao conferem".
+        self.assertNotIn('class="msg err">Muitas', page)
+
+    def test_lockout_response_is_an_html_page_with_the_form(self) -> None:
+        """Um navegador recebendo JSON cru nao tem como tentar de novo."""
+        from hub.admin_ui import html_login
+        page = html_login(notice="Muitas tentativas seguidas.")
+        self.assertIn('action="/admin/login"', page)
+        self.assertIn("<form", page)
 
 
 class LoginNextTests(unittest.TestCase):

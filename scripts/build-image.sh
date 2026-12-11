@@ -602,7 +602,7 @@ stage_model() {
 }
 
 write_credentials() {
-    local outdir="$1" password="$2"
+    local outdir="$1" password="$2" rootfs="${3:-}"
     local file="$outdir/credentials.txt"
     run mkdir -p "$outdir" 2>/dev/null \
         || { as_root mkdir -p "$outdir"; as_root chown "$(id -u):$(id -g)" "$outdir" 2>/dev/null || true; }
@@ -628,6 +628,25 @@ write_credentials() {
     como_logar="A maquina inicia sozinha, sem menu. No console aparece \"login:\":
 digite o usuario e a senha abaixo. Por SSH, use o mesmo par."
 
+    # Contas do painel. O install.sh grava as senhas em /root/james-credentials.txt
+    # DENTRO da imagem; sem reproduzi-las aqui o operador recebe so' a senha do
+    # `hub` e conclui que ela tambem serve no painel -- que recusa, porque `hub`
+    # e' a conta do sistema. Foi o relato real: "o painel nao entra".
+    local painel_info=""
+    local cred_interno=""
+    [ -n "$rootfs" ] && cred_interno="$rootfs/root/james-credentials.txt"
+    if [ -n "$cred_interno" ] && [ -f "$cred_interno" ]; then
+        painel_info=$(sed -n 's/^admin[[:space:]]\+usuario \([^ ]*\) \/ senha \(.*\)$/admin|\1|\2/p' "$cred_interno" | head -1)
+    fi
+    local quem_admin quem_senha_admin
+    if [ -n "$painel_info" ]; then
+        quem_admin=$(printf '%s' "$painel_info" | cut -d'|' -f2)
+        quem_senha_admin=$(printf '%s' "$painel_info" | cut -d'|' -f3)
+    else
+        quem_admin="admin"
+        quem_senha_admin="(veja /root/james-credentials.txt dentro da maquina)"
+    fi
+
     cat > "$credtmp" <<EOF
 James-assistant - credenciais da imagem
 Gerado em $(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -640,6 +659,31 @@ $como_logar
 
 A senha diferencia maiuscula de minuscula. Se o seu teclado ou a fonte do
 console confundir letras parecidas, digite num editor e cole.
+
+--- PAINEL WEB (http://<ip-da-maquina>:8090/admin/) ---------------------------
+
+Atencao: a conta do painel NAO e' a conta hub. Sao duas coisas diferentes:
+
+    hub      -> sistema (console e SSH). NAO entra no painel.
+    admin    -> painel. Ve e muda tudo.
+    morador  -> painel. So' aparelhos e saudacoes.
+
+Conta:  $quem_admin
+Senha:  $quem_senha_admin
+
+A senha do morador, se existir, esta' no mesmo lugar em /root/james-credentials.txt
+dentro da maquina.
+
+Se o painel disser que a senha nao confere: sao 5 tentativas por minuto antes
+de um bloqueio de 60 segundos, e durante o bloqueio ele recusa ate' a senha
+certa. Espere um minuto. Se realmente esqueceu:
+
+    sudo james-reset-admin-password
+
+Nao precisa reiniciar nada: o painel rele o admin.json e aceita a senha nova
+no proximo login.
+
+Chat por texto no navegador: http://<ip>:8090/admin/chat (mesma conta do painel).
 
 Nao sabe o IP da maquina? Ele aparece no proprio prompt de login do console
 (imagem Ubuntu). Tambem da' para achar pela lista de clientes DHCP do roteador
@@ -1299,7 +1343,7 @@ EOF
 
     own_output "$OUTPUT"
     write_sha256 "$outdir" "$OUTPUT"
-    write_credentials "$outdir" "$password"
+    write_credentials "$outdir" "$password" "$rootfs"
     report_success
 }
 
@@ -1477,7 +1521,7 @@ build_alpine() {
 
     if [ "$DRY_RUN" -eq 0 ]; then
         own_output "$OUTPUT"
-        write_credentials "$outdir" "$password"
+        write_credentials "$outdir" "$password" "$rootfs"
         log "imagem: $(du -h "$OUTPUT" | cut -f1)"
         write_sha256 "$outdir" "$OUTPUT"
     else

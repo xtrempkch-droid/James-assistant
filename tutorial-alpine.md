@@ -373,6 +373,17 @@ O morador **não vê** a aba *Contas* nem as chaves de API, e o servidor recusa 
 ação mesmo que alguém tente pela força. As senhas estão em
 `/root/james-credentials.txt`.
 
+> **A conta `hub` não entra no painel.** `hub` é a conta **do sistema** — console
+> e SSH. O painel só aceita `admin` ou `morador`. As senhas dos dois estão em
+> `/root/james-credentials.txt` (e a do `admin` também no `credentials.txt` que
+> acompanha a imagem). Se o login for recusado, verifique isto antes de qualquer
+> outra coisa.
+
+> **Cinco tentativas erradas bloqueiam o painel por 60 segundos** — e durante o
+> bloqueio ele recusa **até a senha certa**. Se aparecer "Muitas tentativas
+> seguidas", espere o tempo indicado: não é a senha que está errada. Depois de
+> cada erro a página diz quantas tentativas restam.
+
 ### Abas
 
 | Aba | O que faz |

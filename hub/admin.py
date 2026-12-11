@@ -559,6 +559,19 @@ class AdminState:
                 return 0
             return max(int(LOGIN_WINDOW_S - (now - attempts[0])) + 1, 1)
 
+    def login_attempts_left(self, ip: str) -> int:
+        """Quantas tentativas ainda cabem na janela antes do bloqueio.
+
+        Serve para avisar depois de um erro: "restam 3 tentativas" e' o que faz
+        a pessoa parar e conferir a senha, em vez de esgotar as cinco e cair num
+        bloqueio de 60 s que tambem recusa a senha correta.
+        """
+        now = time.time()
+        with self._lock:
+            attempts = [stamp for stamp in self._login_attempts.get(ip, [])
+                        if now - stamp < LOGIN_WINDOW_S]
+            return max(MAX_LOGIN_FAILURES - len(attempts), 0)
+
     def note_login_failure(self, ip: str) -> None:
         """Registra a falha de login do IP."""
         now = time.time()
@@ -1464,8 +1477,15 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         ip = self.client_address[0]
         retry_after = self.admin_state.login_retry_after(ip)
         if retry_after:
-            self._send_json(429, {"ok": False, "error": "muitas tentativas",
-                                  "detail": f"tente em {retry_after}s"})
+            # Pagina HTML, nao JSON: quem chega aqui e' um navegador enviando
+            # um formulario. Um `{"ok": false, ...}` cru na tela parece falha do
+            # programa, e a pessoa continua tentando -- o que renova o bloqueio
+            # e transforma 60 s numa espera sem fim. O texto diz que a senha
+            # pode estar certa e que e' so' esperar.
+            logger.warning("login bloqueado para %s (%ds restantes)", ip, retry_after)
+            self._send_html(429, html_login(notice=(
+                f"Muitas tentativas seguidas. Aguarde {retry_after} segundos e "
+                "tente de novo -- a senha pode estar correta.")))
             return
 
         raw = self._read_body()
@@ -1479,7 +1499,22 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if role is None:
             self.admin_state.note_login_failure(ip)
             logger.warning("login falhou para %r de %s", username, ip)
-            self._send_html(401, html_login("usuario ou senha nao conferem"))
+            left = self.admin_state.login_attempts_left(ip)
+            if left == 0:
+                # Esta foi a 5a: a proxima ja' e' recusada sem nem conferir a
+                # senha. Dizer o tempo evita a tentativa que renova o bloqueio.
+                wait = self.admin_state.login_retry_after(ip)
+                notice = (f"Tentativas esgotadas. O painel recusa novos logins "
+                          f"por {wait} segundos, mesmo com a senha certa.")
+            elif left == 1:
+                notice = ("Resta 1 tentativa antes de um bloqueio temporario "
+                          "de 60 segundos. Confira a senha antes de tentar.")
+            else:
+                notice = (f"Restam {left} tentativas antes de um bloqueio "
+                          "temporario. Confira a senha antes de tentar de novo.")
+
+            self._send_html(401, html_login(
+                "usuario ou senha nao conferem", notice=notice))
             return
 
         self.admin_state.clear_login_failures(ip)
