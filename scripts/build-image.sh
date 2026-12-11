@@ -494,6 +494,43 @@ preflight() {
 # utilitarios de imagem
 # ---------------------------------------------------------------------------
 
+# Devolve um arquivo de saida ao usuario que chamou o build.
+#
+# Tudo que sai do build e' escrito com `as_root` (o $outdir pode ter sido
+# criado por root). Sem isto, `credentials.txt` fica root:root 0600 e o
+# operador -- que e' justamente quem precisa ler a senha -- recebe
+# "Permission denied". Nao adianta gerar a senha e trancar o arquivo.
+own_output() {
+    local path="$1" parent owner_uid owner_gid
+
+    if [ -n "${SUDO_UID:-}" ]; then
+        as_root chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$path" 2>/dev/null || true
+        return 0
+    fi
+
+    # Sem sudo (CI, container rodando como root) nao existe SUDO_UID para
+    # consultar. Acontece que o container normalmente monta o HOME do operador:
+    # $outdir e' root-owned porque o proprio build o criou, mas o diretorio que
+    # o CONTEM pertence a quem mandou construir. E' esse dono que precisa abrir
+    # o credentials.txt.
+    [ "$(id -u)" -eq 0 ] || return 0
+    parent=$(dirname "$path")
+    # Sobe ate' achar um diretorio que nao seja do root: $outdir e' criado pelo
+    # build, entao o dono do operador esta' alguns niveis acima.
+    local depth=0
+    while [ "$depth" -lt 5 ]; do
+        owner_uid=$(stat -c %u "$parent" 2>/dev/null) || return 0
+        [ "$owner_uid" -eq 0 ] || break
+        parent=$(dirname "$parent")
+        [ "$parent" = "/" ] && return 0
+        depth=$((depth + 1))
+    done
+    owner_uid=$(stat -c %u "$parent" 2>/dev/null) || return 0
+    owner_gid=$(stat -c %g "$parent" 2>/dev/null) || return 0
+    [ "$owner_uid" -ne 0 ] || return 0
+    as_root chown "$owner_uid:$owner_gid" "$path" 2>/dev/null || true
+}
+
 random_password() {
     # 16 chars de [A-Za-z0-9]: base64 sem os caracteres que quebram shell.
     #
@@ -622,6 +659,7 @@ Ver se o Hub subiu:
 EOF
     as_root cp "$credtmp" "$file"
     as_root chmod 0600 "$file"
+    own_output "$file"
     rm -f "$credtmp"
     log "credenciais em $file"
 }
@@ -945,12 +983,18 @@ ISSUE
 write_sha256() {
     local outdir="$1" target="$2"
     [ "$DRY_RUN" -eq 1 ] && return 0
-    local name tmpsum
+    local name tmpsum sumfile
     name=$(basename "$target")
     tmpsum=$(mktemp)
     ( cd "$outdir" && sha256sum "$name" ) > "$tmpsum" 2>/dev/null \
         || { rm -f "$tmpsum"; warn "nao consegui calcular o sha256 de $name"; return 0; }
-    as_root cp "$tmpsum" "$outdir/$name.sha256"
+    sumfile="$outdir/$name.sha256"
+    as_root cp "$tmpsum" "$sumfile"
+    # `cp` herda o modo do mktemp (0600), e o .sha256 fica ilegivel para quem
+    # baixou a imagem -- o `sha256sum -c` falha com "Permission denied" em vez
+    # de conferir. O checksum nao e' segredo: 0644.
+    as_root chmod 0644 "$sumfile" 2>/dev/null || true
+    own_output "$sumfile"
     rm -f "$tmpsum"
 }
 
@@ -1253,7 +1297,8 @@ EOF
     [ -f "$OUTPUT" ] || die "grub-mkrescue nao produziu $OUTPUT"
     log "imagem: $(du -h "$OUTPUT" | cut -f1)"
 
-        write_sha256 "$outdir" "$OUTPUT"
+    own_output "$OUTPUT"
+    write_sha256 "$outdir" "$OUTPUT"
     write_credentials "$outdir" "$password"
     report_success
 }
@@ -1431,6 +1476,7 @@ build_alpine() {
     fi
 
     if [ "$DRY_RUN" -eq 0 ]; then
+        own_output "$OUTPUT"
         write_credentials "$outdir" "$password"
         log "imagem: $(du -h "$OUTPUT" | cut -f1)"
         write_sha256 "$outdir" "$OUTPUT"
