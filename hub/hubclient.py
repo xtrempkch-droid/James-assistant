@@ -34,10 +34,13 @@ class HubError(RuntimeError):
     """
 
     def __init__(self, message: str, *, status: int = 0,
-                 detail: str = "") -> None:
+                 detail: str = "", retry_after_s: int | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.detail = detail or message
+        # Tempo sugerido pelo Hub quando ele recusa por ocupacao. A interface
+        # mostra esse numero em vez de inventar um.
+        self.retry_after_s = retry_after_s
 
 
 def _request(url: str, *, api_key: str, payload: dict | None,
@@ -63,7 +66,8 @@ def _request(url: str, *, api_key: str, payload: dict | None,
             pass
         detail = _extract_detail(raw) or f"HTTP {exc.code}"
         raise HubError(f"o Hub respondeu {exc.code}", status=exc.code,
-                       detail=detail) from None
+                       detail=detail,
+                       retry_after_s=_extract_retry_after(raw)) from None
     except urllib.error.URLError as exc:
         raise HubError(f"nao consegui falar com o Hub em {url} ({exc.reason})",
                        status=0) from None
@@ -90,8 +94,23 @@ def _extract_detail(body: bytes) -> str:
     return detail if isinstance(detail, str) else ""
 
 
+def _extract_retry_after(body: bytes) -> int | None:
+    """``retry_after_s`` que o Hub mandou no corpo do erro, se houver."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("retry_after_s")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return max(int(value), 1)
+
+
 def ask(base_url: str, api_key: str, *, message: str,
-        new_window: bool = False, timeout: float = DEFAULT_TIMEOUT_S) -> dict:
+        new_window: bool = False, priority: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT_S) -> dict:
     """Pede uma resposta ao assistente.
 
     O **aparelho vem da chave**, nao do corpo: o Hub resolve ``device_id`` a
@@ -107,6 +126,10 @@ def ask(base_url: str, api_key: str, *, message: str,
         "response_mode": "text",
         "new_window": bool(new_window),
     }
+    # ``priority`` so' REBAIXA (ver hub.routing.clamp_priority). O chat manda
+    # "low" para ceder lugar a voz; omitido, vale a prioridade do aparelho.
+    if priority:
+        payload["priority"] = priority
     return _request(f"{base_url.rstrip('/')}/v1/ask", api_key=api_key,
                     payload=payload, timeout=timeout)
 

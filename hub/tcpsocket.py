@@ -104,6 +104,16 @@ def handle_request(state: HubState, payload: dict) -> dict:
             return {"status": 400, "body": {"ok": False, "error": "requisicao invalida",
                                             "detail": str(exc)}}
         except RuntimeError as exc:
+            # _Busy/_QueueFull sao 429 no HTTP: o socket tem que dizer a mesma
+            # coisa, senao o mesmo pedido muda de significado conforme o
+            # transporte.
+            retry = getattr(exc, "retry_after_s", None)
+            if retry is not None:
+                detail = getattr(exc, "detail", None) or str(exc)
+                return {"status": 429, "body": {"ok": False,
+                                                "error": "assistente ocupado",
+                                                "detail": detail,
+                                                "retry_after_s": int(retry)}}
             return {"status": 503, "body": {"ok": False, "error": "servico indisponivel",
                                             "detail": str(exc)}}
         except Exception as exc:  # noqa: BLE001 - o cliente precisa de resposta

@@ -1878,6 +1878,42 @@ class ChatPageTests(FixtureCase):
         with self.assertRaises(ValueError):
             self.state.chat_reply("quarto", "oi")
 
+    def test_reply_asks_for_low_priority(self) -> None:
+        """O chat nunca pode competir com a voz do comodo."""
+        from hub import hubclient
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "chave_sala"}])
+        captured: dict = {}
+
+        def fake_ask(base_url, api_key, **kwargs):
+            captured.update(kwargs)
+            return {"ok": True, "response_text": "oi"}
+
+        original = hubclient.ask
+        hubclient.ask = fake_ask
+        try:
+            self.state.chat_reply("sala", "bom dia")
+        finally:
+            hubclient.ask = original
+        self.assertEqual(captured.get("priority"), "low")
+
+    def test_busy_error_keeps_the_retry_hint(self) -> None:
+        """429 do Hub carrega o tempo de espera; a pagina mostra esse numero."""
+        from hub import hubclient
+        error = hubclient.HubError("ocupado", status=429,
+                                   detail="atendendo um pedido de voz",
+                                   retry_after_s=15)
+        self.assertEqual(error.retry_after_s, 15)
+        self.assertEqual(error.status, 429)
+
+    def test_retry_hint_is_read_from_the_hub_body(self) -> None:
+        from hub.hubclient import _extract_retry_after
+        body = b'{"ok":false,"error":"assistente ocupado","retry_after_s":15}'
+        self.assertEqual(_extract_retry_after(body), 15)
+        self.assertIsNone(_extract_retry_after(b'{"ok":false}'))
+        self.assertIsNone(_extract_retry_after(b"nao e json"))
+
     def test_reply_uses_the_device_key_and_forwards_new_window(self) -> None:
         """A chamada ao Hub tem que levar a chave daquele aparelho."""
         from hub import hubclient
@@ -1978,51 +2014,198 @@ class ChatPageTests(FixtureCase):
         with self.assertRaises(ValueError):
             self.state.chat_resume("quarto", "w_velha")
 
-    def test_chat_page_lists_conversations_in_the_sidebar(self) -> None:
+    def test_page_follows_the_single_column_layout(self) -> None:
+        """Cabecalho, saudacao, campo de mensagem. Sem barra lateral."""
         from hub.chat_ui import html_chat
         page = html_chat({
             "username": "admin", "role": ROLE_ADMIN, "csrf": "tok",
             "devices": [{"device_id": "sala", "display_name": "Sala",
                          "enabled": True}],
             "selected_device": "sala",
-            "conversations": [
-                {"window_id": "w_1", "title": "Meu gato", "turns": 2,
-                 "last_ts": "2026-12-11T10:00:00Z"},
-                {"window_id": "w_2", "title": "Cafe", "turns": 1,
-                 "last_ts": "2026-12-10T09:00:00Z"},
-            ],
         })
-        self.assertIn('data-window="w_1"', page)
-        self.assertIn("Meu gato", page)
-        self.assertIn("2 turnos", page)
-        # Singular/plural: "1 turno" e' o que o operador le.
-        self.assertIn("1 turno<", page)
-        self.assertIn("+ Conversa nova", page)
+        self.assertIn("<h1>Conversa interativa</h1>", page)
+        self.assertIn("Como posso lhe ajudar?", page)
+        self.assertIn('id="composer"', page)
+        # O que saiu de proposito: a barra lateral de conversas.
+        self.assertNotIn('id="conv-list"', page)
+        self.assertNotIn('class="conv"', page)
+        self.assertNotIn("side-toggle", page)
 
-    def test_chat_page_without_history_shows_an_empty_hint(self) -> None:
+    def test_login_link_points_to_the_panel(self) -> None:
+        """Pedido explicito: link de login na pagina, apontando para o painel."""
         from hub.chat_ui import html_chat
-        page = html_chat({
-            "username": "morador", "role": ROLE_USER, "csrf": "tok",
-            "devices": [{"device_id": "sala", "display_name": "Sala",
-                         "enabled": True}],
-            "selected_device": "sala", "conversations": [],
-        })
-        self.assertIn("Nenhuma conversa ainda", page)
+        page = html_chat({"username": "admin", "role": ROLE_ADMIN, "csrf": "t",
+                          "devices": [{"device_id": "sala", "enabled": True}],
+                          "selected_device": "sala"})
+        self.assertIn('<a href="/admin/login" id="login-link">login</a>', page)
 
-    def test_chat_page_is_rendered_with_csrf_and_panel_link(self) -> None:
+    def test_page_explains_the_low_priority(self) -> None:
+        """O usuario tem que saber por que, as vezes, a resposta demora."""
+        from hub.chat_ui import html_chat
+        page = html_chat({"username": "admin", "role": ROLE_ADMIN, "csrf": "t",
+                          "devices": [{"device_id": "sala", "enabled": True}],
+                          "selected_device": "sala"})
+        self.assertIn("prioridade baixa", page)
+
+    def test_page_without_device_disables_the_composer(self) -> None:
+        from hub.chat_ui import html_chat
+        page = html_chat({"username": "admin", "role": ROLE_ADMIN, "csrf": "t",
+                          "devices": [], "selected_device": ""})
+        self.assertIn("Nenhum aparelho habilitado", page)
+        self.assertIn('id="send" disabled', page)
+
+    def test_chat_page_is_rendered_with_csrf(self) -> None:
         from hub.chat_ui import html_chat
         page = html_chat({
             "username": "admin", "role": ROLE_ADMIN, "csrf": "token123",
-            "devices": [{"device_id": "sala", "display_name": "Sala & Cia",
-                         "enabled": True}],
+            "devices": [{"device_id": "sala", "enabled": True}],
             "selected_device": "sala",
         })
         self.assertIn('name="csrf-token" content="token123"', page)
-        # Link de volta para o painel, que e' o pedido explicito da pagina.
-        self.assertIn('href="/admin/"', page)
-        # Nome de aparelho com & tem que sair escapado, nao cru.
-        self.assertIn("Sala &amp; Cia", page)
-        self.assertNotIn("Sala & Cia", page)
+
+
+class PriorityTests(unittest.TestCase):
+    """Texto cede para a voz. E' a regra do chat como "plano gratuito".
+
+    Antes desta mudanca a prioridade so' existia na contabilidade da fila: o
+    `/v1/ask` empurrava e retirava o pedido na hora, entao um chat por texto
+    segurava o modelo tanto quanto uma pergunta falada no comodo.
+    """
+
+    def test_client_can_only_lower_the_priority(self) -> None:
+        from hub.routing import clamp_priority
+        # rebaixar: vale o pedido do cliente
+        self.assertEqual(clamp_priority("high", "low"), "low")
+        self.assertEqual(clamp_priority("normal", "low"), "low")
+        # promover: nunca
+        self.assertEqual(clamp_priority("normal", "high"), "normal")
+        self.assertEqual(clamp_priority("low", "high"), "low")
+        # sem pedido: vale o aparelho
+        self.assertEqual(clamp_priority("high", None), "high")
+
+    def test_unknown_values_do_not_raise(self) -> None:
+        """`priority` e' dica de escalonamento, nao dado critico."""
+        from hub.routing import clamp_priority
+        self.assertEqual(clamp_priority("xxx", "low"), "low")
+        self.assertEqual(clamp_priority("normal", "urgente"), "normal")
+
+    def test_low_request_is_refused_while_a_higher_one_runs(self) -> None:
+        """A garantia central: a voz nunca espera o chat."""
+        from hub.api import HubState
+        state = HubState.__new__(HubState)   # sem carregar config no disco
+        import threading
+        state._inflight = {}
+        state._inflight_lock = threading.Lock()
+
+        self.assertTrue(state.begin_request("m", "normal"))
+        # O chat chega depois e cede a vez.
+        self.assertFalse(state.begin_request("m", "low"))
+        state.end_request("m", "normal")
+        # Liberado, o chat entra.
+        self.assertTrue(state.begin_request("m", "low"))
+
+    def test_a_high_request_never_waits_for_the_chat(self) -> None:
+        from hub.api import HubState
+        import threading
+        state = HubState.__new__(HubState)
+        state._inflight = {}
+        state._inflight_lock = threading.Lock()
+        self.assertTrue(state.begin_request("m", "low"))
+        # A voz entra mesmo com o chat em curso.
+        self.assertTrue(state.begin_request("m", "high"))
+
+    def test_two_low_requests_do_not_block_each_other(self) -> None:
+        from hub.api import HubState
+        import threading
+        state = HubState.__new__(HubState)
+        state._inflight = {}
+        state._inflight_lock = threading.Lock()
+        self.assertTrue(state.begin_request("m", "low"))
+        self.assertTrue(state.begin_request("m", "low"))
+
+    def test_requests_are_tracked_per_model(self) -> None:
+        from hub.api import HubState
+        import threading
+        state = HubState.__new__(HubState)
+        state._inflight = {}
+        state._inflight_lock = threading.Lock()
+        state.begin_request("modelo-a", "normal")
+        # Outro modelo nao e' afetado: a espera e' do modelo, nao do Hub.
+        self.assertTrue(state.begin_request("modelo-b", "low"))
+        self.assertEqual(state.inflight()["modelo-a"], {"normal": 1})
+
+    def test_ask_body_accepts_a_valid_priority_and_rejects_garbage(self) -> None:
+        from hub.api import _validate_ask_body
+        self.assertEqual(_validate_ask_body({"input_text": "oi", "priority": "low"})["priority"],
+                         "low")
+        self.assertIsNone(_validate_ask_body({"input_text": "oi"})["priority"])
+        for bad in ("urgente", "LOW", 3, True):
+            with self.assertRaises(ValueError, msg=bad):
+                _validate_ask_body({"input_text": "oi", "priority": bad})
+
+    def test_low_priority_caps_the_response_length(self) -> None:
+        """Resposta curta = geracao curta = a voz espera menos."""
+        from hub import api
+        captured: dict = {}
+
+        def fake_post_json(port, path, payload, timeout):
+            captured.update(payload)
+            return b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        original = api._post_json
+        api._post_json = fake_post_json
+        try:
+            model = {"name": "m", "max_tokens": 2048, "port": 8080}
+            api._call_llm(model, [], max_tokens_cap=api.LOW_PRIORITY_MAX_TOKENS)
+            self.assertEqual(captured["max_tokens"], api.LOW_PRIORITY_MAX_TOKENS)
+            # Sem teto, vale o do modelo.
+            api._call_llm(model, [], max_tokens_cap=None)
+            self.assertEqual(captured["max_tokens"], 2048)
+        finally:
+            api._post_json = original
+
+    def test_tcp_socket_reports_busy_as_429(self) -> None:
+        """O mesmo pedido nao pode mudar de significado conforme o transporte."""
+        import inspect
+        from hub import tcpsocket
+        source = inspect.getsource(tcpsocket.handle_request)
+        self.assertIn('"status": 429', source)
+        self.assertIn("retry_after_s", source)
+
+
+class WindowPruneTests(unittest.TestCase):
+    """Janelas precisam ser liberadas, senao o Hub trava para sempre.
+
+    `finalize` nunca era chamado nesta versao: cada conversa encerrada ficava no
+    registro e, depois de `max_windows` (5), TODO pedido passava a receber 429 --
+    inclusive de um aparelho que nunca falou. O chat por texto agrava isso,
+    porque abre uma janela nova a cada conversa.
+    """
+
+    def test_capacity_frees_closed_windows_before_refusing(self) -> None:
+        from hub.window import WindowManager
+        manager = WindowManager(max_windows=2, window_ttl_s=60.0)
+        first = manager.get_or_create("sala", "__anon__", 4096)
+        manager.get_or_create("quarto", "__anon__", 4096)
+        manager.close(first.window_id, "goodbye")
+        # Antes: None para sempre. Agora libera a encerrada e aceita.
+        self.assertIsNotNone(manager.get_or_create("cozinha", "__anon__", 4096))
+        self.assertEqual(manager.count(), 2)
+
+    def test_idle_windows_are_freed(self) -> None:
+        from hub.window import WindowManager
+        manager = WindowManager(max_windows=1, window_ttl_s=0.0)
+        manager.get_or_create("sala", "__anon__", 4096)
+        self.assertIsNotNone(manager.get_or_create("quarto", "__anon__", 4096))
+        self.assertEqual(manager.count(), 1)
+
+    def test_live_windows_are_not_pruned(self) -> None:
+        """Nao pode descartar conversa em andamento para abrir espaco."""
+        from hub.window import WindowManager
+        manager = WindowManager(max_windows=1, window_ttl_s=600.0)
+        manager.get_or_create("sala", "__anon__", 4096)
+        self.assertIsNone(manager.get_or_create("quarto", "__anon__", 4096))
+        self.assertEqual(manager.count(), 1)
 
 
 class ComponentProbeTests(unittest.TestCase):

@@ -60,13 +60,17 @@ CSS: as rotas de administração respondem `403` para o morador. A aba *Voz e
 componentes* instala o Kokoro com um clique, a partir de um pacote local (nada é
 baixado — o sistema continua 100% offline).
 
-**Conversa por texto no navegador, no formato ChatGPT.** `/admin/chat`, no mesmo
-login do painel, funciona do celular ou de outro PC da casa: barra lateral com as
-conversas salvas, *Conversa nova*, e clicar numa conversa antiga **continua de
-onde parou** — o Hub reconstrói a janela a partir de `/memoria/raw`
-(`POST /v1/windows/resume`), então o modelo recebe o contexto de volta em vez de
-recomeçar. A chave de API **não vai para o navegador**: quem fala com o Hub é o
-servidor do painel, com a chave lida de `/config/devices.json`.
+**Conversa por texto no navegador, com prioridade baixa.** `/admin/chat`, no
+mesmo login do painel, em coluna única: abrir, perguntar, ler. A chave de API
+**não vai para o navegador** — quem fala com o Hub é o servidor do painel, com a
+chave lida de `/config/devices.json`.
+
+**Texto nunca passa na frente da voz.** O chat pede prioridade `low`, e o Hub
+recusa o pedido enquanto houver uma pergunta falada em andamento (a página diz
+quanto esperar) e limita a resposta a 256 tokens, para a geração terminar antes.
+É a mesma política de um "plano gratuito": se alguém está conversando com o
+assistente na sala, o texto espera. A prioridade **só desce** por pedido —
+nenhum aparelho pode se promover furando a fila dos outros.
 
 **Conversa por texto, com memória.** `james-chat` mantém a janela: o Hub
 devolve os turnos anteriores ao modelo, então "qual é o meu nome?" sabe a

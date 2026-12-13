@@ -903,9 +903,12 @@ class AdminState:
         ou o status que ele mesmo devolveu).
         """
         device = self.chat_device(device_id)
+        # Prioridade baixa de proposito: o chat por texto nunca pode competir
+        # com a voz do comodo. O Hub recusa o pedido enquanto houver um pedido
+        # de prioridade maior em curso, e limita os tokens da resposta.
         return hubclient.ask(self._hub_url, str(device.get("api_key") or ""),
                              message=message, new_window=new_window,
-                             timeout=self._chat_timeout)
+                             priority="low", timeout=self._chat_timeout)
 
     # -- componentes externos ----------------------------------------------
 
@@ -1686,6 +1689,15 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                 status = 503
             else:
                 status = exc.status if exc.status in (429, 503) else 502
+            if status == 429:
+                # O 429 aqui e' a prioridade funcionando: o Hub esta' ocupado
+                # com um pedido mais importante. Repassar o tempo sugerido
+                # permite a pagina dizer "tente em N s" com o numero certo.
+                self._send_json(429, {
+                    "ok": False, "error": "assistente ocupado",
+                    "detail": exc.detail,
+                    "retry_after_s": exc.retry_after_s or 15})
+                return
             logger.warning("conversa com %s falhou (%s): %s", device_id,
                            exc.status, exc.detail)
             self._send_json(status, {"ok": False, "error": "falha no Hub",

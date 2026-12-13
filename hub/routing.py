@@ -28,6 +28,26 @@ _clock = time.monotonic
 _PRIORITY_WEIGHTS: dict[str, int] = {"low": 0, "normal": 10, "high": 20}
 _AGING_FACTOR_S = 10
 
+#: Ordem de prioridade, do mais baixo para o mais alto.
+PRIORITY_RANK: dict[str, int] = {"low": 0, "normal": 1, "high": 2}
+DEFAULT_PRIORITY = "normal"
+
+
+def clamp_priority(configured: str, requested: str | None) -> str:
+    """Prioridade efetiva de um pedido: a pedida, mas nunca ACIMA da do aparelho.
+
+    Um cliente pode se rebaixar (o chat do navegador faz isso: quer ceder para a
+    voz) mas nao pode se promover -- senao qualquer aparelho com a chave na mao
+    furaria a fila dos outros quartos. Valor desconhecido e' ignorado, nunca
+    vira erro: `priority` e' dica de escalonamento, nao dado critico.
+    """
+    base = configured if configured in PRIORITY_RANK else DEFAULT_PRIORITY
+    if requested is None or requested not in PRIORITY_RANK:
+        return base
+    if PRIORITY_RANK[requested] < PRIORITY_RANK[base]:
+        return requested
+    return base
+
 _SCHEMA_PATH = Path(__file__).resolve().parents[1] / "doc" / "schemas" / "models.schema.json"
 
 

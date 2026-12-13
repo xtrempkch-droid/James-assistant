@@ -35,7 +35,8 @@ from hub.auth import AuthError, DeviceStore, authenticate
 from hub.budget import compute_for_model
 from hub.greetings import GreetingSelector
 from hub.memory import MemoryStore
-from hub.routing import ModelRegistry, Queue
+from hub.routing import (DEFAULT_PRIORITY, PRIORITY_RANK, ModelRegistry,
+                          Queue, clamp_priority)
 from hub.web import WebLookup, format_for_prompt
 from hub.window import WindowManager
 
@@ -44,13 +45,20 @@ logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_WINDOWS = 5
 WINDOW_TTL_S = 60.0
-DEFAULT_PRIORITY = "normal"
 DEFAULT_MAX_TOKENS = 512
 SYSTEM_PROMPT = "Voce e o assistente residencial. Responda em portugues."
 GIT_COMMIT = "dev"
 
 TIMEOUT_STT = 30
 TIMEOUT_LLM = 120
+# Teto de tokens de resposta para pedido ``low``. O chat do navegador e' o caso
+# de uso: respostas curtas significam geracao curta, e geracao curta significa
+# que um pedido de voz que chegue logo depois espera menos. E' o mesmo
+# compromisso do "chat gratuito": menos texto, menos espera para os outros.
+LOW_PRIORITY_MAX_TOKENS = 256
+# Quanto tempo o cliente deve esperar antes de tentar de novo quando o
+# assistente esta' ocupado com um pedido mais importante.
+BUSY_RETRY_AFTER_S = 15
 TIMEOUT_TTS = 10
 TIMEOUT_HEALTH = 2
 
@@ -64,6 +72,22 @@ class _QueueFull(RuntimeError):
     def __init__(self, retry_after_s: int = 30) -> None:
         super().__init__("fila cheia")
         self.retry_after_s = int(retry_after_s)
+
+
+class _Busy(RuntimeError):
+    """Pedido de prioridade baixa recusado: um pedido mais importante ocupa o modelo.
+
+    Vira 429 com ``Retry-After`` e uma mensagem que o cliente pode mostrar tal
+    como esta'. Nao e' erro do pedido -- e' a politica de prioridade
+    funcionando, e por isso o texto tem que dizer isso.
+    """
+
+    def __init__(self, retry_after_s: int = BUSY_RETRY_AFTER_S,
+                 detail: str | None = None) -> None:
+        super().__init__("assistente ocupado")
+        self.retry_after_s = int(retry_after_s)
+        self.detail = detail or ("o assistente esta' atendendo um pedido "
+                                 "mais importante; tente de novo em instantes")
 
 
 class _TooManyWindows(RuntimeError):
@@ -152,6 +176,12 @@ class HubState:
                 self.queues[str(model["name"])] = Queue(
                     int(model["max_queue"]), int(model.get("queue_ttl_s", 30)))
         self._lock = threading.Lock()
+        # Quantos pedidos cada modelo esta' atendendo agora, por prioridade.
+        # E' o que permite o chat por texto ceder para a voz: sem saber o que
+        # esta' EM CURSO, a fila so' contabiliza -- e o chat seguraria o modelo
+        # por dezenas de segundos enquanto alguem fala na sala.
+        self._inflight: dict[str, dict[str, int]] = {}
+        self._inflight_lock = threading.Lock()
         self._started_at = _utcnow()
         self._budgets: dict[str, int] = {}
         self.memory.init()
@@ -178,6 +208,45 @@ class HubState:
     def uptime_s(self) -> int:
         """Segundos desde a construcao do estado."""
         return int((_utcnow() - self._started_at).total_seconds())
+
+    def begin_request(self, model_name: str, priority: str) -> bool:
+        """Reserva a vez do modelo; ``False`` se um pedido mais importante ocupa.
+
+        Pedido ``low`` (chat por texto) e' recusado enquanto houver qualquer
+        pedido de prioridade maior em curso. Pedido de prioridade maior nunca e'
+        recusado por causa de um ``low`` -- e' a garantia de que o chat nao
+        atrapalha a voz, e o motivo de existir a reserva.
+        """
+        with self._inflight_lock:
+            counts = self._inflight.setdefault(str(model_name), {})
+            if priority == "low":
+                busy = sum(count for other, count in counts.items() if other != "low")
+                if busy:
+                    logger.info(
+                        "pedido low recusado: %d pedido(s) de maior prioridade "
+                        "em curso em %s", busy, model_name)
+                    return False
+            counts[priority] = counts.get(priority, 0) + 1
+            return True
+
+    def end_request(self, model_name: str, priority: str) -> None:
+        """Libera a reserva feita por :meth:`begin_request`."""
+        with self._inflight_lock:
+            counts = self._inflight.get(str(model_name))
+            if not counts:
+                return
+            remaining = counts.get(priority, 0) - 1
+            if remaining > 0:
+                counts[priority] = remaining
+            else:
+                counts.pop(priority, None)
+            if not counts:
+                self._inflight.pop(str(model_name), None)
+
+    def inflight(self) -> dict[str, dict[str, int]]:
+        """Copia de quem esta' usando cada modelo agora (para health/testes)."""
+        with self._inflight_lock:
+            return {name: dict(counts) for name, counts in self._inflight.items()}
 
     def budget_tokens(self, model: dict) -> int:
         """Tokens de contexto do modelo, calculados uma vez por processo.
@@ -259,13 +328,23 @@ def _call_stt(model: dict, audio_b64: str, timeout: int = TIMEOUT_STT) -> str:
     return str(text)
 
 
-def _call_llm(model: dict, messages: list, timeout: int = TIMEOUT_LLM) -> str:
-    """Consulta o ``llama-server`` no formato OpenAI e devolve a resposta."""
+def _call_llm(model: dict, messages: list, timeout: int = TIMEOUT_LLM,
+              max_tokens_cap: int | None = None) -> str:
+    """Consulta o ``llama-server`` no formato OpenAI e devolve a resposta.
+
+    ``max_tokens_cap`` reduz o teto de tokens da resposta. Usado para pedidos de
+    prioridade baixa: gerar menos tokens e' o que faz a geracao terminar mais
+    cedo, e e' assim que o chat por texto deixa de segurar a voz por dezenas de
+    segundos.
+    """
     started = time.monotonic()
+    limit = int(model.get("max_tokens") or DEFAULT_MAX_TOKENS)
+    if max_tokens_cap is not None and max_tokens_cap > 0:
+        limit = min(limit, int(max_tokens_cap))
     payload = {
         "model": str(model.get("name", "assistente")),
         "messages": messages,
-        "max_tokens": int(model.get("max_tokens") or DEFAULT_MAX_TOKENS),
+        "max_tokens": max(limit, 1),
         "temperature": 0.7,
     }
     raw = _post_json(_port_of(model), "/v1/chat/completions", payload, timeout)
@@ -352,10 +431,17 @@ def _validate_ask_body(body: dict) -> dict:
     if not isinstance(new_window, bool):
         raise ValueError("new_window deve ser booleano")
 
+    # Dica de escalonamento. So' REBAIXA (ver clamp_priority): o cliente pode
+    # dizer "pode me deixar por ultimo", nunca "passe na frente dos outros".
+    priority = body.get("priority")
+    if priority is not None:
+        if not isinstance(priority, str) or priority not in PRIORITY_RANK:
+            raise ValueError("priority deve ser 'low', 'normal' ou 'high'")
+
     return {"input_mode": mode, "model": model, "input_text": text,
             "input_audio_b64": audio, "include_memory": include_memory,
             "response_mode": response_mode, "window_ttl_s": float(ttl),
-            "new_window": new_window}
+            "new_window": new_window, "priority": priority}
 
 
 def _resolve_llm(registry: ModelRegistry, name: str) -> dict:
@@ -550,42 +636,61 @@ def _synthesize(state: HubState, response_text: str) -> str | None:
 def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
     """Logica de ``/v1/ask`` sem HTTP: valida, chama STT/LLM/TTS e grava.
 
-    ``ValueError`` vira 400, ``_QueueFull``/``_TooManyWindows`` viram 429,
-    ``_Conflict`` vira 409 e qualquer ``RuntimeError`` vira 503.
+    ``ValueError`` vira 400, ``_QueueFull``/``_TooManyWindows``/``_Busy`` viram
+    429, ``_Conflict`` vira 409 e qualquer ``RuntimeError`` vira 503.
     """
     started = time.monotonic()
     fields = _validate_ask_body(body)
 
     model = _resolve_llm(state.registry, fields["model"])
 
-    input_text = fields["input_text"]
-    if fields["input_mode"] == "audio":
-        stt_model = _first_with_role(state.registry, "stt")
-        if stt_model is None:
-            raise ValueError("input_mode=audio requer modelo STT")
-        input_text = _call_stt(stt_model, fields["input_audio_b64"])
-        if not input_text.strip():
-            raise RuntimeError("STT nao produziu texto")
+    # Prioridade efetiva: a do aparelho, rebaixada se o cliente pediu (o chat do
+    # navegador pede ``low``). Nunca promovida -- ver clamp_priority.
+    priority = clamp_priority(str(device.get("priority", DEFAULT_PRIORITY)),
+                              fields["priority"])
+    model_name = str(model.get("name") or "")
 
-    if fields["new_window"]:
-        _close_device_window(state, device, "goodbye")
+    # A reserva vale do inicio do trabalho ate' a resposta do modelo, e inclui o
+    # STT: um pedido de voz que chegue enquanto o chat espera o modelo tambem
+    # precisa encontrar o caminho livre.
+    if not state.begin_request(model_name, priority):
+        raise _Busy(BUSY_RETRY_AFTER_S,
+                    detail=("o assistente esta' atendendo um pedido de voz agora. "
+                            f"Tente de novo em {BUSY_RETRY_AFTER_S} segundos."))
 
-    window = _acquire_window(state, device, model, fields["window_ttl_s"])
+    try:
+        input_text = fields["input_text"]
+        if fields["input_mode"] == "audio":
+            stt_model = _first_with_role(state.registry, "stt")
+            if stt_model is None:
+                raise ValueError("input_mode=audio requer modelo STT")
+            input_text = _call_stt(stt_model, fields["input_audio_b64"])
+            if not input_text.strip():
+                raise RuntimeError("STT nao produziu texto")
 
-    request_id = uuid.uuid4().hex
-    _enqueue(state, model, device, {
-        "request_id": request_id,
-        "device_id": device.get("device_id"),
-        "window_id": window.window_id,
-        "priority": device.get("priority", DEFAULT_PRIORITY),
-    })
+        if fields["new_window"]:
+            _close_device_window(state, device, "goodbye")
 
-    web_context = _external_context(state, input_text)
+        window = _acquire_window(state, device, model, fields["window_ttl_s"])
 
-    messages = _build_messages(state, device, input_text,
-                               fields["include_memory"], window, model,
-                               web_context)
-    response_text = _call_llm(model, messages)
+        request_id = uuid.uuid4().hex
+        _enqueue(state, model, device, {
+            "request_id": request_id,
+            "device_id": device.get("device_id"),
+            "window_id": window.window_id,
+            "priority": priority,
+        })
+
+        web_context = _external_context(state, input_text)
+
+        messages = _build_messages(state, device, input_text,
+                                   fields["include_memory"], window, model,
+                                   web_context)
+        response_text = _call_llm(
+            model, messages,
+            max_tokens_cap=(LOW_PRIORITY_MAX_TOKENS if priority == "low" else None))
+    finally:
+        state.end_request(model_name, priority)
 
     turn_num = len(window.turns) + 1
     state.memory.append_raw_turn(str(device["device_id"]), {
@@ -692,11 +797,17 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         """Envia o JSON de erro uniforme."""
         self._send_json(code, {"ok": False, "error": error, "detail": detail})
 
-    def _send_429(self, retry_after_s: int) -> None:
-        """Envia 429 com ``Retry-After``."""
+    def _send_429(self, retry_after_s: int, detail: str | None = None,
+                  error: str = "fila cheia") -> None:
+        """Envia 429 com ``Retry-After``.
+
+        ``detail`` permite distinguir "fila cheia" de "ocupado com pedido mais
+        importante": o cliente mostra o texto ao usuario e as duas situacoes
+        pedem acoes diferentes.
+        """
         retry = max(int(retry_after_s), 1)
-        body = json.dumps({"ok": False, "error": "fila cheia",
-                           "detail": "estou com muitos pedidos agora",
+        body = json.dumps({"ok": False, "error": error,
+                           "detail": detail or "estou com muitos pedidos agora",
                            "retry_after_s": retry}, ensure_ascii=False).encode("utf-8")
         self.send_response(429)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -919,6 +1030,12 @@ class HubRequestHandler(http.server.BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_error(400, "requisicao invalida", str(exc))
             return 400, label
+        except _Busy as exc:
+            # Prioridade baixa cedendo lugar: o corpo diz isso em palavras, para
+            # a interface poder explicar em vez de mostrar "fila cheia".
+            self._send_429(exc.retry_after_s, detail=exc.detail,
+                           error="assistente ocupado")
+            return 429, label
         except (_QueueFull, _TooManyWindows) as exc:
             self._send_429(exc.retry_after_s)
             return 429, label

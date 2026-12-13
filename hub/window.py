@@ -235,6 +235,15 @@ class WindowManager:
                     return current
                 self._by_device_user.pop(key, None)
 
+            # Antes de recusar, tenta liberar espaco. Sem isto as janelas
+            # encerradas ficam no registro para sempre (nada chama `finalize`
+            # nesta versao) e, depois de `max_windows` conversas, TODO pedido
+            # passa a receber 429 -- inclusive de aparelho que nunca falou.
+            if len(self._windows) >= self._max_windows:
+                freed = self._prune_locked()
+                if freed:
+                    logger.info("limite de %d janelas: %d liberada(s) antes de "
+                                "recusar device=%s", self._max_windows, freed, device_id)
             if len(self._windows) >= self._max_windows:
                 logger.info(
                     "limite de %d janelas atingido; recusando device=%s",
@@ -257,6 +266,51 @@ class WindowManager:
                 context_budget_tokens,
             )
             return window
+
+    def _prune_locked(self) -> int:
+        """Remove janelas terminadas e encerra as ociosas. Exige o lock tomado.
+
+        Devolve quantas sairam do registro. Uma janela encerrada nao tem
+        trabalho pendente nesta versao -- o raw em ``/memoria`` ja' guarda os
+        turnos, e nada consome ``to_summary_dict`` -- entao descarta-la nao
+        perde dado.
+        """
+        now = _utcnow()
+        removed = 0
+        for window_id, window in list(self._windows.items()):
+            finished = window.state in (WindowState.ENCERRANDO, WindowState.FECHADA)
+            idle = False
+            if not finished and window.state == WindowState.ABERTA \
+                    and window.last_activity_ts is not None:
+                silence = (now - window.last_activity_ts).total_seconds()
+                idle = window.should_close(silence)
+
+            if finished:
+                if window.state == WindowState.ENCERRANDO:
+                    window.transition_to(WindowState.SUMARIZANDO)
+                    window.transition_to(WindowState.FECHADA)
+            elif idle:
+                window._end_reason = window._end_reason or "silence"
+                window.ended_ts = now
+                window.transition_to(WindowState.ENCERRANDO)
+                window.transition_to(WindowState.SUMARIZANDO)
+                window.transition_to(WindowState.FECHADA)
+                logger.debug("janela %s encerrada por ociosidade (%.0f s)",
+                             window_id, window.window_ttl_s)
+            else:
+                continue
+
+            self._windows.pop(window_id, None)
+            key = (window.device_id, window.user_id)
+            if self._by_device_user.get(key) == window_id:
+                self._by_device_user.pop(key, None)
+            removed += 1
+        return removed
+
+    def prune(self) -> int:
+        """Versao publica de :meth:`_prune_locked` (para manutencao e testes)."""
+        with self._lock:
+            return self._prune_locked()
 
     def get(self, window_id: str) -> Window | None:
         """Retorna a janela de id ``window_id`` ou ``None``."""

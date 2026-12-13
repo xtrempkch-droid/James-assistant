@@ -240,52 +240,57 @@ http://192.168.0.3:8090/admin/chat
 ```
 
 ```
-┌──────────────┬──────────────────────────────────────────────┐
-│ James        │ Conversa nova                    turno 3     │
-│ + Conversa   ├──────────────────────────────────────────────┤
-│              │                    ┌───────────────────────┐ │
-│ Aparelho     │                    │ como se chama meu gato?│ │
-│ [Sala    ▾]  │                    └───────────────────────┘ │
-│              │ ┌──────────────────────────────────────────┐ │
-│ RECENTES     │ │ Seu gato se chama Mimi.                  │ │
-│ Meu gato ·2  │ └──────────────────────────────────────────┘ │
-│ Café ·1      │                                              │
-│              │ [ Mande uma mensagem…              ] [Enviar]│
-└──────────────┴──────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────┐
+│ Conversa interativa                                 login  │
+├────────────────────────────────────────────────────────────┤
+│             ┌───────────────────────┐                      │
+│             │Como posso lhe ajudar? │                      │
+│             └───────────────────────┘                      │
+│      ┌──────────────────────────────────────────┐          │
+│      │                                          │          │
+│      └──────────────────────────────────────────┘          │
+│                                                            │
+│               [ Mande uma mensagem…              ] [Enviar]│
+└────────────────────────────────────────────────────────────┘
 ```
 
-O login é **o mesmo do painel**. Quem não tem sessão é levado ao formulário e
-volta direto para a conversa depois de entrar.
+Uma coluna, sem menu: abrir, perguntar, ler. O login é o mesmo do painel
+(`admin` ou `morador` — **não** `hub`). Quem não tem sessão é levado ao
+formulário e volta direto para a conversa.
 
 | Controle | O que faz |
 |---|---|
-| **+ Conversa nova** | começa do zero; a anterior continua na lista |
-| **Recentes** | todas as conversas salvas, da mais nova para a mais antiga |
-| **Aparelho** | cada aparelho de `devices.json` tem as **próprias** conversas |
 | **Enter** / **Shift+Enter** | envia / quebra linha |
+| **login** (canto superior) | vai para o login do painel (ou para o painel, se já logado) |
 
-**Clicar numa conversa antiga mostra o histórico e continua de onde parou.**
-Não é só visual: o painel pede ao Hub que reconstrua aquela janela a partir de
-`/memoria/raw` (`POST /v1/windows/resume`), então o modelo recebe de volta o
-contexto daquela conversa — não é uma conversa nova disfarçada.
+Recarregar a página mantém a conversa: a tela reabre a última conversa do
+aparelho e, ao mandar a próxima mensagem, o Hub reconstrói aquela janela a
+partir de `/memoria/raw` — o modelo continua de onde parou.
+
+> ### Texto tem prioridade baixa, de propósito
+>
+> A voz do cômodo vem primeiro. O chat pede ao Hub prioridade `low`, e o Hub:
+>
+> 1. **recusa** o pedido de texto enquanto houver um pedido de voz em
+>    andamento — a página mostra *"o assistente está atendendo um pedido de voz
+>    agora. Tente de novo em 15 segundos"*;
+> 2. **limita a resposta** a 256 tokens, para a geração terminar rápido e não
+>    segurar quem está falando.
+>
+> Nenhum pedido de voz espera pelo chat. É o mesmo compromisso de um "chat
+> gratuito": menos texto, menos pressa, e nunca na frente de quem paga.
 
 > **A chave de API não vai para o navegador.** Quem fala com o Hub é o próprio
 > painel, no servidor, com a chave do aparelho que está em `/config/devices.json`.
-> A página recebe só o texto da resposta. É por isso que ela fica no painel (porta
-> `8090`) e não no Hub (`8080`): abrir o código-fonte da página não entrega chave
-> nenhuma, e quem entra precisa da senha do painel.
-
-> **O histórico é o mesmo que o assistente gravou.** A lista sai de
-> `/memoria/raw`, a fonte da verdade da memória. Se a retenção apagar uma
-> conversa, ela some da lista — e aí é a verdade, não uma cópia desatualizada.
+> A página recebe só o texto da resposta.
 
 Se o assistente responder com erro, a mensagem diz qual dos casos é:
 
 | Na tela | O que significa |
 |---|---|
 | `O assistente ainda nao tem modelo carregado` | falta o `.gguf` (seção 5) |
-| `O Hub nao respondeu` | `james-hub` caiu: `sudo rc-service james-hub restart` |
-| `Esta conversa nao esta' mais no historico` | a retenção apagou; comece outra |
+| `O Hub nao respondeu` | o serviço do Hub caiu |
+| `atendendo um pedido de voz agora` | é a prioridade funcionando: aguarde e repita |
 | `Sessao expirada` | recarregue e entre de novo |
 
 ---
