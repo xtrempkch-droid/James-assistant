@@ -105,6 +105,37 @@ build_stamp() {
     printf '%s' "${BUILD_STAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 }
 
+# Commit do repositorio, sem depender do binario `git`.
+#
+# O build roda num container minimo (debootstrap + squashfs-tools + xorriso...)
+# que nao traz git, e `git rev-parse` silenciosamente devolvia vazio: o
+# /etc/james-build saia com "commit: desconhecido", que e' o campo mais util
+# na hora de comparar duas imagens. Ler .git/HEAD e o ref apontado resolve
+# sem instalar nada.
+#
+# $1: raiz do repositorio (default: o diretorio acima deste script). Explicito
+# porque o valor de BASH_SOURCE aponta para o harness quando a funcao e'
+# testada fora do lugar.
+repo_commit() {
+    local repo head ref
+    repo="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+    [ -r "$repo/.git/HEAD" ] || return 0
+    # Só remove CR/LF: o `tr -d ' \t'` comeria o espaco de "ref: refs/heads/x",
+    # a expansao ${head#ref: } entao nao casaria e a funcao devolveria vazio.
+    head=$(tr -d '\r\n' < "$repo/.git/HEAD" 2>/dev/null)
+    case "$head" in
+        "ref:"*) ref=$(printf '%s' "${head#ref:}" | sed 's/^[[:space:]]*//')
+                 [ -r "$repo/.git/$ref" ] || return 0
+                 head=$(tr -d '\r\n' < "$repo/.git/$ref" 2>/dev/null) ;;
+    esac
+    head=$(printf '%s' "$head" | sed 's/[[:space:]]*$//')
+    # 40 hex (ou mais, em repos sha256); 7 primeiros bastam para identificar.
+    case "$head" in
+        ""|*[!0-9a-f]*) return 0 ;;
+    esac
+    printf '%s' "$(printf '%s' "$head" | cut -c1-7)"
+}
+
 # Falha de build (nao de uso): sai 3, conforme a tabela do cabecalho. Usado
 # quando o comando estava correto mas o build nao pode continuar (hash errado,
 # download falhou, kernel ausente). O operador investiga de forma diferente de
@@ -1045,9 +1076,12 @@ ISSUE
     # Identificacao consultavel sem console e sem adivinhacao. `cat
     # /etc/james-build` responde "que imagem e' esta?" -- inclusive por SSH,
     # que e' onde a pergunta aparece.
+    #
+    # O commit e' lido do proprio .git (HEAD + ref) e nao com `git rev-parse`:
+    # o build roda num container que nao tem git instalado, e o campo saia
+    # sempre "desconhecido" -- inutil justamente quando e' preciso.
     local commit tmpbuild
-    commit=$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --short HEAD \
-             2>/dev/null || true)
+    commit=$(repo_commit)
     [ -n "$commit" ] || commit="desconhecido"
     tmpbuild=$(mktemp)
     cat > "$tmpbuild" <<EOF

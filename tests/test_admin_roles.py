@@ -1744,6 +1744,7 @@ class ImageCredentialsTests(unittest.TestCase):
                    'BASE="$1"\nrootfs="$2"\nPROFILE=cpu-only\n'
                    'rootfs_do() { "$@"; }\nlog() { :; }\n'
                    + self._function_source("build_stamp")
+                   + self._function_source("repo_commit")
                    + '\n' + source + '\nwrite_login_banner "$rootfs"\n')
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "banner.sh"
@@ -1779,6 +1780,7 @@ class ImageCredentialsTests(unittest.TestCase):
             'rootfs_do() { "$@"; }', 'as_root() { "$@"; }', 'run() { "$@"; }',
             "log() { :; }",
             self._function_source("build_stamp"),
+            self._function_source("repo_commit"),
             self._function_source("own_output"),
             self._function_source("write_login_banner"),
             self._function_source("write_credentials"),
@@ -1841,6 +1843,42 @@ class ImageCredentialsTests(unittest.TestCase):
         self.assertRegex(texto, r'(?m)^BUILD_STAMP="\$\{BUILD_STAMP:-')
         corpo = self._function_source("build_stamp")
         self.assertNotIn("BUILD_STAMP=", corpo.split("{", 1)[1])
+
+    def test_build_file_records_the_repository_commit(self) -> None:
+        """Sem `git` no container, o campo saia "desconhecido".
+
+        O build roda num container minimo que nao tem o binario git. Como
+        /etc/james-build serve justamente para comparar duas imagens, um campo
+        constante ("desconhecido") e' pior que nao existir.
+        """
+        import subprocess
+        fonte = self._function_source("repo_commit")
+        harness = ("#!/usr/bin/env bash\nset -euo pipefail\n" + fonte
+                   + f'\necho -n "$(repo_commit {REPO})"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "c.sh"
+            script.write_text(harness, encoding="utf-8")
+            achado = subprocess.run(["bash", str(script)], capture_output=True,
+                                    text=True, timeout=30, check=True).stdout
+        esperado = subprocess.run(["git", "-C", str(REPO), "rev-parse",
+                                   "--short", "HEAD"], capture_output=True,
+                                  text=True).stdout.strip()
+        if not esperado:
+            self.skipTest("repositorio sem git disponivel")
+        self.assertEqual(achado, esperado)
+
+    def test_commit_lookup_survives_a_directory_without_git(self) -> None:
+        """Rodar fora de um repositorio nao pode quebrar o build."""
+        import subprocess
+        fonte = self._function_source("repo_commit")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "c.sh"
+            script.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + fonte
+                              + f'\nrepo_commit "{tmp}"\n', encoding="utf-8")
+            feito = subprocess.run(["bash", str(script)], capture_output=True,
+                                   text=True, timeout=30)
+        self.assertEqual(feito.returncode, 0, feito.stderr)
+        self.assertEqual(feito.stdout, "")
 
 
 class OperatorPasswordTests(unittest.TestCase):
