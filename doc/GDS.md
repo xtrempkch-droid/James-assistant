@@ -158,6 +158,27 @@ O Hub **recusa iniciar** um modelo cujo `context_budget_tokens` exceda o valor c
 | `POST` | `/v1/forget` | `X-API-Key` | Apaga memória bruta de um período. |
 | `GET` | `/admin/*` | login web (cookie) | Interface web: registry, prioridades, métricas. |
 
+### Identificação da imagem na tela de login
+
+`scripts/build-image.sh` grava `/etc/james-build` (campos `build`, `commit`,
+`base`, `perfil`) e o mesmo número no `credentials.txt` (linha `Build:`). O
+painel lê esse arquivo e mostra, **sem exigir login**:
+
+```
+Esta máquina: build 2026-12-13T19:10:22Z · commit ec35350.
+Compare com a linha Build: do credentials.txt. Se não bater, a imagem é outra
+e as senhas do arquivo não servem aqui.
+```
+
+Motivo: o relato recorrente "gravei a imagem e a senha do credentials.txt não
+funciona" — em que a senha estava certa, mas a máquina rodava outra imagem. Sem
+console, sem SSH e sem senha, a tela de login era o único lugar onde essa
+resposta podia aparecer. A linha também aparece na tela de bloqueio por
+tentativas e na de senha recusada, que é justamente onde a dúvida surge.
+
+Arquivo ausente (imagem anterior a este recurso) ou ilegível: a linha não é
+renderizada, e nada mais muda.
+
 ### Parâmetros de `/v1/ask`
 
 - `device_id` — derivado da `X-API-Key`.

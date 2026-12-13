@@ -99,6 +99,12 @@ CHAT_DEVICE_ID = "chat"
 # /var/lib/hub (o unico diretorio de estado que o admin.service pode escrever
 # alem de /config e /memoria).
 CHAT_GREETING_STATE = "/var/lib/hub/chat_greeting.json"
+
+# Identificacao da imagem, escrita pelo build (scripts/build-image.sh).
+# Serve para responder "que imagem e' esta?" SEM console e SEM senha: o numero
+# aparece na propria tela de login e pode ser comparado com o "Build:" do
+# credentials.txt que veio junto.
+IMAGE_BUILD_FILE = "/etc/james-build"
 # Nome do cookie/parametro que leva o destino depois do login.
 NEXT_FIELD = "next"
 # Paginas do proprio painel que podem ser destino de um login. A lista mora em
@@ -201,7 +207,8 @@ class AdminState:
                  components_dir: str | None = None,
                  hub_url: str | None = None,
                  chat_timeout: float | None = None,
-                 chat_greeting_state: str | None = None) -> None:
+                 chat_greeting_state: str | None = None,
+                 image_build_path: str | None = None) -> None:
         """Carrega ``admin.json`` e a chave HMAC; ``ValueError``/``RuntimeError``.
 
         ``secret_path``, ``components_dir``, ``hub_url`` e ``chat_timeout`` sao
@@ -220,6 +227,8 @@ class AdminState:
                               else float(chat_timeout))
         self._chat_greeting_state = Path(chat_greeting_state
                                          or CHAT_GREETING_STATE)
+        self._image_build_path = Path(image_build_path or IMAGE_BUILD_FILE)
+        self._image_build_cache: tuple[float, str] | None = None
         self.hub_state = hub_state
         self._config, self._raw_config = self._load_config()
         self._config_stamp = self._config_file_stamp()
@@ -865,6 +874,38 @@ class AdminState:
         """Ids dos aparelhos habilitados, na ordem do arquivo."""
         return [str(device["device_id"]) for device in self.chat_devices()
                 if device.get("device_id")]
+
+    def image_build(self) -> dict:
+        """Identificacao desta imagem: ``{"build": ..., "commit": ...}``.
+
+        Le' ``/etc/james-build``, escrito pelo build. Existe para responder
+        "que imagem e' esta?" SEM console e SEM senha -- o numero aparece na
+        tela de login, e o operador compara com o "Build:" do credentials.txt.
+
+        Motivo real: "gravei a imagem e a senha nao funciona". A senha estava
+        certa; a maquina e' que rodava outra imagem, e nao havia como perceber
+        sem adivinhar. Nunca levanta: sem o arquivo devolve ``{}``.
+        """
+        try:
+            stamp = self._image_build_path.stat().st_mtime
+        except OSError:
+            return {}
+        if self._image_build_cache and self._image_build_cache[0] == stamp:
+            return json.loads(self._image_build_cache[1])
+        dados: dict = {}
+        try:
+            for linha in self._image_build_path.read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                chave, sep, valor = linha.partition(":")
+                if not sep:
+                    continue
+                chave = chave.strip().lower()
+                if chave in ("build", "commit", "base", "perfil"):
+                    dados[chave] = valor.strip()
+        except OSError:
+            return {}
+        self._image_build_cache = (stamp, json.dumps(dados))
+        return dados
 
     def chat_greeting(self) -> str | None:
         """Frase de saudacao para abrir o chat, ou ``None``.
@@ -1542,7 +1583,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if self._get_session() is not None:
             self._send_redirect(target or "/admin/")
             return
-        self._send_html(200, html_login(next_path=target))
+        self._send_html(200, html_login(next_path=target,
+                                       image_build=self.admin_state.image_build()))
 
     def _post_login(self) -> None:
         """Valida credenciais, aplica rate limit e abre a sessao."""
@@ -1557,7 +1599,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             logger.warning("login bloqueado para %s (%ds restantes)", ip, retry_after)
             self._send_html(429, html_login(notice=(
                 f"Muitas tentativas seguidas. Aguarde {retry_after} segundos e "
-                "tente de novo -- a senha pode estar correta.")))
+                "tente de novo -- a senha pode estar correta."),
+                image_build=self.admin_state.image_build()))
             return
 
         raw = self._read_body()
@@ -1586,7 +1629,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                           "temporario. Confira a senha antes de tentar de novo.")
 
             self._send_html(401, html_login(
-                "usuario ou senha nao conferem", notice=notice))
+                "usuario ou senha nao conferem", notice=notice,
+                image_build=self.admin_state.image_build()))
             return
 
         self.admin_state.clear_login_failures(ip)
@@ -1622,8 +1666,9 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             data = self.admin_state.dashboard_data(username, role, csrf)
         except Exception:
             logger.exception("falha ao montar o painel de %s", username)
-            self._send_html(500, html_login("nao foi possivel carregar o painel; "
-                                            "veja o log do admin"))
+            self._send_html(500, html_login(
+                "nao foi possivel carregar o painel; veja o log do admin",
+                image_build=self.admin_state.image_build()))
             return
         self._send_html(200, html_dashboard(data))
 

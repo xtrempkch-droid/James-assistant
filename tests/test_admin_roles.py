@@ -2657,6 +2657,85 @@ class LoginPageTests(unittest.TestCase):
         self.assertIn('action="/admin/login"', page)
         self.assertIn("<form", page)
 
+    def test_page_shows_which_image_this_machine_runs(self) -> None:
+        """Sem console e sem login, o build aqui e' a unica pista.
+
+        O relato: "gravei a imagem e a senha nao funciona". A senha estava
+        certa; a maquina e' que rodava outra imagem. Mostrar o numero na tela
+        de login deixa a conclusao ao alcance de quem so' tem o navegador.
+        """
+        from hub.admin_ui import html_login
+        page = html_login(image_build={"build": "2026-12-13T19:10:22Z",
+                                       "commit": "ec35350"})
+        self.assertIn("2026-12-13T19:10:22Z", page)
+        self.assertIn("ec35350", page)
+        self.assertIn("credentials.txt", page)
+
+    def test_page_omits_the_build_line_when_it_is_unknown(self) -> None:
+        """Sem /etc/james-build (imagem antiga), nada de linha vazia."""
+        from hub.admin_ui import html_login
+        for dados in (None, {}, {"build": ""}, {"commit": "abc123"}):
+            self.assertNotIn("image-build", html_login(image_build=dados), dados)
+
+    def test_build_line_is_escaped(self) -> None:
+        """O arquivo vem da imagem, mas nada que vai para HTML fica sem escape."""
+        from hub.admin_ui import html_login
+        page = html_login(image_build={"build": "<script>x</script>"})
+        self.assertNotIn("<script>x</script>", page)
+        self.assertIn("&lt;script&gt;", page)
+
+    def test_build_line_follows_the_locked_out_page_too(self) -> None:
+        """No bloqueio a duvida "e' a imagem certa?" e' ainda mais provavel."""
+        from hub.admin_ui import html_login
+        page = html_login(notice="Aguarde 30 segundos.",
+                          image_build={"build": "2026-12-13T19:10:22Z"})
+        self.assertIn("2026-12-13T19:10:22Z", page)
+
+
+class ImageBuildTests(FixtureCase):
+    """Leitura de /etc/james-build pelo painel."""
+
+    CONTEUDO = ("James-assistant - identificacao desta imagem\n"
+                "build: 2026-12-13T19:10:22Z\n"
+                "base: ubuntu   perfil: cpu-only\n"
+                "commit: ec35350\n\n"
+                "texto livre que nao vira campo\n")
+
+    def _state(self, conteudo: str | None = None):
+        from hub.admin import AdminState
+        caminho = self.fx.root / "james-build"
+        if conteudo is not None:
+            caminho.write_text(conteudo, encoding="utf-8")
+        return AdminState(str(self.fx.config), str(self.fx.memoria),
+                          str(self.fx.schemas),
+                          secret_path=str(self.fx.etc / "secret"),
+                          components_dir=str(self.fx.root / "components"),
+                          image_build_path=str(caminho))
+
+    def test_reads_build_and_commit(self) -> None:
+        dados = self._state(self.CONTEUDO).image_build()
+        self.assertEqual(dados["build"], "2026-12-13T19:10:22Z")
+        self.assertEqual(dados["commit"], "ec35350")
+        self.assertEqual(dados["base"], "ubuntu   perfil: cpu-only")
+
+    def test_missing_file_is_empty_not_an_error(self) -> None:
+        """Imagem anterior a este recurso nao tem o arquivo; nao pode quebrar."""
+        self.assertEqual(self._state(None).image_build(), {})
+
+    def test_garbage_file_does_not_leak_fields(self) -> None:
+        dados = self._state("lixo\nsem dois pontos\nbuild: x\n").image_build()
+        self.assertEqual(dados, {"build": "x"})
+
+    def test_value_is_reread_when_the_file_changes(self) -> None:
+        """O painel nao reinicia para reler; o cache tem que acompanhar."""
+        state = self._state(self.CONTEUDO)
+        self.assertEqual(state.image_build()["commit"], "ec35350")
+        caminho = self.fx.root / "james-build"
+        caminho.write_text("build: outro\ncommit: deadbee\n", encoding="utf-8")
+        import os
+        os.utime(caminho, (1, 1))
+        self.assertEqual(state.image_build()["commit"], "deadbee")
+
 
 class LoginNextTests(unittest.TestCase):
     """`next` do login so' aceita paginas do proprio painel.

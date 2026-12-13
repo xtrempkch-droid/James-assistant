@@ -180,12 +180,19 @@ def stylesheet() -> str:
 
 
 def html_login(error: str | None = None, next_path: str = "",
-               notice: str | None = None) -> str:
+               notice: str | None = None,
+               image_build: dict | None = None) -> str:
     """Formulario de login; ``error`` aparece em vermelho quando presente.
 
     ``next_path`` leva o destino desejado (``/admin/chat``, por exemplo) junto
     com o formulario, para quem foi mandado ao login voltar para a pagina que
     pediu em vez de cair no painel.
+
+    ``image_build`` identifica a imagem (vem de ``/etc/james-build``) e aparece
+    no rodape. E' a informacao que responde "a senha deste papel e' desta
+    maquina?" sem precisar de console, SSH ou login: se o numero aqui nao for
+    o mesmo do "Build:" do credentials.txt, a maquina roda OUTRA imagem e
+    nenhuma senha do arquivo vai entrar.
     """
     message = f'<p class="msg err">{_esc(error)}</p>' if error else ""
     # `notice` e' diferente de `error`: bloqueio por tentativas nao significa
@@ -225,9 +232,29 @@ def html_login(error: str | None = None, next_path: str = "",
         '<input name="password" type="password" autocomplete="current-password" '
         "required></label>"
         '<button type="submit" class="primary" style="width:100%">Entrar</button>'
-        "</form></div></main>"
+        "</form></div>"
+        # Sem console e sem login, esta e' a unica forma de saber que imagem
+        # esta' rodando -- e' o que separa "senha errada" de "outra imagem".
+        f"{_login_footer(image_build)}"
+        "</main>"
     )
     return _page("Entrar - James-assistant", body)
+
+
+def _login_footer(image_build: dict | None) -> str:
+    """Rodape com a identificacao da imagem (vazio quando nao ha informacao)."""
+    dados = image_build or {}
+    build = str(dados.get("build") or "").strip()
+    if not build:
+        return ""
+    commit = str(dados.get("commit") or "").strip()
+    detalhe = f"build <b>{_esc(build)}</b>"
+    if commit:
+        detalhe += f" &middot; commit {_esc(commit)}"
+    return ('<p class="hint small" id="image-build">Esta máquina: ' + detalhe +
+            ".<br>Compare com a linha <b>Build:</b> do credentials.txt. "
+            "Se não bater, a imagem é outra e as senhas do arquivo não "
+            "servem aqui.</p>")
 
 
 _JS = r"""
