@@ -243,6 +243,7 @@ class GreetingSelector:
         self._lock = threading.Lock()
         self._config: dict = {}
         self._categories: dict[str, list[str]] = {}
+        self._texts: dict[str, str] = {}
         self._chime: dict = {}
         self._state: dict = {}
         self._return_min, self._playful_p, self._history = 5.0, 0.5, 3
@@ -266,6 +267,10 @@ class GreetingSelector:
 
         seen: dict[str, str] = {}
         parsed: dict[str, list[str]] = {}
+        # id -> texto. Guardado porque o chat por texto precisa da FRASE, nao do
+        # WAV: `pick` devolve caminho de audio, que nao existe antes do
+        # prerender e nao serve para escrever na tela.
+        texts: dict[str, str] = {}
         for category, body in categories.items():
             ids: list[str] = []
             items = body.get("items") if isinstance(body, dict) else None
@@ -283,6 +288,9 @@ class GreetingSelector:
                                    item_id, seen[item_id], category)
                 seen[item_id] = category
                 ids.append(item_id)
+                item_text = item.get("text")
+                if isinstance(item_text, str) and item_text.strip():
+                    texts[item_id] = item_text.strip()
             parsed[category] = ids
 
         selection = config.get("selection")
@@ -295,6 +303,7 @@ class GreetingSelector:
 
         self._config = config
         self._categories = parsed
+        self._texts = texts
         self._chime = config.get("chime") if isinstance(config.get("chime"), dict) else {}
         self._return_min = number("return_threshold_min", 5.0)
         self._playful_p = number("playful_probability", 0.5)
@@ -414,6 +423,52 @@ class GreetingSelector:
 
             self._persist_state()
             return path
+
+    def pick_text(self, device_id: str, playful_enabled: bool = False,
+                  had_two_failures_in_a_row: bool = False) -> str | None:
+        """Escolhe a saudacao e devolve o TEXTO, ou ``None``.
+
+        Mesma cascata de categorias e a mesma anti-repeticao de :meth:`pick`,
+        mas sem exigir WAV em cache: o chat por texto mostra a frase, nao toca
+        audio. Sem WAV nenhum o Hub continua funcionando por voz como antes
+        (``None``), enquanto o chat ainda consegue cumprimentar.
+
+        Atualiza ``last_seen`` e o historico do device, de proposito: assim a
+        saudacao do chat tambem varia e nao repete as tres ultimas.
+        """
+        with self._lock:
+            now = self._now_fn()
+            previous = _parse_timestamp(self._state.get("last_seen", {}).get(device_id))
+            if previous is not None and previous > now:
+                previous = now
+            self._state.setdefault("last_seen", {})[device_id] = now.strftime(_STAMP)
+
+            category = self._choose_category(previous, now, playful_enabled,
+                                             had_two_failures_in_a_row)
+            text = self._text_from(category, device_id)
+            if text is None:
+                text = self._text_from(_GENERIC, device_id)
+            self._persist_state()
+            return text
+
+    def _text_from(self, category: str, device_id: str) -> str | None:
+        """Primeiro texto da categoria que respeite a anti-repeticao."""
+        ids = [item for item in (self._categories.get(category) or [])
+               if item in self._texts]
+        if not ids:
+            return None
+        recent = self._recent_for(device_id)
+        filtered = [item for item in ids if item not in recent]
+        if not filtered:
+            logger.debug("anti-repeticao: todas as %d de %r ja usadas; repetindo",
+                         len(ids), category)
+            filtered = list(ids)
+        order = list(filtered)
+        self._rng.shuffle(order)
+        chosen = order[0]
+        self._remember(device_id, chosen)
+        logger.debug("saudacao de texto %r para %s", chosen, device_id)
+        return self._texts[chosen]
 
     def get_chime(self) -> str | None:
         """Caminho do chime se habilitado e presente no disco; senao ``None``."""

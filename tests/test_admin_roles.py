@@ -59,7 +59,7 @@ class AdminFixture:
         self.schemas = self.root / "schemas"
         self.etc = self.root / "etc"
         for path in (self.config, self.memoria, self.schemas, self.etc,
-                     self.memoria / "raw"):
+                     self.memoria / "raw", self.root / "state"):
             path.mkdir(parents=True, exist_ok=True)
 
         _copy_if_exists(REPO / "config" / "devices.json", self.config / "devices.json")
@@ -84,7 +84,9 @@ class AdminFixture:
         """Um ``AdminState`` apontando para este diretorio."""
         return AdminState(str(self.config), str(self.memoria), str(self.schemas),
                           secret_path=str(self.etc / "secret"),
-                          components_dir=str(self.root / "components"))
+                          components_dir=str(self.root / "components"),
+                          chat_greeting_state=str(self.root / "state"
+                                                  / "chat_greeting.json"))
 
     # Campos que o Hub exige em cada aparelho. Os testes de conversa so' se
     # importam com `device_id`/`enabled`; o resto e' preenchido com valor
@@ -2062,6 +2064,75 @@ class ChatPageTests(FixtureCase):
             "selected_device": "sala",
         })
         self.assertIn('name="csrf-token" content="token123"', page)
+
+
+class ChatGreetingTests(FixtureCase):
+    """Saudacao de texto ao abrir a conversa.
+
+    O texto vem de ``greetings.yaml``, o mesmo arquivo do Hub: nada e' escrito
+    no codigo, entao trocar a saudacao e' editar o YAML, sem tocar no painel.
+    """
+
+    def test_greeting_comes_from_the_yaml(self) -> None:
+        from hub.greetings import GreetingSelector
+        selector = GreetingSelector(
+            config_path=str(self.fx.config / "greetings.yaml"),
+            cache_dir=str(self.fx.root / "state"),
+            state_path=str(self.fx.root / "state" / "chat_greeting.json"))
+        text = selector.pick_text("chat")
+        self.assertIsNotNone(text)
+        self.assertTrue(text.strip())
+
+    def test_greeting_does_not_repeat_the_last_three(self) -> None:
+        """Sem anti-repeticao a pagina abriria sempre com a mesma frase."""
+        from hub.greetings import GreetingSelector
+        selector = GreetingSelector(
+            config_path=str(self.fx.config / "greetings.yaml"),
+            cache_dir=str(self.fx.root / "state"),
+            state_path=str(self.fx.root / "state" / "chat_greeting.json"))
+        seen = [selector.pick_text("chat") for _ in range(4)]
+        self.assertEqual(len(set(seen)), 4, seen)
+        self.assertNotIn(None, seen)
+
+    def test_greeting_survives_a_broken_yaml(self) -> None:
+        """YAML quebrado nao pode impedir de abrir a conversa."""
+        (self.fx.config / "greetings.yaml").write_text("categories: [\n",
+                                                       encoding="utf-8")
+        self.assertIsNone(self.fx.state().chat_greeting())
+
+    def test_greeting_survives_a_missing_yaml(self) -> None:
+        (self.fx.config / "greetings.yaml").unlink()
+        self.assertIsNone(self.fx.state().chat_greeting())
+
+    def test_panel_uses_its_own_state_file(self) -> None:
+        """Hub e painel sao processos distintos; o arquivo nao pode ser comum."""
+        from hub.admin import CHAT_GREETING_STATE
+        state = self.fx.state()
+        state.chat_greeting()
+        self.assertTrue((self.fx.root / "state" / "chat_greeting.json").is_file())
+        # O caminho padrao continua sendo o do sistema, para o systemd.
+        self.assertEqual(CHAT_GREETING_STATE, "/var/lib/hub/chat_greeting.json")
+
+    def test_page_falls_back_when_the_greeting_is_empty(self) -> None:
+        from hub.chat_ui import html_chat
+        page = html_chat({
+            "username": "admin", "role": ROLE_ADMIN, "csrf": "t",
+            "devices": [{"device_id": "chat", "enabled": True}],
+            "selected_device": "chat", "greeting": None,
+        })
+        self.assertIn("Como posso lhe ajudar?", page)
+
+    def test_page_escapes_the_greeting(self) -> None:
+        """O YAML e' editavel pelo painel; nao pode injetar HTML."""
+        from hub.chat_ui import html_chat
+        page = html_chat({
+            "username": "admin", "role": ROLE_ADMIN, "csrf": "t",
+            "devices": [{"device_id": "chat", "enabled": True}],
+            "selected_device": "chat",
+            "greeting": "<script>alert(1)</script>",
+        })
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertIn("&lt;script&gt;", page)
 
 
 class ChatDeviceTests(FixtureCase):

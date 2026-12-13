@@ -36,6 +36,9 @@ def html_chat(data: dict) -> str:
     selected = str(data.get("selected_device") or "")
     has_device = any(device.get("enabled") for device in devices)
 
+    # Saudacao vinda de greetings.yaml (pelo Hub do painel). Sem ela -- config
+    # ausente -- fica a frase fixa: nunca abrir a conversa sem nada na tela.
+    greeting = str(data.get("greeting") or "").strip() or "Como posso lhe ajudar?"
     bootstrap = json.dumps({"csrf": data["csrf"], "device": selected})
     head = (f'<meta name="csrf-token" content="{_esc(data["csrf"])}">'
             f"<style>{CHAT_CSS}</style>")
@@ -65,7 +68,7 @@ def html_chat(data: dict) -> str:
         f"{warning}"
         '<div class="row bot" id="greeting">'
         '<div class="who">James</div>'
-        '<div class="bubble">Como posso lhe ajudar?</div>'
+        f'<div class="bubble">{_esc(greeting)}</div>'
         "</div>"
         "</main>"
         '<form id="composer" class="composer" autocomplete="off">'

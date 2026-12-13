@@ -351,6 +351,21 @@ A arquitetura de memória está detalhada no **Apêndice A (Seção 20)**. Resum
 - Hub mantém, por device, as últimas 3 saudações usadas.
 - Evita repetir. Se só há 2 na categoria, alterna com `generic`.
 
+### Saudação por texto no chat web
+
+O chat do painel (`/admin/chat`) abre com uma frase do **mesmo** `greetings.yaml`,
+na categoria que a seleção acima indicar e com a mesma anti-repetição. Não é
+áudio: usa o campo `text` do item, então funciona antes de qualquer pré-render.
+
+- Primeira abertura do dia → frase completa (`first_today`).
+- Reabrir minutos depois → categoria `return` ("Pode falar", "Mais alguma coisa?").
+- Só aparece na conversa vazia; havendo histórico, a saudação sai de cena.
+- `greetings.yaml` ausente ou inválido → a página cai em "Como posso lhe ajudar?".
+- Estado próprio do painel: `/var/lib/hub/chat_greeting.json` (o Hub usa outro
+  arquivo; os dois são processos distintos).
+- `greeting_enabled` do device vale para a saudação **falada**; o chat sempre
+  cumprimenta, porque a frase é o estado vazio da tela.
+
 ### Chime
 
 - WAV pré-renderizado, 100 ms, ~30 KB.

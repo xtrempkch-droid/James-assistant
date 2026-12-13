@@ -37,6 +37,7 @@ DEFAULT_CONFIG_DIR = "/config"
 DEFAULT_MEMORIA_DIR = "/memoria"
 DEFAULT_SCHEMA_DIR = "/usr/share/james-assistant/schemas"
 DEFAULT_SECRET_PATH = "/etc/hub/secret"
+DEFAULT_STATE_DIR = "/var/lib/hub"
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
@@ -63,6 +64,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help=f"schemas (default {DEFAULT_SCHEMA_DIR})")
     parser.add_argument("--secret-path", default=DEFAULT_SECRET_PATH,
                         help=f"chave HMAC do cookie (default {DEFAULT_SECRET_PATH})")
+    parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR,
+                        help=f"estado mutavel do painel (default {DEFAULT_STATE_DIR})")
     parser.add_argument("--verbose", action="store_true", help="habilita DEBUG")
     return parser.parse_args(argv)
 
@@ -116,7 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     # a duplicar a leitura do arquivo so' para saber onde escutar.
     try:
         state = AdminState(args.config_dir, args.memoria_dir, args.schema_dir,
-                           hub_state=None, secret_path=args.secret_path)
+                           hub_state=None, secret_path=args.secret_path,
+                           chat_greeting_state=str(Path(args.state_dir) / "chat_greeting.json"))
     except (ValueError, RuntimeError) as exc:
         logger.error("falha ao carregar o admin: %s", exc)
         logger.debug("traceback", exc_info=True)

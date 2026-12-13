@@ -58,6 +58,7 @@ from hub.components import (STATE_ABSENT, STATE_INSTALLED, STATE_QUEUED,
 from hub.downloader import DownloadManager, DownloadError
 from hub.device_editor import OUTPUT_TYPES, DeviceEditor
 from hub.greeting_editor import GreetingEditor
+from hub.greetings import GreetingSelector
 from hub.schema import validate_json_schema
 from hub.users import (ROLE_ADMIN, ROLE_USER, UserStore, parse_password_hash,
                        role_at_least, validate_password, validate_username,
@@ -91,6 +92,13 @@ HUB_URL_ENV = "JAMES_HUB_URL"
 # historico sao por aparelho, entao sem isto o texto cairia dentro da conversa
 # da sala (e a tela mostraria o que foi falado la').
 CHAT_DEVICE_ID = "chat"
+# Estado da anti-repeticao das saudacoes do chat. Arquivo PROPRIO: o Hub e o
+# painel sao processos separados, e o `_PERSIST_LOCK` do hub.greetings so'
+# serializa dentro de um processo. Dois processos gravando o mesmo JSON
+# perderiam atualizacoes um do outro. Este arquivo e' so' do painel, dentro de
+# /var/lib/hub (o unico diretorio de estado que o admin.service pode escrever
+# alem de /config e /memoria).
+CHAT_GREETING_STATE = "/var/lib/hub/chat_greeting.json"
 # Nome do cookie/parametro que leva o destino depois do login.
 NEXT_FIELD = "next"
 # Paginas do proprio painel que podem ser destino de um login. A lista mora em
@@ -192,7 +200,8 @@ class AdminState:
                  hub_state=None, secret_path: str | None = None,
                  components_dir: str | None = None,
                  hub_url: str | None = None,
-                 chat_timeout: float | None = None) -> None:
+                 chat_timeout: float | None = None,
+                 chat_greeting_state: str | None = None) -> None:
         """Carrega ``admin.json`` e a chave HMAC; ``ValueError``/``RuntimeError``.
 
         ``secret_path``, ``components_dir``, ``hub_url`` e ``chat_timeout`` sao
@@ -209,6 +218,8 @@ class AdminState:
                          or hubclient.DEFAULT_HUB_URL)
         self._chat_timeout = (hubclient.DEFAULT_TIMEOUT_S if chat_timeout is None
                               else float(chat_timeout))
+        self._chat_greeting_state = Path(chat_greeting_state
+                                         or CHAT_GREETING_STATE)
         self.hub_state = hub_state
         self._config, self._raw_config = self._load_config()
         self._config_stamp = self._config_file_stamp()
@@ -854,6 +865,36 @@ class AdminState:
         """Ids dos aparelhos habilitados, na ordem do arquivo."""
         return [str(device["device_id"]) for device in self.chat_devices()
                 if device.get("device_id")]
+
+    def chat_greeting(self) -> str | None:
+        """Frase de saudacao para abrir o chat, ou ``None``.
+
+        Usa o MESMO ``greetings.yaml`` do Hub, entao mudar o texto la' muda a
+        saudacao do chat tambem -- nada fica escrito no codigo. Le' a categoria
+        adequada (bom dia/boa tarde/boa noite, "mais alguma coisa" se a pessoa
+        voltou ha' pouco) e evita repetir as ultimas.
+
+        Nunca levanta: sem ``greetings.yaml`` ou com o arquivo invalido a pagina
+        cai na saudacao fixa dela. Uma saudacao ausente nao pode impedir de
+        abrir a conversa.
+        """
+        try:
+            selector = GreetingSelector(
+                config_path=str(self._config_dir / "greetings.yaml"),
+                # `pick_text` nao toca no cache de WAV: o diretorio e' so' para
+                # satisfazer o construtor.
+                cache_dir=str(self._chat_greeting_state.parent),
+                state_path=str(self._chat_greeting_state))
+            playful = False
+            if self.chat_device_id() == CHAT_DEVICE_ID:
+                playful = bool(self.chat_device(CHAT_DEVICE_ID).get("playful_enabled"))
+            return selector.pick_text(CHAT_DEVICE_ID, playful_enabled=playful)
+        except ValueError as exc:
+            logger.warning("saudacao do chat indisponivel: %s", exc)
+            return None
+        except Exception:
+            logger.exception("falha ao escolher a saudacao do chat")
+            return None
 
     def chat_device_id(self) -> str:
         """Aparelho que o chat por texto usa.
@@ -1606,6 +1647,9 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             # vazia por um instante em toda abertura.
             "conversations": (self.admin_state.chat_conversations(selected)
                               if selected else []),
+            # Saudacao de texto, escolhida no greetings.yaml (bom dia / boa
+            # tarde / "mais alguma coisa"), sem repetir as ultimas.
+            "greeting": self.admin_state.chat_greeting(),
         }))
 
     def _post_chat(self) -> None:
