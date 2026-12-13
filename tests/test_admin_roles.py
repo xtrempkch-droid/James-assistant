@@ -1741,9 +1741,10 @@ class ImageCredentialsTests(unittest.TestCase):
         import subprocess
         source = self._function_source("write_login_banner")
         harness = ("#!/usr/bin/env bash\nset -euo pipefail\nDRY_RUN=0\n"
-                   'BASE="$1"\nrootfs="$2"\n'
+                   'BASE="$1"\nrootfs="$2"\nPROFILE=cpu-only\n'
                    'rootfs_do() { "$@"; }\nlog() { :; }\n'
-                   + source + '\nwrite_login_banner "$rootfs"\n')
+                   + self._function_source("build_stamp")
+                   + '\n' + source + '\nwrite_login_banner "$rootfs"\n')
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "banner.sh"
             script.write_text(harness, encoding="utf-8")
@@ -1759,6 +1760,87 @@ class ImageCredentialsTests(unittest.TestCase):
         # Alpine: getty do busybox nao expande; um `\4` literal seria pior.
         self.assertNotIn(r"\4", results["alpine"])
         self.assertIn("nmap", results["alpine"])
+
+    def _run_banner_and_credentials(self, base: str,
+                                    stamp: str | None = None) -> dict:
+        """Roda banner + credentials no MESMO processo, como no build real.
+
+        A atribuicao de ``BUILD_STAMP`` no topo do build-image.sh e' o que
+        garante um unico numero por build; aqui ela e' reproduzida (e, quando o
+        teste passa ``stamp``, fixada para o resultado ser deterministico).
+        """
+        import subprocess
+        fixo = f'BUILD_STAMP="{stamp}"' if stamp else \
+            'BUILD_STAMP="${BUILD_STAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"'
+        harness = "\n".join([
+            "#!/usr/bin/env bash", "set -euo pipefail",
+            "DRY_RUN=0", f"BASE={base}", "PROFILE=cpu-only", 'SUDO=""',
+            fixo,
+            'rootfs_do() { "$@"; }', 'as_root() { "$@"; }', 'run() { "$@"; }',
+            "log() { :; }",
+            self._function_source("build_stamp"),
+            self._function_source("own_output"),
+            self._function_source("write_login_banner"),
+            self._function_source("write_credentials"),
+            'mkdir -p "$T/rootfs/etc" "$T/out"',
+            'write_login_banner "$T/rootfs"',
+            'write_credentials "$T/out" "SENHA_DO_HUB"',
+            "",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "t.sh"
+            script.write_text(harness, encoding="utf-8")
+            subprocess.run(["bash", str(script)], check=True, timeout=60,
+                           env={**os.environ, "T": tmp}, capture_output=True,
+                           text=True)
+            return {
+                "issue": (Path(tmp) / "rootfs" / "etc" / "issue").read_text(encoding="utf-8"),
+                "build": (Path(tmp) / "rootfs" / "etc" / "james-build").read_text(encoding="utf-8"),
+                "cred": (Path(tmp) / "out" / "credentials.txt").read_text(encoding="utf-8"),
+            }
+
+    def test_banner_and_credentials_carry_the_same_build_number(self) -> None:
+        """O numero tem que casar nos dois lugares, senao nao serve de nada.
+
+        O operador compara o que ve no console com o que esta' no arquivo. Dois
+        valores diferentes (ou ausentes) devolveriam o problema que isto
+        resolve: "a senha nao funciona" sem pista de que a imagem e' outra.
+        """
+        import re
+        dados = self._run_banner_and_credentials("ubuntu")
+        achado = re.search(r"build (\S+)", dados["issue"])
+        self.assertIsNotNone(achado, dados["issue"])
+        stamp = achado.group(1)
+        self.assertRegex(stamp, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIn(f"build: {stamp}", dados["build"])
+        self.assertIn(f"Build: {stamp}", dados["cred"])
+
+    def test_stamp_is_the_same_for_banner_and_file(self) -> None:
+        """Um numero fixo tem que atravessar banner, /etc/james-build e cred."""
+        fixo = "2026-12-13T17:02:31Z"
+        dados = self._run_banner_and_credentials("ubuntu", stamp=fixo)
+        self.assertIn(f"build {fixo}", dados["issue"])
+        self.assertIn(f"build: {fixo}", dados["build"])
+        self.assertIn(f"Build: {fixo}", dados["cred"])
+
+    def test_banner_explains_what_a_mismatch_means(self) -> None:
+        """Sem a explicacao, o numero e' so' um enfeite."""
+        dados = self._run_banner_and_credentials("ubuntu")
+        for chave in ("issue", "build"):
+            self.assertIn("outra imagem", dados[chave].lower(), chave)
+
+    def test_stamp_is_assigned_once_at_top_level(self) -> None:
+        """O cache do numero tem que viver no escopo principal.
+
+        `stamp=$(build_stamp)` roda em subshell: uma funcao que se
+        auto-cacheasse perderia a atribuicao e o banner sairia com outro
+        segundo que o arquivo.
+        """
+        import re
+        texto = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(texto, r'(?m)^BUILD_STAMP="\$\{BUILD_STAMP:-')
+        corpo = self._function_source("build_stamp")
+        self.assertNotIn("BUILD_STAMP=", corpo.split("{", 1)[1])
 
 
 class OperatorPasswordTests(unittest.TestCase):

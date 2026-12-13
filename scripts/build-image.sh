@@ -71,6 +71,7 @@ DRY_RUN=0
 KEEP_WORK=0
 
 SUDO=""
+BUILD_STAMP="${BUILD_STAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 declare -a CLEANUP_MOUNTS=()
 declare -a CLEANUP_LOOPS=()
 WORK_CREATED=0
@@ -86,6 +87,23 @@ log()  { printf '%s [INFO]  %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 warn() { printf '%s [WARN]  %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 err()  { printf '%s [ERROR] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die()  { err "$*"; exit 1; }
+
+# Identificador desta build. Aparece no banner do console E no credentials.txt,
+# para o operador confrontar os dois a mao.
+#
+# Motivo real: "as senhas do credentials.txt nao funcionam". Numa das vezes a
+# senha estava certa -- a maquina e' que estava rodando OUTRA imagem, de um
+# build anterior, e nao havia como perceber isso sem adivinhar. Agora o numero
+# aparece no prompt de login e no arquivo: se nao forem iguais, a imagem
+# gravada no pendrive nao e' a que gerou aquele credentials.txt.
+#
+# O valor e' fixado UMA vez, no escopo principal (atribuicao no topo do
+# script). Uma funcao que se auto-cacheasse nao funcionaria: o chamador faz
+# `stamp=$(build_stamp)`, e a atribuicao dentro da subshell se perderia -- o
+# banner e o arquivo sairiam com segundos diferentes.
+build_stamp() {
+    printf '%s' "${BUILD_STAMP:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+}
 
 # Falha de build (nao de uso): sai 3, conforme a tabela do cabecalho. Usado
 # quando o comando estava correto mas o build nao pode continuar (hash errado,
@@ -649,7 +667,7 @@ digite o usuario e a senha abaixo. Por SSH, use o mesmo par."
 
     cat > "$credtmp" <<EOF
 James-assistant - credenciais da imagem
-Gerado em $(date -u +%Y-%m-%dT%H:%M:%SZ)
+Build: $(build_stamp)   (o mesmo numero que aparece no login do console)
 Base: $BASE   Perfil: $PROFILE
 
 Usuario: hub
@@ -995,10 +1013,12 @@ write_login_banner() {
 
     local tmpissue
     tmpissue=$(mktemp)
+    local stamp
+    stamp=$(build_stamp)
     if [ "$BASE" = "alpine" ]; then
         # busybox getty: sem escapes. Diz onde olhar em vez de fingir um IP.
-        cat > "$tmpissue" <<'ISSUE'
-James-assistant
+        cat > "$tmpissue" <<ISSUE
+James-assistant   |   build $stamp
 
 Se nao souber o IP desta maquina, veja a lista de clientes DHCP do roteador
 ou rode, de outro computador da mesma rede:
@@ -1006,18 +1026,43 @@ ou rode, de outro computador da mesma rede:
 
 ISSUE
     else
-        cat > "$tmpissue" <<'ISSUE'
-James-assistant   |   IP: \4   |   host: \n
+        # Heredoc SEM aspas para expandir $stamp; por isso o IP vai escapado
+        # como \\4 (o agetty expande para o endereco) e as crases com \`.
+        cat > "$tmpissue" <<ISSUE
+James-assistant   |   IP: \\4   |   build $stamp
 
-Acesso pelo console: usuario `hub` e a senha de credentials.txt
-Acesso por SSH, da sua rede:  ssh hub@\4
+Acesso pelo console: usuario \`hub\` e a senha do credentials.txt DESTA build
+(numero acima igual ao do "Build:" no arquivo).
+Se a senha nao entrar, o pendrive tem outra imagem: confira este numero.
+Acesso por SSH, da sua rede:  ssh hub@\\4
 
 ISSUE
     fi
     rootfs_do cp "$tmpissue" "$rootfs/etc/issue"
     rootfs_do chmod 0644 "$rootfs/etc/issue"
     rm -f "$tmpissue"
-    log "banner de login escrito (/etc/issue)"
+
+    # Identificacao consultavel sem console e sem adivinhacao. `cat
+    # /etc/james-build` responde "que imagem e' esta?" -- inclusive por SSH,
+    # que e' onde a pergunta aparece.
+    local commit tmpbuild
+    commit=$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --short HEAD \
+             2>/dev/null || true)
+    [ -n "$commit" ] || commit="desconhecido"
+    tmpbuild=$(mktemp)
+    cat > "$tmpbuild" <<EOF
+James-assistant - identificacao desta imagem
+build: $(build_stamp)
+base: $BASE   perfil: $PROFILE
+commit: $commit
+
+Confira este numero com o "Build:" do credentials.txt que veio junto da
+imagem. Se forem diferentes, a senha do arquivo e' de OUTRA imagem.
+EOF
+    rootfs_do cp "$tmpbuild" "$rootfs/etc/james-build"
+    rootfs_do chmod 0644 "$rootfs/etc/james-build"
+    rm -f "$tmpbuild"
+    log "banner de login escrito (/etc/issue, /etc/james-build)"
 }
 
 
