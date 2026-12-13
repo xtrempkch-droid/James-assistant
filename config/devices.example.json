@@ -29,6 +29,16 @@
       "playful_enabled": false,
       "output_type": "tcp_socket",
       "output_target": "192.168.1.42:5001"
+    },
+    {
+      "device_id": "chat",
+      "display_name": "Chat no navegador",
+      "api_key": "CHANGE_ME_chat_000000000000",
+      "enabled": true,
+      "greeting_enabled": false,
+      "playful_enabled": false,
+      "output_type": "none",
+      "output_target": ""
     }
   ]
 }

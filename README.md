@@ -65,6 +65,11 @@ mesmo login do painel, em coluna única: abrir, perguntar, ler. A chave de API
 **não vai para o navegador** — quem fala com o Hub é o servidor do painel, com a
 chave lida de `/config/devices.json`.
 
+**Texto tem janela própria.** O chat usa o aparelho `device_id: chat`
+(`output_type: none`, sem áudio), então a conversa do navegador não se mistura
+com a conversa falada de nenhum cômodo — cada um tem sua janela e seu
+histórico em `/memoria/raw`.
+
 **Texto nunca passa na frente da voz.** O chat pede prioridade `low`, e o Hub
 recusa o pedido enquanto houver uma pergunta falada em andamento (a página diz
 quanto esperar) e limita a resposta a 256 tokens, para a geração terminar antes.

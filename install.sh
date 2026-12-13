@@ -531,6 +531,72 @@ PY
     chmod 0640 "$devices"
 }
 
+# Garante um aparelho dedicado ao chat por texto (id ``chat``).
+#
+# A janela de conversa e o historico sao POR APARELHO. Sem um id proprio, o
+# chat do navegador cairia na conversa do primeiro comodo da lista -- e a
+# pagina mostraria (e continuaria) o que foi falado na sala. Com ``chat``, o
+# texto tem a propria janela, como se fosse mais um terminal da casa.
+#
+# Roda depois de rotate_api_keys (que reescreve $CRED_FILE) e antes de
+# stage_admin_credentials (que ANEXA linhas). Aqui so' anexamos -- reescrever
+# apagaria a senha do admin.
+ensure_chat_device() {
+    local devices="$CONFIG_DIR/devices.json"
+    [ -f "$devices" ] || { warn "$devices ausente; pulando aparelho chat"; return 0; }
+
+    local key
+    key="$(python3 - "$devices" "$CRED_FILE" <<'PY'
+import json
+import os
+import secrets
+import sys
+
+path, cred_path = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    data = json.load(handle)
+
+devices = data.setdefault("devices", [])
+for device in devices:
+    if device.get("device_id") == "chat":
+        print("")            # ja' existe: nada a fazer
+        raise SystemExit(0)
+
+key = "chat_" + secrets.token_hex(16)
+devices.append({
+    "device_id": "chat",
+    "display_name": "Chat no navegador",
+    "api_key": key,
+    "enabled": True,
+    "greeting_enabled": False,
+    "playful_enabled": False,
+    # So' texto: nenhuma saida de audio a escolher.
+    "output_type": "none",
+    "output_target": "",
+})
+
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2, ensure_ascii=False)
+    handle.write("\n")
+os.replace(tmp, path)
+os.chmod(path, 0o640)
+
+with open(cred_path, "a", encoding="utf-8") as handle:
+    handle.write("%-12s %s\n" % ("chat", key))
+os.chmod(cred_path, 0o600)
+print(key)
+PY
+)" || { warn "nao consegui garantir o aparelho chat"; return 0; }
+
+    if [ -n "$key" ]; then
+        chown hub:hub "$devices" 2>/dev/null || true
+        log "aparelho chat criado (chave em $CRED_FILE)"
+    else
+        log "aparelho chat ja' existia"
+    fi
+}
+
 # O admin.service recusa subir sem /etc/hub/secret (chave HMAC do cookie de
 # sessao). Numa imagem em massa nao existe operador para rodar o passo do
 # README, entao o segredo e' gerado aqui.
@@ -1391,6 +1457,9 @@ main() {
     local rotated
     rotated="$(rotate_api_keys)" || die "$EXIT_FAIL" "falha ao gerar chaves de API"
     log "chaves de API: ${rotated:-rotated=0}"
+    # Depois da rotacao (que reescreve o arquivo de credenciais) e antes do
+    # admin (que anexa a senha dele).
+    ensure_chat_device
     stage_admin_credentials
     # Depois do admin: a conta do morador e' independente, mas cria-la aqui
     # deixa as duas senhas registradas juntas em $CRED_FILE.

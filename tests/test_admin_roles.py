@@ -2064,6 +2064,138 @@ class ChatPageTests(FixtureCase):
         self.assertIn('name="csrf-token" content="token123"', page)
 
 
+class ChatDeviceTests(FixtureCase):
+    """O chat tem aparelho proprio (``chat``).
+
+    Janela e historico sao por aparelho. Sem um id dedicado, o texto do
+    navegador cairia dentro da conversa do primeiro comodo -- a pagina abriria
+    mostrando o que foi falado na sala e continuaria aquela janela.
+    """
+
+    def test_dedicated_device_is_preferred(self) -> None:
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "k_sala"},
+            {"device_id": "chat", "display_name": "Chat", "enabled": True,
+             "api_key": "k_chat", "output_type": "none", "output_target": ""},
+        ])
+        self.assertEqual(self.state.chat_device_id(), "chat")
+
+    def test_falls_back_to_first_device_on_old_config(self) -> None:
+        """Configuracao sem ``chat`` nao pode deixar a pagina inutil."""
+        self.fx.write_devices([
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "k_sala"},
+        ])
+        self.assertEqual(self.state.chat_device_id(), "sala")
+
+    def test_no_device_at_all_returns_empty(self) -> None:
+        self.fx.write_devices([])
+        self.assertEqual(self.state.chat_device_id(), "")
+
+    def test_disabled_chat_device_is_skipped(self) -> None:
+        self.fx.write_devices([
+            {"device_id": "chat", "display_name": "Chat", "enabled": False,
+             "api_key": "k_chat", "output_type": "none", "output_target": ""},
+            {"device_id": "sala", "display_name": "Sala", "enabled": True,
+             "api_key": "k_sala"},
+        ])
+        self.assertEqual(self.state.chat_device_id(), "sala")
+
+    def test_text_only_device_needs_no_audio_target(self) -> None:
+        """``output_type: none`` e' um aparelho sem saida de audio, nao um erro."""
+        from hub.device_editor import _validate_changes
+        errors = _validate_changes(
+            {"output_type": "none", "output_target": ""}, None)
+        self.assertEqual(errors, [])
+
+    def test_audio_device_still_requires_a_target(self) -> None:
+        from hub.device_editor import _validate_changes
+        errors = _validate_changes({"output_type": "pipewire_sink",
+                                    "output_target": ""}, None)
+        self.assertTrue(any("output_target" in e for e in errors), errors)
+
+    def test_switching_from_none_to_audio_demands_a_target(self) -> None:
+        """Trocar soh o tipo deixaria um aparelho de audio sem destino."""
+        from hub.device_editor import _validate_changes
+        existing = {"device_id": "chat", "output_type": "none", "output_target": ""}
+        errors = _validate_changes({"output_type": "pipewire_sink"}, existing)
+        self.assertTrue(any("output_target" in e for e in errors), errors)
+
+    def test_example_config_ships_a_chat_device(self) -> None:
+        """A imagem precisa nascer com o aparelho; senao o texto cai na sala.
+
+        Le' o ``.example.json`` de proposito: ``devices.json`` esta' no
+        ``.gitignore``, entao um clone limpo so' tem o exemplo -- e e' dele que
+        o ``init_db`` cria o arquivo real.
+        """
+        payload = json.loads(
+            (REPO / "config" / "devices.example.json").read_text(encoding="utf-8"))
+        chat = [d for d in payload["devices"] if d["device_id"] == "chat"]
+        self.assertEqual(len(chat), 1)
+        self.assertEqual(chat[0]["output_type"], "none")
+        self.assertEqual(chat[0]["output_target"], "")
+        self.assertFalse(chat[0]["greeting_enabled"])
+        self.assertTrue(str(chat[0]["api_key"]).startswith("CHANGE_ME"))
+
+    def test_installer_can_create_the_chat_device(self) -> None:
+        """Instalacao antiga ganha o aparelho numa atualizacao."""
+        import subprocess
+        import re as _re
+        script = REPO / "install.sh"
+        text = script.read_text(encoding="utf-8")
+        match = _re.search(r"^ensure_chat_device\(\) \{.*?^\}\n", text, _re.S | _re.M)
+        self.assertIsNotNone(match, "ensure_chat_device ausente do install.sh")
+        self.assertIn("ensure_chat_device\n", text)
+
+        harness = "\n".join([
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            'CONFIG_DIR="$T/config"',
+            'CRED_FILE="$T/cred.txt"',
+            "warn() { :; }",
+            "log() { :; }",
+            "chown() { :; }",
+            match.group(0),
+            "ensure_chat_device",
+            "",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            (root / "config" / "devices.json").write_text(json.dumps({"devices": [
+                {"device_id": "sala", "display_name": "Sala", "api_key": "sala_aa",
+                 "enabled": True, "greeting_enabled": True, "playful_enabled": False,
+                 "output_type": "pipewire_sink", "output_target": "sink1"}]}),
+                encoding="utf-8")
+            (root / "cred.txt").write_text("admin        usuario admin / senha X\n",
+                                           encoding="utf-8")
+            path = root / "t.sh"
+            path.write_text(harness, encoding="utf-8")
+            env = {**os.environ, "T": tmp}
+            subprocess.run(["bash", str(path)], check=True, env=env, timeout=60,
+                           capture_output=True, text=True)
+            devices = json.loads((root / "config" / "devices.json").read_text(encoding="utf-8"))
+            cred = (root / "cred.txt").read_text(encoding="utf-8")
+            # Rodar de novo nao pode duplicar.
+            subprocess.run(["bash", str(path)], check=True, env=env, timeout=60,
+                           capture_output=True, text=True)
+            devices_again = json.loads((root / "config" / "devices.json").read_text(encoding="utf-8"))
+            cred_again = (root / "cred.txt").read_text(encoding="utf-8")
+
+        ids = [d["device_id"] for d in devices["devices"]]
+        self.assertIn("chat", ids)
+        chat = [d for d in devices["devices"] if d["device_id"] == "chat"][0]
+        self.assertEqual(chat["output_type"], "none")
+        self.assertTrue(chat["api_key"].startswith("chat_"))
+        # A senha do admin no arquivo de credenciais nao pode ser apagada.
+        self.assertIn("usuario admin / senha X", cred)
+        self.assertIn("chat", cred)
+        # Idempotente.
+        self.assertEqual(len(devices_again["devices"]), len(devices["devices"]))
+        self.assertEqual(cred_again.count("chat_"), 1)
+
+
 class PriorityTests(unittest.TestCase):
     """Texto cede para a voz. E' a regra do chat como "plano gratuito".
 

@@ -30,7 +30,10 @@ logger = logging.getLogger(__name__)
 # Valores aceitos hoje. Nao inventamos um terceiro: enquanto nada no Hub
 # consome outro tipo, oferecer a opcao no painel so' criaria configuracao
 # silenciosamente ignorada.
-OUTPUT_TYPES = ("pipewire_sink", "tcp_socket")
+# ``none`` e' para aparelho que so' consome texto (o chat no navegador). Sem
+# ele, um canal de texto teria que mentir dizendo que toca audio em algum lugar
+# -- e o painel mostraria um seletor de saida que nao significa nada.
+OUTPUT_TYPES = ("pipewire_sink", "tcp_socket", "none")
 
 DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
 MAX_DISPLAY_NAME = 60
@@ -138,7 +141,7 @@ class DeviceEditor:
             unknown = set(changes) - set(USER_FIELDS)
             if unknown:
                 raise ValueError("campo(s) nao editavel(is): " + ", ".join(sorted(unknown)))
-            errors = _validate_changes(changes)
+            errors = _validate_changes(changes, device)
             if errors:
                 raise ValueError("; ".join(errors))
             device.update(changes)
@@ -174,7 +177,7 @@ class DeviceEditor:
                   "playful_enabled": bool(playful_enabled),
                   "output_type": output_type,
                   "output_target": (output_target or "").strip()}
-        errors = _validate_changes({key: device[key] for key in USER_FIELDS})
+        errors = _validate_changes({key: device[key] for key in USER_FIELDS}, device)
         if errors:
             raise ValueError("; ".join(errors))
         _validate_device(device, len(payload["devices"]))
@@ -222,8 +225,14 @@ def _mask_key(api_key: str) -> str:
     return f"{api_key[:4]}{'*' * 8}{api_key[-4:]}"
 
 
-def _validate_changes(changes: dict) -> list[str]:
-    """Confere tipos e limites dos campos editaveis."""
+def _validate_changes(changes: dict, entry: dict | None = None) -> list[str]:
+    """Confere tipos e limites dos campos editaveis.
+
+    ``entry`` e' o aparelho ja' existente (``None`` ao criar). Serve para os
+    campos que so' fazem sentido em conjunto: ``output_target`` vazio e' valido
+    quando o tipo e' ``none``, e o tipo pode estar no proprio ``changes`` ou no
+    aparelho que esta' sendo editado.
+    """
     errors: list[str] = []
     for field, value in changes.items():
         expected = USER_FIELDS.get(field)
@@ -244,8 +253,19 @@ def _validate_changes(changes: dict) -> list[str]:
         elif field == "output_type" and value not in OUTPUT_TYPES:
             errors.append(f"output_type: use {', '.join(OUTPUT_TYPES)}")
         elif field == "output_target":
-            if not value.strip():
-                errors.append("output_target: obrigatorio")
-            elif len(value) > MAX_OUTPUT_TARGET:
+            # O "obrigatorio" e' decidido no fim, sobre o aparelho MESCLADO:
+            # trocar so' o output_type para pipewire_sink deixaria o destino
+            # vazio, e validar campo a campo nao enxerga isso. Um aparelho
+            # ``none`` (o chat) legitimamente nao tem destino.
+            if len(value) > MAX_OUTPUT_TARGET:
                 errors.append(f"output_target: no maximo {MAX_OUTPUT_TARGET} caracteres")
+
+    # Regra conjunta, sobre o resultado final da edicao.
+    merged = dict(entry or {})
+    merged.update(changes)
+    output_type = str(merged.get("output_type") or "")
+    if output_type and output_type != "none" \
+            and not str(merged.get("output_target") or "").strip():
+        if not any(e.startswith("output_target:") for e in errors):
+            errors.append("output_target: obrigatorio quando ha' saida de audio")
     return errors

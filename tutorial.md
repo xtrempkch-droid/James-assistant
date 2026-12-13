@@ -313,7 +313,15 @@ Campos que importam no dia a dia:
 | `enabled: false` | o device recebe 403 em tudo |
 | `greeting_enabled` | toca (ou não) saudação pré-renderizada |
 | `playful_enabled` | libera a categoria de saudações descontraídas |
-| `output_type` / `output_target` | para onde o áudio de resposta vai |
+| `output_type` / `output_target` | para onde o áudio de resposta vai (`none` = só texto) |
+
+`output_type: none` é para aparelho que **não** toca áudio — o caso do
+`device_id: chat`, usado pelo chat do navegador. Nesse tipo, `output_target`
+fica vazio: não há destino a escolher.
+
+O aparelho `chat` existe para o texto ter **janela e histórico próprios**. A
+janela de conversa é por `device_id`; sem ele, a conversa do navegador cairia
+dentro da conversa do primeiro cômodo da lista.
 
 O painel admin não edita devices na v1.0; edição é via arquivo.
 

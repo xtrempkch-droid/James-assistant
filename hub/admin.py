@@ -86,6 +86,11 @@ PRIORITIES_SECTIONS = ("by_model", "by_device", "aging", "retention")
 # esta' na mesma maquina. A variavel de ambiente existe para quem roda o painel
 # em outra porta (teste, ou Hub com --port).
 HUB_URL_ENV = "JAMES_HUB_URL"
+# Aparelho dedicado ao chat por texto. Ter um id proprio e' o que separa a
+# conversa do navegador das conversas faladas dos comodos: a janela e o
+# historico sao por aparelho, entao sem isto o texto cairia dentro da conversa
+# da sala (e a tela mostraria o que foi falado la').
+CHAT_DEVICE_ID = "chat"
 # Nome do cookie/parametro que leva o destino depois do login.
 NEXT_FIELD = "next"
 # Paginas do proprio painel que podem ser destino de um login. A lista mora em
@@ -850,6 +855,18 @@ class AdminState:
         return [str(device["device_id"]) for device in self.chat_devices()
                 if device.get("device_id")]
 
+    def chat_device_id(self) -> str:
+        """Aparelho que o chat por texto usa.
+
+        Prefere o dedicado (``chat``), que tem janela e historico proprios.
+        Sem ele -- configuracao antiga -- cai no primeiro habilitado, para a
+        pagina nao ficar inutil depois de uma atualizacao.
+        """
+        ids = self.chat_device_ids()
+        if CHAT_DEVICE_ID in ids:
+            return CHAT_DEVICE_ID
+        return ids[0] if ids else ""
+
     def chat_conversations(self, device_id: str) -> list[dict]:
         """Conversas do aparelho, da mais recente para a mais antiga.
 
@@ -1579,16 +1596,14 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         username, role, token = session
         devices = self.admin_state.chat_devices()
-        ids = [str(device["device_id"]) for device in devices
-               if device.get("device_id")]
-        selected = ids[0] if ids else ""
+        selected = self.admin_state.chat_device_id()
         self._send_html(200, html_chat({
             "username": username, "role": role,
             "csrf": self.admin_state.make_csrf_token(token),
             "devices": devices,
             "selected_device": selected,
-            # O historico entra ja' renderizado: sem isto a barra lateral
-            # apareceria vazia por um instante em toda abertura de pagina.
+            # O historico entra ja' renderizado: sem isto a pagina apareceria
+            # vazia por um instante em toda abertura.
             "conversations": (self.admin_state.chat_conversations(selected)
                               if selected else []),
         }))

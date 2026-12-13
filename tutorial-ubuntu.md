@@ -280,6 +280,17 @@ partir de `/memoria/raw` — o modelo continua de onde parou.
 > Nenhum pedido de voz espera pelo chat. É o mesmo compromisso de um "chat
 > gratuito": menos texto, menos pressa, e nunca na frente de quem paga.
 
+> ### O chat tem aparelho próprio (`chat`)
+>
+> A janela de conversa e o histórico são **por aparelho**. O chat do navegador
+> usa o `device_id: chat`, que nasce com a instalação — assim o texto tem a
+> própria janela e não se mistura com o que foi falado na sala.
+>
+> No painel, aba **Aparelhos**, ele aparece como `none` em *saída*: é um
+> aparelho **só texto**, sem destino de áudio. Não apague esse aparelho; sem
+> ele a página cai no primeiro cômodo habilitado (funciona, mas divide a
+> conversa).
+
 > **A chave de API não vai para o navegador.** Quem fala com o Hub é o próprio
 > painel, no servidor, com a chave do aparelho que está em `/config/devices.json`.
 > A página recebe só o texto da resposta.
