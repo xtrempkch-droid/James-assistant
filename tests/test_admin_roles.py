@@ -2062,8 +2062,10 @@ class HubLoginTests(unittest.TestCase):
             return achado.group(0)
 
         harness = f"""#!/usr/bin/env bash
+# Sem DRY_RUN de proposito: o install.sh roda com `set -u` e NAO define essa
+# variavel (ela e' do build-image.sh). Defini-la aqui mascarou um
+# "DRY_RUN: unbound variable" que so' apareceu no build de verdade.
 set -euo pipefail
-DRY_RUN=0
 BASE=ubuntu
 CRED_FILE="$T/james-credentials.txt"
 OPT_DIR="{REPO}"

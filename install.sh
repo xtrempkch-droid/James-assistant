@@ -686,10 +686,6 @@ PY
 # Aqui: shell real + senha gerada (registrada em $CRED_FILE, como as outras).
 # Senha ja' existente nao e' tocada: na imagem ela vem do build.
 ensure_hub_login() {
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] garantiria senha e shell de login para o usuario hub\n'
-        return 0
-    fi
     id hub >/dev/null 2>&1 || { warn "usuario hub ausente; pulando login"; return 0; }
 
     local hash shell novo
