@@ -673,6 +673,73 @@ PY
     log "credencial do admin criada ($path); senha em $CRED_FILE"
 }
 
+# Garante que a conta `hub` (console e SSH) possa de fato entrar.
+#
+# Numa maquina instalada por este script -- e nao bootada pela imagem -- a
+# conta era criada por `ensure_user` com `--shell /usr/sbin/nologin` e SEM
+# senha. O operador recebe um credentials.txt dizendo "Usuario: hub / Senha: X"
+# e nenhuma senha entra: o sshd recusa (nao ha senha para conferir) e o
+# `nologin` bloquearia o console de qualquer forma. O sintoma reportado foi
+# exatamente "a senha do credentials.txt nao funciona no ssh", repetido em
+# varias imagens -- o problema nao estava nelas.
+#
+# Aqui: shell real + senha gerada (registrada em $CRED_FILE, como as outras).
+# Senha ja' existente nao e' tocada: na imagem ela vem do build.
+ensure_hub_login() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] garantiria senha e shell de login para o usuario hub\n'
+        return 0
+    fi
+    id hub >/dev/null 2>&1 || { warn "usuario hub ausente; pulando login"; return 0; }
+
+    local hash shell novo
+    hash=$(grep '^hub:' /etc/shadow 2>/dev/null | cut -d: -f2)
+    shell=$(grep '^hub:' /etc/passwd 2>/dev/null | cut -d: -f7)
+
+    # `nologin`/`false` recusam o login ANTES de olhar a senha: com a senha
+    # certa o operador ve' "This account is currently not available".
+    case "$shell" in
+        ""|*/nologin|*/false)
+            case "$BASE" in
+                alpine) novo="/bin/sh" ;;
+                *)      novo="/bin/bash" ;;
+            esac
+            [ -x "$novo" ] || novo="/bin/sh"
+            if usermod -s "$novo" hub 2>/dev/null \
+               || sed -i "/^hub:/s|:[^:]*\$|:${novo}|" /etc/passwd 2>/dev/null; then
+                log "shell de login do usuario hub: $novo"
+            else
+                warn "nao consegui trocar o shell do usuario hub por $novo"
+            fi
+            ;;
+    esac
+
+    # Vazio, `!`, `*` e `!*` sao "conta sem senha" -- nenhuma senha confere.
+    case "$hash" in
+        ""|"!"|"*"|"!*") ;;
+        *)  log "usuario hub ja' tem senha; preservando"; return 0 ;;
+    esac
+
+    local password
+    password="$(james_generate_password 16)"
+    if ! printf 'hub:%s\n' "$password" | chpasswd 2>/dev/null; then
+        warn "nao consegui definir a senha do usuario hub"
+        warn "defina manualmente, como root: passwd hub"
+        return 0
+    fi
+
+    if [ ! -f "$CRED_FILE" ]; then
+        printf '# James-assistant - credenciais geradas nesta instalacao\n' > "$CRED_FILE"
+        chmod 0600 "$CRED_FILE"
+    fi
+    # Mesmo formato da linha do admin: o build-image.sh le' este arquivo com
+    # `sed -n 's/^admin[[:space:]]\+usuario .../'`; manter o padrao evita um
+    # segundo jeito de escrever a mesma coisa.
+    printf 'hub          usuario hub / senha %s\n' "$password" >> "$CRED_FILE"
+
+    log "senha do usuario hub definida (console e SSH); esta' em $CRED_FILE"
+}
+
 # Conta do morador. O painel tem dois papeis: `admin` (a conta raiz acima, que
 # mexe em modelos, contas e rede) e `user` (o morador, que ajusta aparelhos e
 # saudacoes). A conta do morador nasce aqui para o usuario leigo ja' ter um
@@ -1427,6 +1494,7 @@ main() {
     require_root
     ensure_python
     ensure_user
+    ensure_hub_login
     ensure_audio_group
 
     if [ "$SERVICES_ONLY" -eq 1 ]; then

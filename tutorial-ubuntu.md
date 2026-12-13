@@ -139,6 +139,31 @@ Login de root por senha é desabilitado de propósito (acesso só via `hub`).
 passwd hub
 ```
 
+### Se o SSH recusar a senha do `credentials.txt`
+
+Primeiro confira **qual imagem** está rodando — o número aparece no banner do
+console e, sem precisar de senha, no rodapé de `http://<ip>:8090/admin/login`:
+
+```
+Esta máquina: build 2026-12-13T19:28:31Z · commit 67d9d8d
+```
+
+Se não for o mesmo `Build:` do seu `credentials.txt`, a máquina está rodando
+outra imagem e nenhuma senha do arquivo vai entrar. Regrave o pendrive.
+
+Se for a mesma imagem e o SSH ainda recusar, a instalação pode ter sido feita
+com `install.sh` numa versão antiga, que criava a conta `hub` **sem senha e com
+shell `nologin`** — nesse estado nenhuma senha funciona. No console, com a sua
+conta de administrador do sistema:
+
+```bash
+sudo usermod -s /bin/bash hub     # tira o nologin
+sudo passwd hub                   # define uma senha que você conheça
+```
+
+Versões atuais do `install.sh` fazem isso sozinhas e registram a senha gerada em
+`/root/james-credentials.txt`.
+
 ---
 
 ## 5. Colocar o modelo de linguagem (`.gguf`)

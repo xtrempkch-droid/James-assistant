@@ -1954,6 +1954,117 @@ class OperatorPasswordTests(unittest.TestCase):
             self.assertNotIn("systemctl", command)
 
 
+class HubLoginTests(unittest.TestCase):
+    """A conta `hub` tem que poder entrar de verdade.
+
+    Numa maquina instalada por `install.sh` (e nao bootada pela imagem), a conta
+    era criada com `--shell nologin` e sem senha. O operador recebia o
+    credentials.txt dizendo "Usuario: hub / Senha: X" e NENHUMA senha entrava --
+    o relato "a senha do credentials.txt nao funciona no ssh", repetido em
+    varias imagens que estavam corretas.
+    """
+
+    SCRIPT = REPO / "install.sh"
+    HASH_BOM = "$y$j9T$abcdefghijklmnop$qrstuvwxyz0123456789"
+
+    def _rodar(self, shadow_hash: str, shell: str) -> dict:
+        """Executa `ensure_hub_login` com /etc/shadow e /etc/passwd falsos.
+
+        As leituras do script sao `grep '^hub:' /etc/shadow` e equivalentes;
+        aqui `grep` e `cut` sao funcoes do shell que devolvem os fixtures, para
+        nao tocar no /etc de verdade -- e `usermod`/`chpasswd` so' registram.
+        """
+        import subprocess
+        texto = self.SCRIPT.read_text(encoding="utf-8")
+
+        def fonte(nome: str) -> str:
+            import re
+            achado = re.search(rf"^{nome}\(\) \{{.*?^\}}\n", texto, re.S | re.M)
+            self.assertIsNotNone(achado, f"funcao {nome} nao encontrada")
+            return achado.group(0)
+
+        harness = f"""#!/usr/bin/env bash
+set -euo pipefail
+DRY_RUN=0
+BASE=ubuntu
+CRED_FILE="$T/james-credentials.txt"
+OPT_DIR="{REPO}"
+fonte() {{ :; }}
+log() {{ printf 'LOG %s\\n' "$*" >> "$T/saida"; }}
+warn() {{ printf 'WARN %s\\n' "$*" >> "$T/saida"; }}
+id() {{ return 0; }}
+grep() {{
+    case "$2" in
+        /etc/shadow) printf 'hub:{shadow_hash}:20800:0:99999:7:::\\n' ;;
+        /etc/passwd) printf 'hub:x:999:993::/var/lib/hub:{shell}\\n' ;;
+    esac
+}}
+cut() {{ command cut "$@"; }}
+usermod() {{ printf 'USERMOD %s\\n' "$*" >> "$T/saida"; }}
+sed() {{ printf 'SED %s\\n' "$*" >> "$T/saida"; }}
+chpasswd() {{ cat >> "$T/chpasswd"; }}
+{fonte("james_generate_password")}
+{fonte("ensure_hub_login")}
+ensure_hub_login
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "t.sh"
+            script.write_text(harness.replace("$T", tmp), encoding="utf-8")
+            feito = subprocess.run(["bash", str(script)], capture_output=True,
+                                   text=True, timeout=120,
+                                   env={**os.environ, "T": tmp})
+            self.assertEqual(feito.returncode, 0, feito.stderr)
+            saida = (Path(tmp) / "saida")
+            cred = Path(tmp) / "james-credentials.txt"
+            chpasswd = Path(tmp) / "chpasswd"
+            return {
+                "log": saida.read_text(encoding="utf-8") if saida.is_file() else "",
+                "cred": cred.read_text(encoding="utf-8") if cred.is_file() else "",
+                "chpasswd": chpasswd.read_text(encoding="utf-8") if chpasswd.is_file() else "",
+                "stderr": feito.stderr,
+            }
+
+    def test_account_without_password_gets_one_and_a_real_shell(self) -> None:
+        """O caso que quebrou: senha `!` e shell nologin."""
+        r = self._rodar("!", "/usr/sbin/nologin")
+        self.assertIn("USERMOD -s /bin/bash hub", r["log"])
+        self.assertTrue(r["chpasswd"].startswith("hub:"), r["chpasswd"])
+        senha = r["chpasswd"].split(":", 1)[1].strip()
+        self.assertEqual(len(senha), 16)
+        from hub.passwords import has_ambiguous_characters
+        self.assertFalse(has_ambiguous_characters(senha), senha)
+        # A senha em claro precisa ficar registrada para o operador.
+        self.assertIn(f"usuario hub / senha {senha}", r["cred"])
+
+    def test_locked_and_starred_hashes_count_as_no_password(self) -> None:
+        """`*` e `!*` tambem recusam qualquer senha."""
+        for hash_ in ("*", "!*", ""):
+            r = self._rodar(hash_, "/usr/sbin/nologin")
+            self.assertTrue(r["chpasswd"].startswith("hub:"), (hash_, r["chpasswd"]))
+
+    def test_existing_password_is_preserved(self) -> None:
+        """Na imagem a senha vem do build; o instalador nao pode troca-la."""
+        r = self._rodar(self.HASH_BOM, "/bin/bash")
+        self.assertEqual(r["chpasswd"], "")
+        self.assertNotIn("USERMOD", r["log"])
+        self.assertEqual(r["cred"], "")
+        self.assertIn("preservando", r["log"])
+
+    def test_already_good_shell_is_not_touched(self) -> None:
+        """Shell de login ja' valido nao e' reescrito."""
+        r = self._rodar("!", "/bin/sh")
+        self.assertNotIn("USERMOD", r["log"])
+        self.assertNotIn("SED", r["log"])
+        # A senha ausente continua sendo definida.
+        self.assertTrue(r["chpasswd"].startswith("hub:"), r["chpasswd"])
+
+    def test_installer_calls_it_right_after_creating_the_user(self) -> None:
+        """Sem a chamada no fluxo principal, a funcao nao serve de nada."""
+        import re
+        texto = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(texto, r"(?m)^    ensure_user\n    ensure_hub_login\n")
+
+
 class ChatPageTests(FixtureCase):
     """Pagina de conversa: sessao obrigatoria e chave de API que nao vaza.
 
