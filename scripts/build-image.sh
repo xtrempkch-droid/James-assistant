@@ -1122,6 +1122,153 @@ EOF
 # Escreve o .sha256 ao lado da imagem. Usa temp + as_root porque $outdir
 # pode ser root-owned; um redirecionamento direto falha depois que a imagem
 # ja' esta' pronta, o que e' o pior momento possivel para abortar.
+# ---------------------------------------------------------------------------
+# Secure Boot
+# ---------------------------------------------------------------------------
+# `grub-mkrescue` gera um BOOTX64.EFI SEM assinatura. Num firmware com Secure
+# Boot ligado ele e' recusado e a maquina cai no proximo dispositivo de boot --
+# normalmente o disco interno -- sem mostrar nada de util. O sintoma reportado
+# foi "gravei o pendrive e a maquina ignora", com o sistema antigo subindo no
+# lugar da imagem. Nada no console dizia que a midia havia sido rejeitada.
+#
+# A cadeia que o firmware aceita:
+#   shimx64.efi  -- assinado pela Microsoft UEFI CA, que esta' no db do firmware
+#   grubx64.efi  -- assinado pela Canonical; o certificado dela vem embutido no
+#                   shim, entao o shim valida este grub
+#   vmlinuz      -- assinado pela Canonical; e' o kernel que linux-image-generic
+#                   instala, conferido pelo grub
+#
+# Nada aqui e' assinatura propria: so' se usa o que a Canonical ja' assinou.
+
+# Caminhos dos binarios assinados (pacotes shim-signed e grub-efi-amd64-signed).
+signed_shim()  { printf '%s' /usr/lib/shim/shimx64.efi.signed; }
+signed_mok()   { printf '%s' /usr/lib/shim/mmx64.efi; }
+signed_grub()  { printf '%s' /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed; }
+
+# Ha' tudo o que Secure Boot precisa? (nao fatal: sem isso a imagem continua
+# bootando em BIOS e em UEFI com Secure Boot desligado)
+secure_boot_available() {
+    [ -r "$(signed_shim)" ] && [ -r "$(signed_grub)" ]
+}
+
+# Monta o /efi.img assinado. Tamanho em MB: precisa caber shim + grub + config.
+build_signed_efi_image() {
+    local saida="$1" tamanho_mb="${2:-10}"
+    local cfg
+    cfg=$(mktemp)
+    rm -f "$saida"
+    dd if=/dev/zero of="$saida" bs=1M count="$tamanho_mb" status=none || return 1
+    mkfs.vfat -F 16 -n JAMES_BOOT "$saida" >/dev/null 2>&1 \
+        || mkfs.vfat -F 12 -n JAMES_BOOT "$saida" >/dev/null 2>&1 || return 1
+    mmd -i "$saida" ::/EFI ::/EFI/BOOT ::/EFI/ubuntu || return 1
+    mcopy -i "$saida" "$(signed_shim)" ::/EFI/BOOT/BOOTX64.EFI || return 1
+    [ -r "$(signed_mok)" ] && mcopy -i "$saida" "$(signed_mok)" ::/EFI/BOOT/mmx64.efi
+    mcopy -i "$saida" "$(signed_grub)" ::/EFI/BOOT/grubx64.efi || return 1
+    mcopy -i "$saida" "$(signed_grub)" ::/EFI/ubuntu/grubx64.efi || return 1
+    # O prefixo compilado do grub assinado da Canonical e' /EFI/ubuntu: e' este
+    # arquivo que ele le' primeiro. A partir daqui ele acha o menu de verdade,
+    # que esta' na ISO (/boot/grub/grub.cfg), e segue o boot normal.
+    cat > "$cfg" <<'GRUBCFG'
+search --no-floppy --set=root --file /boot/grub/grub.cfg
+configfile /boot/grub/grub.cfg
+GRUBCFG
+    mcopy -i "$saida" "$cfg" ::/EFI/ubuntu/grub.cfg || { rm -f "$cfg"; return 1; }
+    rm -f "$cfg"
+    return 0
+}
+
+# Reescreve a ISO trocando o /efi.img por um assinado.
+#
+# Duas passadas de proposito: a primeira e' o grub-mkrescue de sempre, de onde
+# se extrai o /boot/grub/i386-pc/eltorito.img (o estagio de boot BIOS, que o
+# grub-mkrescue gera com a lista de modulos da versao instalada -- reproduzir
+# essa lista a mao seria fragil). A segunda remonta a ISO com o mesmo conteudo,
+# o mesmo MBR hibrido e a particao EFI assinada.
+harden_iso_for_secure_boot() {
+    local iso="$1" isodir="$2" volid="$3"
+    local tmp efi eltorito mbr montada
+    tmp=$(mktemp -d)
+    efi="$tmp/efi.img"
+    eltorito="$tmp/eltorito.img"
+    mbr="$tmp/boot_hybrid.img"
+    montada="$tmp/iso.img"
+
+    # Estagio BIOS e MBR hibrido, tirados da ISO recem-gerada.
+    if ! xorriso -osirrox on -indev "$iso" \
+            -extract /boot/grub/i386-pc/eltorito.img "$eltorito" >/dev/null 2>&1; then
+        warn "nao consegui extrair o eltorito.img; Secure Boot nao sera' aplicado"
+        rm -rf "$tmp"
+        return 1
+    fi
+    mbr_src=$(ls /usr/lib/grub/i386-pc/boot_hybrid.img 2>/dev/null | head -1)
+    if [ -z "$mbr_src" ] || ! cp "$mbr_src" "$mbr" 2>/dev/null; then
+        warn "boot_hybrid.img ausente (pacote grub-pc-bin); Secure Boot nao sera' aplicado"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    if ! build_signed_efi_image "$efi" 10; then
+        warn "falha ao montar o efi.img assinado; Secure Boot nao sera' aplicado"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    # -append_partition + -appended_part_as_gpt reproduz a estrutura hibrida do
+    # grub-mkrescue (MBR para BIOS, particao EFI para UEFI). O volume EFI agora
+    # tem 10 MB porque o shim+grub assinados nao cabem nos 2,8 MB originais.
+    #
+    # /boot/grub/i386-pc precisa ser enxertado daqui: o grub-mkrescue o coloca
+    # na ISO a partir de /usr/lib/grub (nao esta' no isodir), e sem esses .mod o
+    # grub do BIOS cai em "rescue mode" com "file part_gpt.mod not found". O
+    # eltorito vem DEPOIS para prevalecer sobre o do sistema, se houver.
+    local moddir
+    moddir=$(ls -d /usr/lib/grub/i386-pc 2>/dev/null | head -1)
+    if [ -z "$moddir" ]; then
+        warn "/usr/lib/grub/i386-pc ausente; BIOS perderia os modulos do grub"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    if ! xorriso -as mkisofs -r -V "$volid" \
+            --grub2-mbr "$mbr" \
+            -partition_offset 16 --mbr-force-bootable \
+            -append_partition 2 0xef "$efi" \
+            -appended_part_as_gpt \
+            -iso_mbr_part_type a2a0d0ebe5b9334487c068b6b72699c7 \
+            -c /boot.catalog \
+            -b /boot/grub/i386-pc/eltorito.img -no-emul-boot \
+                -boot-load-size 4 -boot-info-table --grub2-boot-info \
+            -eltorito-alt-boot -e --interval:appended_partition_2:all:: -no-emul-boot \
+            -graft-points \
+            "/boot/grub/i386-pc=$moddir" \
+            "/boot/grub/i386-pc/eltorito.img=$eltorito" \
+            "$isodir" \
+            -o "$montada" >/dev/null 2>&1; then
+        warn "xorriso falhou ao remontar a ISO assinada; mantendo a original"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    if [ ! -s "$montada" ]; then
+        warn "ISO assinada saiu vazia; mantendo a original"
+        rm -rf "$tmp"
+        return 1
+    fi
+
+    # Conferencia objetiva antes de substituir a ISO boa: sem os modulos do
+    # grub o BIOS cai em rescue mode, e isso so' apareceria no boot.
+    if ! xorriso -indev "$montada" -find /boot/grub/i386-pc \
+            -name "part_gpt.mod" 2>/dev/null | grep -q part_gpt.mod; then
+        warn "ISO assinada sem os modulos do grub (BIOS quebraria); mantendo a original"
+        rm -rf "$tmp"
+        return 1
+    fi
+    as_root mv -f "$montada" "$iso" 2>/dev/null || { mv -f "$montada" "$iso"; }
+    rm -rf "$tmp"
+    log "ISO assinada para Secure Boot (shim Canonical + grub Canonical)"
+    return 0
+}
+
 write_sha256() {
     local outdir="$1" target="$2"
     [ "$DRY_RUN" -eq 1 ] && return 0
@@ -1437,6 +1584,19 @@ EOF
     as_root grub-mkrescue -o "$OUTPUT" "$isodir" -- -volid "$volid"
 
     [ -f "$OUTPUT" ] || die "grub-mkrescue nao produziu $OUTPUT"
+
+    # Com Secure Boot ligado o firmware recusa a midia nao assinada e cai no
+    # disco, sem avisar. Aqui a particao EFI e' trocada pela cadeia assinada da
+    # Canonical. Falhar nao aborta: a imagem continua bootavel em BIOS e em
+    # UEFI sem Secure Boot.
+    if secure_boot_available; then
+        harden_iso_for_secure_boot "$OUTPUT" "$isodir" "$volid" \
+            || warn "imagem segue sem assinatura: Secure Boot precisa ser desligado no firmware"
+    else
+        warn "sem shim-signed/grub-efi-amd64-signed: Secure Boot precisa ser desligado no firmware"
+        warn "  instale: shim-signed grub-efi-amd64-signed mtools dosfstools"
+    fi
+
     log "imagem: $(du -h "$OUTPUT" | cut -f1)"
 
     own_output "$OUTPUT"
