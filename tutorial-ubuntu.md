@@ -139,6 +139,36 @@ Login de root por senha é desabilitado de propósito (acesso só via `hub`).
 passwd hub
 ```
 
+### A máquina ignora o pendrive e sobe o sistema antigo
+
+Sintoma: você grava o pendrive, liga a máquina e ela entra no sistema que já
+estava instalado — às vezes sem mensagem nenhuma.
+
+Duas causas, nesta ordem:
+
+1. **Secure Boot ligado no firmware.** Ele recusa mídia não assinada e cai no
+   próximo dispositivo. Desligue o Secure Boot na configuração do firmware
+   (ou use o menu de boot para escolher o pendrive explicitamente).
+2. **Ordem de boot.** Use a tecla de menu de boot (F12, F11, F9, F8 ou Esc,
+   conforme o fabricante) e escolha a entrada USB.
+
+Para confirmar qual dos dois: no console, o banner do James-assistant mostra
+`build <número>`. Se aparecer outro sistema no lugar do `login:` do
+James-assistant, o pendrive não foi lido.
+
+Se você **precisa** de Secure Boot, dá para gerar a imagem assinada com a
+cadeia da Canonical:
+
+```bash
+JAMES_SECURE_BOOT=1 bash scripts/build-image.sh --base ubuntu --profile cpu-only ...
+```
+
+Ela exige `shim-signed grub-efi-amd64-signed mtools dosfstools`, e o volume EFI
+cresce de 2,8 MB para 10 MB. **Grave essa variante em DVD ou em mídia do
+tamanho exato da imagem**: em pendrive maior que a imagem, a área de dados da
+ISO fica sobreposta à partição EFI e o casper não encontra o sistema. Por isso
+ela é opcional e o padrão é a imagem sem assinatura.
+
 ### Se o SSH recusar a senha do `credentials.txt`
 
 Primeiro confira **qual imagem** está rodando — o número aparece no banner do

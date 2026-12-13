@@ -1585,16 +1585,26 @@ EOF
 
     [ -f "$OUTPUT" ] || die "grub-mkrescue nao produziu $OUTPUT"
 
-    # Com Secure Boot ligado o firmware recusa a midia nao assinada e cai no
-    # disco, sem avisar. Aqui a particao EFI e' trocada pela cadeia assinada da
-    # Canonical. Falhar nao aborta: a imagem continua bootavel em BIOS e em
-    # UEFI sem Secure Boot.
-    if secure_boot_available; then
-        harden_iso_for_secure_boot "$OUTPUT" "$isodir" "$volid" \
-            || warn "imagem segue sem assinatura: Secure Boot precisa ser desligado no firmware"
-    else
-        warn "sem shim-signed/grub-efi-amd64-signed: Secure Boot precisa ser desligado no firmware"
-        warn "  instale: shim-signed grub-efi-amd64-signed mtools dosfstools"
+    # Secure Boot (JAMES_SECURE_BOOT=1) troca a particao EFI por uma assinada
+    # pela Canonical. Fica DESLIGADO por padrao porque, para caber o
+    # shim+grub assinados, o volume EFI precisa crescer de 2,8 MB para 10 MB --
+    # e a ISO remontada com esse layout, quando gravada em pendrive MAIOR que a
+    # imagem, deixa a area de dados da ISO sobreposta a particao EFI: o casper
+    # nao consegue ler /casper e a maquina cai em "Unable to find a medium".
+    # O layout do grub-mkrescue (padrao daqui) foi testado em pendrive de
+    # 7,4 GB nos tres modos de boot e nao tem esse problema.
+    if [ "${JAMES_SECURE_BOOT:-0}" = "1" ]; then
+        if secure_boot_available; then
+            if harden_iso_for_secure_boot "$OUTPUT" "$isodir" "$volid"; then
+                warn "imagem assinada: use em DVD ou em midia do tamanho exato da"
+                warn "imagem. Em pendrive maior, o casper pode nao achar o sistema."
+            else
+                warn "falha ao assinar; imagem padrao (Secure Boot precisa estar off)"
+            fi
+        else
+            warn "JAMES_SECURE_BOOT=1 mas faltam as ferramentas:"
+            warn "  shim-signed grub-efi-amd64-signed mtools dosfstools"
+        fi
     fi
 
     log "imagem: $(du -h "$OUTPUT" | cut -f1)"
