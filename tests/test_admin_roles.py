@@ -1881,6 +1881,84 @@ class ImageCredentialsTests(unittest.TestCase):
         self.assertEqual(feito.stdout, "")
 
 
+class ImageHubPasswordTests(unittest.TestCase):
+    """A senha do hub registrada DENTRO da imagem tem que ser a senha real.
+
+    `install.sh` roda no chroot antes de `set_image_accounts`. Desde que o
+    instalador passou a garantir o login do hub, ele grava a propria senha em
+    /root/james-credentials.txt -- e `set_image_accounts` a substitui logo
+    depois. Sem atualizar o arquivo, o operador que faz
+    `sudo cat /root/james-credentials.txt` leria uma senha que nao entra,
+    exatamente o defeito que este trabalho todo tenta eliminar.
+    """
+
+    SCRIPT = REPO / "scripts" / "build-image.sh"
+
+    def _rodar(self, cred_inicial: str) -> str:
+        """Executa `set_image_accounts` com um chroot_exec que age no rootfs."""
+        import re
+        import subprocess
+        texto = self.SCRIPT.read_text(encoding="utf-8")
+        achado = re.search(r"^set_image_accounts\(\) \{.*?^\}\n", texto, re.S | re.M)
+        self.assertIsNotNone(achado, "set_image_accounts nao encontrada")
+        harness = "\n".join([
+            "#!/usr/bin/env bash", "set -euo pipefail", "DRY_RUN=0",
+            "warn() { printf 'WARN %s\\n' \"$*\" >&2; }",
+            "log() { :; }",
+            # Reescreve os caminhos absolutos para dentro do rootfs de teste e
+            # executa: o efeito e' o de um chroot para os arquivos que importam.
+            'chroot_exec() {',
+            '  local raiz="$1"; shift',
+            '  local cmd="$1"',
+            '  cmd="${cmd//\\/root\\//$raiz/root/}"',
+            '  cmd="${cmd//\\/etc\\//$raiz/etc/}"',
+            '  bash -c "$cmd"',
+            '}',
+            achado.group(0),
+            'set_image_accounts "$T/rootfs" "SENHA_FINAL_DO_BUILD"',
+            "",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rootfs"
+            (root / "root").mkdir(parents=True)
+            (root / "etc").mkdir(parents=True)
+            (root / "bin").mkdir()
+            (root / "bin" / "bash").write_text("", encoding="utf-8")
+            (root / "root" / "james-credentials.txt").write_text(
+                cred_inicial, encoding="utf-8")
+            script = Path(tmp) / "t.sh"
+            script.write_text(harness, encoding="utf-8")
+            feito = subprocess.run(["bash", str(script)], capture_output=True,
+                                   text=True, timeout=60,
+                                   env={**os.environ, "T": tmp})
+            self.assertEqual(feito.returncode, 0, feito.stderr)
+            return (root / "root" / "james-credentials.txt").read_text(encoding="utf-8")
+
+    def test_overwrites_the_password_left_by_install_sh(self) -> None:
+        """O caso real: install.sh grava a senha dele, o build troca."""
+        gerado = self._rodar("admin        usuario admin / senha PAINEL\n"
+                             "hub          usuario hub / senha SENHA_DO_INSTALL\n")
+        self.assertIn("SENHA_FINAL_DO_BUILD", gerado)
+        self.assertNotIn("SENHA_DO_INSTALL", gerado)
+        self.assertIn("PAINEL", gerado, "a senha do painel nao pode ser tocada")
+
+    def test_appends_when_the_file_has_no_hub_line(self) -> None:
+        """Imagem sem a linha do hub: acrescenta em vez de ficar muda."""
+        gerado = self._rodar("admin        usuario admin / senha PAINEL\n")
+        self.assertIn("SENHA_FINAL_DO_BUILD", gerado)
+        self.assertIn("PAINEL", gerado)
+
+    def test_header_line_is_not_mistaken_for_the_hub_account(self) -> None:
+        """O cabecalho do arquivo tambem comeca com '#'; nada de casar por engano."""
+        gerado = self._rodar(
+            "# James-assistant - credenciais geradas nesta instalacao\n"
+            "admin        usuario admin / senha PAINEL\n")
+        linhas_hub = [l for l in gerado.splitlines() if l.startswith("hub ")]
+        self.assertEqual(len(linhas_hub), 1, gerado)
+        self.assertIn("SENHA_FINAL_DO_BUILD", linhas_hub[0])
+        self.assertIn("credenciais geradas", gerado)
+
+
 class OperatorPasswordTests(unittest.TestCase):
     """Toda senha que o operador precisa DIGITAR sai de ``hub.passwords``.
 

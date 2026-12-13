@@ -992,6 +992,25 @@ set_image_accounts() {
     chroot_exec "$rootfs" "printf 'hub:%s\\n' '$password' | chpasswd" \
         || warn "nao consegui definir a senha do usuario hub"
 
+    # A senha FINAL do hub tem que estar no arquivo que o operador le' dentro
+    # da maquina. O install.sh roda antes desta funcao e, desde que passou a
+    # garantir o login do hub, grava a senha que ele mesmo gerou -- que esta'
+    # prestes a ser substituida aqui. Sem esta atualizacao o arquivo diria uma
+    # senha e o sistema teria outra, que e' exatamente o defeito que motivou
+    # todo o trabalho de identificacao da imagem.
+    local cred="$rootfs/root/james-credentials.txt"
+    if [ -d "$rootfs/root" ]; then
+        if [ -f "$cred" ] && grep -q '^hub[[:space:]]' "$cred" 2>/dev/null; then
+            chroot_exec "$rootfs" \
+                "sed -i '/^hub[[:space:]]/s|senha .*|senha $password|' /root/james-credentials.txt" \
+                2>/dev/null || warn "nao consegui atualizar a senha do hub em /root/james-credentials.txt"
+        else
+            chroot_exec "$rootfs" \
+                "printf 'hub          usuario hub / senha %s\\n' '$password' >> /root/james-credentials.txt && chmod 0600 /root/james-credentials.txt" \
+                2>/dev/null || warn "nao consegui registrar a senha do hub em /root/james-credentials.txt"
+        fi
+    fi
+
     # nologin impede login interativo mesmo com senha correta.
     #
     # O sed usa ENDERECO (/^hub:/) em vez de um padrao com 6 grupos de
