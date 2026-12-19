@@ -1,0 +1,4 @@
+▁direita :2.0 #0.25 @direita
+▁esquerda :2.0 #0.25 @esquerda
+▁frente :2.0 #0.25 @frente
+▁pare :2.0 #0.25 @pare

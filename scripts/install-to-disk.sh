@@ -1,34 +1,33 @@
 #!/bin/bash
-# James-assistant -- instala o sistema que esta rodando num disco interno.
+# James-assistant -- leva o sistema para um disco interno.
 #
-# Por que existe: as imagens distribuidas sao um sistema COMPLETO que roda de
-# onde foi gravado. Gravar o .img num pendrive nao instala nada no HD - so'
-# faz o sistema rodar do pendrive. O operador precisa copiar o sistema para o
-# disco, e fazer isso na mao exige dd + saber recriar no' de device (nao ha
-# udev nesta imagem) + e2fsck + crescer a particao. Numa maquina offline nao
-# ha' como instalar ferramenta que falte.
+# Dois modos, escolhidos sozinhos:
+#
+#   live (imagem Ubuntu, bootada do pendrive)
+#       A raiz NAO esta' num disco: e' um overlay sobre a squashfs da midia.
+#       "Instalar no disco" significa criar as particoes (GPT), copiar o
+#       sistema para uma raiz ext4, gravar o boot (GRUB no MBR para BIOS e um
+#       ESP com BOOTX64.EFI para UEFI) e escrever o fstab. O pendrive nao e'
+#       tocado.
+#
+#   disco (imagem Alpine, ou sistema ja' instalado)
+#       A raiz e' uma particao real de um disco. "Instalar no disco" e' uma
+#       copia crua desse disco para o alvo, seguida de e2fsck, crescimento da
+#       particao/filesystem e conferencia do boot.
 #
 # Uso:
-#   sudo james-install-to-disk.sh                 # modo interativo (recomendado)
-#   sudo james-install-to-disk.sh --target /dev/sda
-#   sudo james-install-to-disk.sh --target /dev/sda --yes
-#   sudo james-install-to-disk.sh --target /dev/sda --dry-run
-#
-# O que faz:
-#   1. descobre de qual disco o sistema esta' rodando (NUNCA escreve nele)
-#   2. confere o alvo: disco inteiro, nao montado, grande o suficiente
-#   3. pede confirmacao digitada (o disco de destino sera' APAGADO)
-#   4. dd do disco de origem para o alvo
-#   5. rele a tabela, recria o no' da particao (sem udev), e2fsck no destino
-#   6. cresce particao + filesystem para ocupar o disco todo
-#   7. confere o boot (MBR, ldlinux, ESP) e mostra o que fazer depois
+#   sudo james-install-to-disk                    # modo interativo
+#   sudo james-install-to-disk --target /dev/sda
+#   sudo james-install-to-disk --list
+#   sudo james-install-to-disk --target /dev/sda --yes
+#   sudo james-install-to-disk --target /dev/sda --dry-run
 #
 # Exit: 0 ok | 1 uso | 2 pre-requisito | 3 falha na copia/verificacao
 #      4 recusado por seguranca (alvo perigoso) | 5 cancelado pelo operador
 
 set -u
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="2.0.0"
 
 EXIT_OK=0
 EXIT_USAGE=1
@@ -42,8 +41,13 @@ ASSUME_YES=0
 DRY_RUN=0
 REBOOT_AFTER=0
 FORCE=0
+LIST_ONLY=0
 
 CONFIRM_WORD="APAGAR"
+
+# Onde o instalador da imagem Ubuntu guarda o ESP pronto (gerado no build).
+ESP_IMG="/usr/share/james-install/esp.img"
+ROOT_LABEL="JAMESROOT"
 
 log()  { printf '%s [INFO]  %s\n'  "$(date +%H:%M:%S)" "$*" >&2; }
 warn() { printf '%s [AVISO] %s\n'  "$(date +%H:%M:%S)" "$*" >&2; }
@@ -52,12 +56,12 @@ die()  { local code="$1"; shift; err "$*"; exit "$code"; }
 
 usage() {
     cat <<'USAGE'
-james-install-to-disk.sh -- instala o James-assistant num disco interno
+james-install-to-disk -- instala o James-assistant num disco interno
 
 Uso:
-  sudo james-install-to-disk.sh                     modo interativo
-  sudo james-install-to-disk.sh --target /dev/sda   alvo explicito
-  sudo james-install-to-disk.sh --list              lista discos candidatos
+  sudo james-install-to-disk                     modo interativo
+  sudo james-install-to-disk --target /dev/sda   alvo explicito
+  sudo james-install-to-disk --list              lista discos candidatos
 
 Opcoes:
   --target <dev>   disco de destino (ex.: /dev/sda). Precisa ser o DISCO,
@@ -65,7 +69,7 @@ Opcoes:
   --yes            nao pede confirmacao (use com cuidado)
   --dry-run        mostra o que faria, sem escrever nada
   --reboot         reinicia ao terminar
-  --force          permite alvo que ja' tem tabela/particoes montadas
+  --force          permite alvo que ja' tem particao montada
   --version        mostra a versao
   --help           esta ajuda
 
@@ -95,6 +99,34 @@ parse_args() {
 }
 
 # ---------------------------------------------------------------------------
+# modos de execucao
+# ---------------------------------------------------------------------------
+
+# A raiz e' overlay sobre uma midia somente-leitura? E' a imagem Ubuntu live.
+is_live_ubuntu() {
+    local fstype
+    fstype=$(findmnt -no FSTYPE / 2>/dev/null || echo "")
+    [ "$fstype" = "overlay" ] || return 1
+    [ -d /rofs ] || [ -d /cdrom ] || [ -d /run/live ]
+}
+
+# Disco de onde o sistema live esta' rodando (o pendrive/midia).
+live_medium_disk() {
+    local src
+    src=$(findmnt -no SOURCE /cdrom 2>/dev/null || echo "")
+    case "$src" in
+        /dev/*) split_dev "$src" | cut -d' ' -f1; return 0 ;;
+    esac
+    if [ -e /dev/disk/by-label/writable ]; then
+        src=$(readlink -f /dev/disk/by-label/writable 2>/dev/null || echo "")
+        case "$src" in
+            /dev/*) split_dev "$src" | cut -d' ' -f1; return 0 ;;
+        esac
+    fi
+    printf ''
+}
+
+# ---------------------------------------------------------------------------
 # descoberta de discos
 # ---------------------------------------------------------------------------
 
@@ -110,18 +142,27 @@ split_dev() {
     printf '%s %s' "$disk" "${part:--}"
 }
 
+# Caminho da particao N do disco (sem depender de udev ter criado o no').
+part_path() {
+    local disk="$1" num="$2" base
+    base=$(basename "$disk")
+    case "$base" in
+        *[0-9]) printf '/dev/%sp%s' "$base" "$num" ;;
+        *)      printf '/dev/%s%s' "$base" "$num" ;;
+    esac
+}
+
 # Disco onde o sistema em execucao mora.
 source_disk() {
+    if is_live_ubuntu; then
+        live_medium_disk
+        return 0
+    fi
     local src
     src=$(findmnt -no SOURCE / 2>/dev/null || echo "")
     case "$src" in
         /dev/*) split_dev "$src" | cut -d' ' -f1 ;;
-        *)
-            # overlay/squashfs (live Debian/Ubuntu): a raiz nao esta' num
-            # disco, entao nao ha' origem para copiar. Quem usa aquelas
-            # imagens tem o instalador do Debian, nao este script.
-            printf ''
-            ;;
+        *)      printf '' ;;
     esac
 }
 
@@ -162,7 +203,13 @@ show_disks() {
         model=$(cat "$(readlink -f "/sys/block/$(basename "$d")")/device/model" 2>/dev/null | sed 's/ *$//')
         [ -n "$model" ] || model="-"
         note=""
-        [ "$d" = "$src" ] && note="<- sistema rodando (nao usar)"
+        if [ "$d" = "$src" ]; then
+            if is_live_ubuntu; then
+                note="<- midia ao vivo (nao usar)"
+            else
+                note="<- sistema rodando (nao usar)"
+            fi
+        fi
         printf '%-14s %8s GB  %-28s %s\n' "$d" "$size" "${model:--}" "$note"
     done
 }
@@ -188,7 +235,6 @@ validate_target() {
 
     [ -n "$target" ] || die "$EXIT_USAGE" "informe o disco de destino (--target /dev/sdX) ou use --list"
 
-    # Aceitar o caminho como veio, mas comparar por realpath.
     [ -b "$target" ] || die "$EXIT_PREREQ" "$target nao existe ou nao e' dispositivo de bloco"
 
     # Precisa ser o DISCO, nao uma particao. /dev/sda1 e' particao.
@@ -208,10 +254,23 @@ validate_target() {
 
     # O erro mais caro possivel: copiar o disco para ele mesmo.
     if [ "$(readlink -f "$target")" = "$(readlink -f "$src")" ]; then
+        if is_live_ubuntu; then
+            die "$EXIT_UNSAFE" "$target e' a midia ao vivo ($src). Escolha o disco interno."
+        fi
         die "$EXIT_UNSAFE" "$target e' o disco que esta' rodando AGORA ($src). Escolha outro."
     fi
 
-    # Disco que hospeda /boot ou a ESP tambem nao pode.
+    # No live Ubuntu, a midia pode vir montada como /cdrom; tambem nao pode.
+    for cur in $(awk '$2 == "/cdrom" || $2 == "/rofs" || $2 == "/cow" {print $1}' /proc/mounts 2>/dev/null); do
+        case "$cur" in
+            /dev/*)
+                [ "$(split_dev "$cur" | cut -d' ' -f1)" = "$target" ] && \
+                    die "$EXIT_UNSAFE" "$target hospeda $cur, que esta' em uso. Escolha outro."
+                ;;
+        esac
+    done
+
+    # Disco que hospeda /boot ou a ESP tambem nao pode (sistema instalado).
     for cur in $(awk '$2 == "/boot" || $2 == "/boot/efi" || $2 == "/efi" {print $1}' /proc/mounts 2>/dev/null); do
         case "$cur" in
             /dev/*)
@@ -249,7 +308,11 @@ confirm_destruction() {
     local tgt="$1" ans
 
     warn "ATENCAO: TUDO em $tgt sera' APAGADO"
-    warn "  origem : $SOURCE ($(human_gb "$SRC_SECTORS") GB, sistema rodando)"
+    if is_live_ubuntu; then
+        warn "  origem : midia ao vivo $SOURCE ($(human_gb "$SRC_SECTORS") GB, nao sera' alterada)"
+    else
+        warn "  origem : $SOURCE ($(human_gb "$SRC_SECTORS") GB, sistema rodando)"
+    fi
     warn "  destino: $tgt ($(human_gb "$TGT_SECTORS") GB)"
     echo "" >&2
 
@@ -280,8 +343,166 @@ confirm_destruction() {
 }
 
 # ---------------------------------------------------------------------------
-# copia
+# modo live (Ubuntu): instalacao de verdade no disco
 # ---------------------------------------------------------------------------
+
+# Relê a tabela do alvo e garante que os nos das particoes existam.
+reread_partitions() {
+    local tgt="$1" base p devnode mm
+    base=$(basename "$tgt")
+    blockdev --rereadpt "$tgt" >/dev/null 2>&1 || partx -u "$tgt" >/dev/null 2>&1 || true
+    sleep 1
+    for p in 1 2 3 4 5; do
+        [ -r "/sys/class/block/${base}${p}/dev" ] || continue
+        devnode="/dev/${base}${p}"
+        if [ ! -b "$devnode" ]; then
+            mm=$(cat "/sys/class/block/${base}${p}/dev")
+            mknod "$devnode" b "${mm%%:*}" "${mm##*:}" 2>/dev/null || true
+            [ -b "$devnode" ] && log "no' criado: $devnode (${mm})"
+        fi
+    done
+}
+
+# Cria a tabela GPT do instalador:
+#   1. BIOS boot  (1 MiB)  -- o grub-install i386-pc embute o core.img aqui
+#   2. ESP        (32 MiB) -- recebe o esp.img pronto do build
+#   3. raiz       (resto)  -- ext4 rotulado JAMESROOT
+partition_for_install() {
+    local tgt="$1"
+
+    log "criando a tabela GPT em $tgt"
+    if ! sfdisk --quiet "$tgt" >/dev/null 2>&1 <<'SF'
+label: gpt
+unit: sectors
+first-lba: 2048
+start=2048, size=2048, type=21686148-6449-6E6F-744E-656564454649, name="BIOS boot"
+start=4096, size=65536, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="james-root"
+SF
+    then
+        die "$EXIT_FAIL" "sfdisk falhou ao particionar $tgt"
+    fi
+
+    reread_partitions "$tgt"
+
+    local esp root
+    esp=$(part_path "$tgt" 2)
+    root=$(part_path "$tgt" 3)
+    [ -b "$esp" ]  || die "$EXIT_FAIL" "a particao EFI ($esp) nao apareceu em $tgt"
+    [ -b "$root" ] || die "$EXIT_FAIL" "a particao raiz ($root) nao apareceu em $tgt"
+}
+
+# Instala o sistema que esta' rodando (live) no disco alvo.
+install_live_ubuntu() {
+    local tgt="$1" mnt esp root kver grub_ok=0
+
+    [ -r "$ESP_IMG" ] || die "$EXIT_PREREQ" "esp.img ausente em $ESP_IMG (imagem sem o instalador de disco?)"
+
+    local tool
+    for tool in sfdisk mkfs.ext4 rsync dd mount umount; do
+        command -v "$tool" >/dev/null 2>&1 \
+            || die "$EXIT_PREREQ" "$tool nao encontrado (pacote util-linux/e2fsprogs/rsync)"
+    done
+
+    partition_for_install "$tgt"
+    esp=$(part_path "$tgt" 2)
+    root=$(part_path "$tgt" 3)
+
+    log "gravando o ESP em $esp"
+    dd if="$ESP_IMG" of="$esp" bs=1M conv=fsync status=none \
+        || die "$EXIT_FAIL" "falha ao gravar o ESP em $esp"
+
+    log "formatando a raiz em $root (ext4, rotulo $ROOT_LABEL)"
+    mkfs.ext4 -q -F -L "$ROOT_LABEL" "$root" \
+        || die "$EXIT_FAIL" "mkfs.ext4 falhou em $root"
+
+    mnt="/mnt/james-install"
+    mkdir -p "$mnt" || true
+    mount "$root" "$mnt" || die "$EXIT_FAIL" "nao consegui montar $root em $mnt"
+
+    log "copiando o sistema para $root (pode levar alguns minutos)"
+    if ! rsync -aHAX --numeric-ids \
+            --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' \
+            --exclude='/run/*' --exclude='/tmp/*' --exclude='/mnt/*' \
+            --exclude='/media/*' --exclude='/cdrom' --exclude='/rofs' \
+            --exclude='/cow' --exclude='/lost+found' \
+            / "$mnt/" >/tmp/james-install-rsync.log 2>&1; then
+        tail -5 /tmp/james-install-rsync.log | sed 's/^/         /' >&2
+        umount "$mnt" 2>/dev/null || true
+        die "$EXIT_FAIL" "rsync falhou ao copiar o sistema (ver /tmp/james-install-rsync.log)"
+    fi
+    log "copia concluida"
+
+    # fstab: raiz por rotulo (nao depende de UUID gerado no mkfs).
+    cat > "$mnt/etc/fstab" <<FSTAB
+# James-assistant -- sistema de arquivos do disco instalado
+LABEL=$ROOT_LABEL  /  ext4  errors=remount-ro  0 1
+FSTAB
+
+    # hostname/hosts: o rootfs herdou o nome do container do build.
+    echo "james-assistant" > "$mnt/etc/hostname"
+    if ! grep -q "james-assistant" "$mnt/etc/hosts" 2>/dev/null; then
+        printf '127.0.1.1\tjames-assistant\n' >> "$mnt/etc/hosts"
+    fi
+    # machine-id vazio: systemd gera um novo no primeiro boot.
+    : > "$mnt/etc/machine-id" 2>/dev/null || true
+
+    # Kernel/initrd usados pelo menu do GRUB (o nome real, nao o symlink).
+    kver=$(ls "$mnt/boot" 2>/dev/null | sed -n 's/^vmlinuz-\(.*\)$/\1/p' | sort -V | tail -1)
+    [ -n "$kver" ] || { umount "$mnt" 2>/dev/null || true; die "$EXIT_FAIL" "kernel nao encontrado em $mnt/boot"; }
+
+    mkdir -p "$mnt/boot/grub"
+    cat > "$mnt/boot/grub/grub.cfg" <<GRUBCFG
+set default=0
+set timeout=3
+
+menuentry "James-assistant" {
+    search --no-floppy --file --set=root /boot/vmlinuz-$kver
+    linux /boot/vmlinuz-$kver root=LABEL=$ROOT_LABEL ro console=tty0 console=ttyS0,115200n8
+    initrd /boot/initrd.img-$kver
+}
+GRUBCFG
+
+    # BIOS: o grub-install escreve o MBR (boot.img) e embute o core.img na
+    # particao BIOS boot. Sem ele o UEFI continua bootando pelo ESP.
+    if command -v grub-install >/dev/null 2>&1; then
+        if grub-install --target=i386-pc --boot-directory="$mnt/boot" \
+                --modules="part_gpt part_msdos ext2 fat search search_fs_file search_label configfile normal linux gzio" \
+                --no-extra-removable "$tgt" >/tmp/james-install-grub.log 2>&1; then
+            log "GRUB gravado no MBR (boot por BIOS)"
+            grub_ok=1
+        else
+            tail -5 /tmp/james-install-grub.log | sed 's/^/         /' >&2
+            warn "grub-install falhou; o boot por BIOS nao vai funcionar (o UEFI sim)"
+        fi
+    else
+        warn "grub-install ausente na imagem; boot por BIOS nao vai funcionar (o UEFI sim)"
+    fi
+
+    sync
+    umount "$mnt" || die "$EXIT_FAIL" "falha ao desmontar $mnt"
+
+    # Conferencia do que ficou no disco.
+    if [ "$(blkid -o value -s LABEL "$root" 2>/dev/null)" != "$ROOT_LABEL" ]; then
+        warn "o rotulo da raiz nao apareceu como $ROOT_LABEL (confira com blkid $root)"
+    else
+        log "raiz ok: $root ext4 rotulo $ROOT_LABEL"
+    fi
+    if [ "$(blkid -o value -s TYPE "$esp" 2>/dev/null)" = "vfat" ]; then
+        log "ESP ok: $esp (vfat)"
+    else
+        warn "ESP sem vfat reconhecido em $esp"
+    fi
+    [ "$grub_ok" -eq 1 ] && log "boot BIOS ok (MBR + core.img)"
+    log "boot UEFI ok (BOOTX64.EFI no ESP em $ROOT_LABEL)"
+
+    return "$EXIT_OK"
+}
+
+# ---------------------------------------------------------------------------
+# modo disco (Alpine / sistema ja' instalado): copia crua
+# ---------------------------------------------------------------------------
+
 copy_disk() {
     local src="$1" tgt="$2"
 
@@ -307,7 +528,6 @@ refresh_partitions() {
     blockdev --rereadpt "$tgt" >/dev/null 2>&1 || partx -u "$tgt" >/dev/null 2>&1 || true
     sleep 1
 
-    # Garante os nos existentes na tabela.
     local p mm
     for p in $(seq 1 4); do
         [ -r "/sys/class/block/${base}${p}/dev" ] || continue
@@ -323,8 +543,6 @@ refresh_partitions() {
     fi
 }
 
-# A copia foi feita com o sistema em uso, entao o fs do destino nao esta'
-# necessariamente consistente. e2fsck -f -y corrige contadores.
 check_target_fs() {
     local tgt="$1" base part
     base=$(basename "$tgt")
@@ -335,13 +553,10 @@ check_target_fs() {
         return 0
     }
     log "e2fsck em /dev/${base}${part} (a copia foi feita com o sistema em uso)"
-    # -y responde sim; nao e' fatal: se o fs estiver bom, sai 0.
     e2fsck -f -y "/dev/${base}${part}" >/tmp/james-install-e2fsck.log 2>&1 || true
     tail -3 /tmp/james-install-e2fsck.log | sed 's/^/         /' >&2
 }
 
-# Cresce particao 2 + filesystem para o disco inteiro. Mesma logica de
-# scripts/growroot.sh, mas aqui o fs esta' DESMONTADO (mais seguro ainda).
 grow_target() {
     local tgt="$1" base part
     base=$(basename "$tgt")
@@ -388,13 +603,11 @@ grow_target() {
     fi
 }
 
-# Confere que o que foi escrito realmente inicia.
 verify_boot() {
     local tgt="$1" base part ok=0
     base=$(basename "$tgt")
     part=$(split_dev "${tgt}2" | cut -d' ' -f2)
 
-    # 1) assinatura MBR (55 AA nos bytes 510-511)
     local sig
     sig=$(dd if="$tgt" bs=1 skip=510 count=2 status=none 2>/dev/null | od -An -tx1 | tr -d ' \n')
     if [ "$sig" = "55aa" ]; then
@@ -404,7 +617,6 @@ verify_boot() {
         ok=1
     fi
 
-    # 2) conteudo da particao raiz
     local mnt=/mnt/james-verify
     mkdir -p "$mnt" 2>/dev/null || true
     if mount -o ro "/dev/${base}${part}" "$mnt" 2>/dev/null; then
@@ -417,7 +629,6 @@ verify_boot() {
         warn "nao consegui montar /dev/${base}${part} para conferir o conteudo"
     fi
 
-    # 3) ESP / UEFI
     if [ -b "/dev/${base}1" ] && mount -o ro "/dev/${base}1" "$mnt" 2>/dev/null; then
         if [ -f "$mnt/EFI/BOOT/BOOTX64.EFI" ]; then
             log "UEFI ok (EFI/BOOT/BOOTX64.EFI na ESP)"
@@ -446,13 +657,12 @@ main() {
     [ "$(id -u)" -eq 0 ] || die "$EXIT_PREREQ" "precisa de root (use sudo)"
 
     for tool in findmnt sfdisk dd blockdev; do
-        command -v "$tool" >/dev/null 2>&1 || die "$EXIT_PREREQ" "$tool nao encontrado (pacote util-linux)"
+        command -v "$tool" >/dev/null 2>&1 || die "$EXIT_PREREQ" "$tool nao encontrado (pacote util-linux/fdisk)"
     done
 
     SOURCE=""; SRC_SECTORS=0; TGT_SECTORS=0
-    log "james-install-to-disk.sh v$SCRIPT_VERSION"
+    log "james-install-to-disk v$SCRIPT_VERSION"
 
-    # Modo interativo: sem --target, mostra os discos e pergunta.
     if [ -z "$TARGET" ]; then
         show_disks
         echo "" >&2
@@ -465,17 +675,27 @@ main() {
     confirm_destruction "$TARGET"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] copiaria %s -> %s (%s GB)\n' "$SOURCE" "$TARGET" "$(human_gb "$SRC_SECTORS")"
-        printf '[dry-run] rodaria e2fsck, cresceria particao e resize2fs\n'
-        printf '[dry-run] conferiria MBR, kernel e ESP\n'
+        if is_live_ubuntu; then
+            printf '[dry-run] criaria GPT em %s (BIOS boot + ESP 32M + raiz ext4 %s)\n' "$TARGET" "$ROOT_LABEL"
+            printf '[dry-run] gravaria %s no ESP e copiaria o sistema live para a raiz\n' "$ESP_IMG"
+            printf '[dry-run] rodaria grub-install (BIOS) e escreveria fstab/hostname/grub.cfg\n'
+        else
+            printf '[dry-run] copiaria %s -> %s (%s GB)\n' "$SOURCE" "$TARGET" "$(human_gb "$SRC_SECTORS")"
+            printf '[dry-run] rodaria e2fsck, cresceria particao e resize2fs\n'
+            printf '[dry-run] conferiria MBR, kernel e ESP\n'
+        fi
         return "$EXIT_OK"
     fi
 
-    copy_disk "$SOURCE" "$TARGET"
-    refresh_partitions "$TARGET"
-    check_target_fs "$TARGET"
-    grow_target "$TARGET"
-    verify_boot "$TARGET" || die "$EXIT_FAIL" "a copia foi feita mas a verificacao de boot falhou; NAO reinicie ainda"
+    if is_live_ubuntu; then
+        install_live_ubuntu "$TARGET" || return "$EXIT_FAIL"
+    else
+        copy_disk "$SOURCE" "$TARGET"
+        refresh_partitions "$TARGET"
+        check_target_fs "$TARGET"
+        grow_target "$TARGET"
+        verify_boot "$TARGET" || die "$EXIT_FAIL" "a copia foi feita mas a verificacao de boot falhou; NAO reinicie ainda"
+    fi
 
     echo "" >&2
     echo "============================================================" >&2
@@ -487,7 +707,7 @@ main() {
     echo " PROXIMOS PASSOS" >&2
     echo "   1. desligue a maquina" >&2
     echo "   2. remova o pendrive" >&2
-    echo "   3. ligue de novo (ajuste a ordem de boot na BIOS/UEFI se preciso)" >&2
+    echo "   3. ligue de novo (ordem de boot na BIOS/UEFI: o disco instalado)" >&2
     echo "" >&2
     echo " o pendrive NAO foi alterado; pode ficar guardado como reserva." >&2
     echo "============================================================" >&2

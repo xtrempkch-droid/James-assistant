@@ -557,6 +557,62 @@ Se o idioma do aviso sumir (não aparecer `o modelo tem vocabulario em ingles`),
 
 Depois teste com áudio de verdade (seção 5) e só então reinicie o serviço.
 
+#### Modelo pt-BR pronto: 4 palavras (FLA-Dataset)
+
+O repositório traz um modelo **treinado em português** em
+`packages/wakeword-pt/model/`. Ele reconhece **quatro palavras**, e só elas:
+
+| Palavra | tokens.txt |
+|---|---|
+| `direita` | `▁direita` |
+| `esquerda` | `▁esquerda` |
+| `frente` | `▁frente` |
+| `pare` | `▁pare` |
+
+São palavras de 2–3 sílabas, com acento pt-BR — o tipo que o modelo em inglês
+não reconhece. O `keywords.txt` já traz as quatro com limiar 0,25.
+
+Instalar (substitui o modelo em `/models/wakeword`, que é o que o serviço lê):
+
+```bash
+sudo cp /opt/james-assistant/packages/wakeword-pt/model/*.onnx \
+        /opt/james-assistant/packages/wakeword-pt/model/tokens.txt \
+        /opt/james-assistant/packages/wakeword-pt/model/bpe.model \
+        /models/wakeword/
+sudo chown root:hub /models/wakeword/*
+```
+
+Aponte a palavra em `/config/wake_word.yaml`:
+
+```yaml
+word: "direita"        # ou esquerda | frente | pare
+sensitivity: 0.25
+```
+
+Reinicie e confira:
+
+```bash
+sudo systemctl restart wake-word      # Ubuntu
+james-wake-word --check-only
+```
+
+O que deve aparecer no `--check-only`:
+
+```
+INFO sherpa_wake: vocabulario: minusculas
+INFO sherpa_wake: palavra-gatilho: 'direita' (palavra do yaml) | familia: zipformer2 | limiar: 0.25
+```
+
+> **Nota honesta:** o vocabulário é minúsculo (40 tokens, treino de 15 épocas
+> num dataset acadêmico). Não há medição de falso positivo/negativo com voz
+> real ainda — teste na sua voz e ajuste `sensitivity` (0,20–0,35 é o intervalo
+> típico). O modelo **não** traz `assistente`; para essa palavra é preciso
+> treinar (seção 7, Solução C).
+
+O `bpe.model` deste modelo é do tipo *unigram*; o wrapper usa a segmentação
+gulosa do `tokens.txt` (o aviso `model_type=2 ... usando segmentacao gulosa`
+é esperado e não impede o funcionamento).
+
 #### Nomes de palavra para modelos de português
 
 Se o vocabulário do modelo novo for em minúsculas (o normal para pt-BR),

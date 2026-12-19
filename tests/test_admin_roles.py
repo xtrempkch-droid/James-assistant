@@ -3090,5 +3090,103 @@ class WindowReopenTests(unittest.TestCase):
         self.assertEqual(manager.count(), 2)
 
 
+class InstallToDiskTests(unittest.TestCase):
+    """O instalador tem que funcionar na imagem Ubuntu (live) e na Alpine.
+
+    Causa do relato "seguir a instalacao a risca nao funciona": na imagem
+    Ubuntu a raiz e' um overlay sobre a squashfs, entao `source_disk` nao
+    achava disco nenhum e o script abortava com "nao consegui descobrir de qual
+    disco este sistema esta' rodando" -- antes mesmo de perguntar o destino.
+    """
+
+    SCRIPT = REPO / "scripts" / "install-to-disk.sh"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not cls.SCRIPT.is_file():
+            raise unittest.SkipTest("install-to-disk.sh ausente")
+        cls.texto = cls.SCRIPT.read_text(encoding="utf-8")
+
+    def _funcao(self, nome: str) -> str:
+        import re
+        m = re.search(rf"^{nome}\(\) \{{.*?^\}}\n", self.texto, re.S | re.M)
+        self.assertIsNotNone(m, f"funcao {nome} nao encontrada")
+        return m.group(0)
+
+    def test_syntax(self) -> None:
+        import subprocess
+        r = subprocess.run(["bash", "-n", str(self.SCRIPT)], capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_live_ubuntu_detection_uses_overlay_and_rofs(self) -> None:
+        """A raiz overlay + /rofs e' o live do Ubuntu. Nao pode exigir disco."""
+        corpo = self._funcao("is_live_ubuntu")
+        self.assertIn("overlay", corpo)
+        self.assertIn("/rofs", corpo)
+
+    def test_source_disk_falls_back_to_the_live_medium(self) -> None:
+        """No live, `source_disk` devolve a midia (pendrive), nao vazio."""
+        corpo = self._funcao("source_disk")
+        self.assertIn("is_live_ubuntu", corpo)
+        self.assertIn("live_medium_disk", corpo)
+
+    def test_live_medium_is_cdrom_or_writable(self) -> None:
+        corpo = self._funcao("live_medium_disk")
+        self.assertIn("/cdrom", corpo)
+        self.assertIn("writable", corpo)
+
+    def test_live_install_formats_root_and_copies(self) -> None:
+        """O caminho live formata, copia, instala o GRUB e escreve o fstab.
+
+        Olha o script inteiro: `_funcao` corta no primeiro `}` de linha, e o
+        corpo de `install_live_ubuntu` contem heredocs com `}` (o menu do GRUB).
+        """
+        texto = self.texto
+        for parte in ("partition_for_install", "mkfs.ext4", "rsync -aHAX",
+                      "grub-install --target=i386-pc", "LABEL=$ROOT_LABEL"):
+            self.assertIn(parte, texto, parte)
+        self.assertIn("install_live_ubuntu() {", texto)
+
+    def test_live_install_uses_the_packaged_esp(self) -> None:
+        """O ESP assinado/gerado no build e' copiado, nao recriado no boot."""
+        corpo = self._funcao("install_live_ubuntu")
+        self.assertIn("ESP_IMG", corpo)
+        self.assertIn("/usr/share/james-install/esp.img", self.texto)
+
+    def test_live_path_is_selected_in_main(self) -> None:
+        corpo = self._funcao("main")
+        self.assertIn("if is_live_ubuntu; then", corpo)
+        self.assertIn("install_live_ubuntu", corpo)
+
+    def test_dry_run_covers_the_live_case(self) -> None:
+        self.assertIn("criaria GPT em", self.texto)
+
+    def test_partition_table_reserves_bios_and_efi(self) -> None:
+        """GPT com BIOS boot, ESP e raiz: BIOS precisa da particao bios_grub."""
+        corpo = self._funcao("partition_for_install")
+        self.assertIn("21686148-6449-6E6F-744E-656564454649", corpo)   # bios_grub
+        self.assertIn("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", corpo)   # ESP
+        self.assertIn("0FC63DAF-8483-4772-8E79-3D69D8477DE4", corpo)   # linux fs
+
+    def test_image_build_generates_the_esp(self) -> None:
+        """A imagem tem que levar o ESP pronto -- o rootfs nao tem grub-mkimage."""
+        build = (REPO / "scripts" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("stage_disk_installer_assets", build)
+        self.assertIn("grub-mkimage", build)
+        self.assertIn("esp.img", build)
+
+    def test_build_installs_grub_install_in_the_rootfs(self) -> None:
+        """grub-install e os modulos i386-pc vem dos pacotes do chroot."""
+        build = (REPO / "scripts" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("grub-pc-bin", build)
+        self.assertIn("grub2-common", build)
+
+    def test_installer_script_installed_under_both_names(self) -> None:
+        install = (REPO / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("james-install-to-disk.sh", install)
+        self.assertIn("/usr/local/bin/james-install-to-disk\n", install)
+
+
 if __name__ == "__main__":
     unittest.main()

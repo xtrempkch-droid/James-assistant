@@ -433,6 +433,8 @@ tool_install_hint() {
         mksquashfs)      echo "squashfs-tools" ;;
         xorriso)         echo "xorriso" ;;
         grub-mkrescue)   echo "grub-common grub-pc-bin grub-efi-amd64-bin" ;;
+        grub-mkimage)    echo "grub-common grub-efi-amd64-bin" ;;
+        mcopy)           echo "mtools" ;;
         mkfs.vfat)       echo "dosfstools" ;;
         mmd)             echo "mtools" ;;
         extlinux)        echo "extlinux syslinux-common" ;;
@@ -449,7 +451,7 @@ check_tools() {
     local common="mksquashfs xorriso losetup rsync"
 
     case "$BASE" in
-        ubuntu)  local need="$common debootstrap grub-mkrescue mkfs.vfat" ;;
+        ubuntu)  local need="$common debootstrap grub-mkrescue grub-mkimage mkfs.vfat mcopy mmd" ;;
         # parted: tabela de particoes do disco cru. extlinux: boot BIOS.
         alpine)  local need="$common curl grub-mkrescue mkfs.vfat mkfs.ext4 extlinux parted dd" ;;
     esac
@@ -1269,6 +1271,79 @@ harden_iso_for_secure_boot() {
     return 0
 }
 
+# Prepara o que o `james-install-to-disk` precisa para instalar o sistema num
+# disco, uma unica vez no build:
+#
+#   /usr/share/james-install/esp.img
+#       ESP pronto (8 MiB, FAT12) com:
+#         EFI/BOOT/BOOTX64.EFI  -- GRUB x86_64-efi com os modulos embutidos e
+#                                  um early config que acha este proprio ESP
+#                                  pelo arquivo /.disk/james.uuid
+#         /boot/grub/grub.cfg   -- menu que carrega o kernel da raiz ext4
+#                                  (procura /boot/vmlinuz-<kver>)
+#         /.disk/james.uuid     -- marca vazia usada pelo early config
+#
+# Por que no build e nao no boot: o runner do GitHub (e o build local) tem
+# grub-mkimage, grub-efi-amd64-bin, mtools e dosfstools -- o rootfs da imagem
+# nao tem nenhum deles. Gerar aqui deixa o instalador so' com dd.
+stage_disk_installer_assets() {
+    local rootfs="$1" kver="$2"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '[dry-run] geraria /usr/share/james-install/esp.img em %s\n' "$rootfs"
+        return 0
+    fi
+
+    local dest="$rootfs/usr/share/james-install"
+    local tmp
+    tmp=$(mktemp -d)
+
+    cat > "$tmp/early.cfg" <<'GC'
+search --set=root --file /.disk/james.uuid
+set prefix=(${root})/boot/grub
+GC
+
+    if ! grub-mkimage -O x86_64-efi -p /boot/grub -c "$tmp/early.cfg" \
+            -o "$tmp/BOOTX64.EFI" \
+            part_gpt part_msdos ext2 fat search search_fs_file search_label \
+            configfile normal linux gzio; then
+        rm -rf "$tmp"
+        warn "grub-mkimage falhou; a imagem sai sem instalador de disco funcional"
+        return 0
+    fi
+
+    cat > "$tmp/grub.cfg" <<GCFG
+set default=0
+set timeout=3
+
+menuentry "James-assistant" {
+    search --no-floppy --file --set=root /boot/vmlinuz-$kver
+    linux /boot/vmlinuz-$kver root=LABEL=JAMESROOT ro console=tty0 console=ttyS0,115200n8
+    initrd /boot/initrd.img-$kver
+}
+GCFG
+
+    # 8 MiB: shim dos modulos embutidos (~640 KB) + config + sobra.
+    dd if=/dev/zero of="$tmp/esp.img" bs=1M count=8 status=none
+    if ! mkfs.vfat -F 12 -n JAMESBOOT "$tmp/esp.img" >/dev/null 2>&1 \
+        && ! mkfs.vfat -F 16 -n JAMESBOOT "$tmp/esp.img" >/dev/null 2>&1; then
+        rm -rf "$tmp"
+        warn "mkfs.vfat falhou; a imagem sai sem instalador de disco funcional"
+        return 0
+    fi
+    mmd -i "$tmp/esp.img" ::/EFI ::/EFI/BOOT ::/.disk ::/boot ::/boot/grub 2>/dev/null
+    : > "$tmp/james.uuid"
+    mcopy -i "$tmp/esp.img" "$tmp/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+    mcopy -i "$tmp/esp.img" "$tmp/grub.cfg"    ::/boot/grub/grub.cfg
+    mcopy -i "$tmp/esp.img" "$tmp/james.uuid"  ::/.disk/james.uuid
+
+    as_root mkdir -p "$dest"
+    as_root cp "$tmp/esp.img" "$dest/esp.img"
+    as_root chmod 0644 "$dest/esp.img"
+    rm -rf "$tmp"
+    log "ESP do instalador gerado (gerado com grub-mkimage para $kver)"
+}
+
 write_sha256() {
     local outdir="$1" target="$2"
     [ "$DRY_RUN" -eq 1 ] && return 0
@@ -1334,8 +1409,11 @@ build_ubuntu() {
     # linux-image-generic e' o kernel: o debootstrap minbase nao traz nenhum,
     # e sem vmlinuz a ISO nao tem o que iniciar (o script aborta logo depois
     # com "kernel nao encontrado em .../boot").
+    # grub-common + grub2-common + grub-pc-bin: dao o grub-install e os
+    # modulos i386-pc que o james-install-to-disk usa para o boot por BIOS.
     chroot_exec "$rootfs" "apt-get install -y --no-install-recommends \
         ca-certificates casper curl dbus initramfs-tools \
+        grub-common grub2-common grub-pc-bin \
         linux-image-generic locales openssh-server python3 rsync sqlite3 \
         sudo systemd systemd-sysv tzdata"
 
@@ -1366,6 +1444,7 @@ build_ubuntu() {
         [ -f "$rootfs/boot/initrd.img-$kver" ] \
             || fail_build "initramfs nao encontrado para $kver (falta casper?)"
         log "kernel $kver"
+        stage_disk_installer_assets "$rootfs" "$kver"
     fi
 
     log "mksquashfs (zstd, pode levar 10 min)"

@@ -31,16 +31,22 @@ Atenção: o comando abaixo **apaga o pendrive inteiro**. Confira o `/dev/sdX` c
 
 ```bash
 # confira o arquivo antes de gravar
-sha256sum -c james-assistant-ubuntu-gpu-simples.img.sha256
+sha256sum -c james-assistant-ubuntu-cpu-only.img.sha256
 
 # grave (troque /dev/sdX pelo pendrive, ex.: /dev/sdb)
-sudo dd if=james-assistant-ubuntu-gpu-simples.img \
+sudo dd if=james-assistant-ubuntu-cpu-only.img \
         of=/dev/sdX bs=8M status=progress oflag=sync
 sync
 ```
 
 A imagem Ubuntu é **ISO híbrida**: o mesmo arquivo serve para pendrive e para
 abrir em máquina virtual.
+
+> O nome do arquivo tem o **perfil** — `cpu-only`, `gpu-simples`, `multi-gpu`.
+> Use o que você baixou; os comandos acima usam `cpu-only` só como exemplo.
+
+O pendrive precisa ter **no mínimo o tamanho da imagem** (~850 MB). Um
+pendrive de 8 GB é o caso normal.
 
 Depois é só dar boot pelo pendrive (F12/F11/F2 no ligar).
 
@@ -50,7 +56,7 @@ Depois é só dar boot pelo pendrive (F12/F11/F2 no ligar).
 
 ```bash
 qemu-system-x86_64 -enable-kvm -m 4096 -smp 4 \
-  -drive file=james-assistant-ubuntu-gpu-simples.img,format=raw,if=virtio,snapshot=on \
+  -drive file=james-assistant-ubuntu-cpu-only.img,format=raw,if=virtio,snapshot=on \
   -boot d
 ```
 
@@ -672,38 +678,97 @@ curl -s http://127.0.0.1:8080/v1/health | python3 -m json.tool | grep -A 2 inter
 
 ## 13. Levar a imagem para o HD interno
 
-A imagem é um sistema *live*: roda do pendrive. Para usar o disco interno, existe
-o script de cópia:
+A imagem é um sistema *live*: **roda do pendrive e não grava nada no disco**. Se
+você quer o James-assistant morando no HD, rode o instalador **de dentro do
+sistema live**, ligado com o pendrive.
 
 ```bash
-sudo james-install-to-disk
+sudo james-install-to-disk --list      # ver os discos, sem tocar em nada
+sudo james-install-to-disk            # modo interativo: pergunta o disco e APAGA
 ```
 
-Ele copia o sistema para o disco escolhido. **Apaga o disco de destino** — leia a
-confirmação antes de aceitar.
+Ou, sem perguntas:
+
+```bash
+sudo james-install-to-disk --target /dev/sda --yes
+```
+
+O quê ele faz, em ordem:
+
+1. mostra os discos e recusa a mídia ao vivo (o sistema que está rodando);
+2. pede confirmação digitada — **o disco de destino é apagado**;
+3. cria a tabela GPT com três partições: BIOS boot (1 MiB), ESP (32 MiB) e a
+   raiz ext4 num disco do tamanho total do HD;
+4. grava o `BOOTX64.EFI` (UEFI) no ESP e copia o sistema para a raiz;
+5. grava o GRUB no MBR para o boot por **BIOS** também;
+6. escreve `fstab`, `hostname` e o menu do GRUB.
+
+Ao final, **desligue, remova o pendrive e ligue de novo**. O pendrive não é
+alterado.
+
+### Se a máquina for antiga e só der boot por BIOS
+
+O processo cobre **UEFI e BIOS** — o script grava os dois. Se a máquina não
+iniciar, verifique se o firmware está em modo UEFI ou Legacy/CSM ativo.
 
 <details>
-<summary>Fazer o mesmo à mão (sem o script)</summary>
+<summary>O que o script faz por dentro (para entender quando algo falhar)</summary>
 
 ```bash
+# visão geral: o sistema live mora em um overlay; copiar com rsync para a
+# raiz ext4 do disco, sem tocar no pendrive
 lsblk                                            # pendrive = sdb, HD = sda
-sudo dd if=/dev/sdb of=/dev/sda bs=8M            # ~7 min
-sync
-sudo sfdisk -N 2 --force /dev/sda <<< ",+"       # particao 2 ate' o fim
-sudo blockdev --rereadpt /dev/sda                # ou reinicie
-sudo e2fsck -f /dev/sda2                         # responda sim
-sudo resize2fs /dev/sda2
+sudo sfdisk /dev/sda <<'SF'
+label: gpt
+start=2048, size=2048, type=21686148-6449-6E6F-744E-656564454649, name="BIOS boot"
+start=4096, size=65536, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="james-root"
+SF
+sudo mkfs.ext4 -L JAMESROOT /dev/sda3
+sudo mount /dev/sda3 /mnt
+sudo rsync -aHAX --numeric-ids / /mnt/ --exclude=/proc/* --exclude=/sys/*   --exclude=/dev/* --exclude=/run/* --exclude=/tmp/* --exclude=/cow --exclude=/cdrom
 ```
 
-Num disco maior, `sfdisk` + `e2fsck` + `resize2fs` são necessários; os três
-existem na imagem Alpine. Se a cópia foi feita com o sistema em uso, o
-`e2fsck` corrige contadores — isso é esperado.
+O restante (ESP, GRUB, fstab) o `james-install-to-disk` faz sozinho.
 
 </details>
----
+
+
 
 
 ## 14. Problemas comuns
+
+### `james-install-to-disk: nao consegui descobrir de qual disco este sistema esta' rodando`
+
+Você está rodando o instalador **fora** do sistema live — num sistema já
+instalado ou num pendrive que não é a imagem Ubuntu. Ele precisa ser executado
+com o sistema live bootado (seção 4), então:
+
+```bash
+cat /proc/cmdline          # tem boot=casper -> é o live
+ls /rofs /cdrom            # existem -> é o live
+```
+
+### O instalador lista o pendrive como destino, mas não o HD
+
+Todos os discos aparecem em `--list`. O pendrive aparece marcado com `<- midia
+ao vivo (nao usar)`; escolha outro. O script recusa o disco em uso mesmo que
+você insista.
+
+### Depois de instalar, a máquina ainda sobe a imagem antiga
+
+1. Desligue, **remova o pendrive**, ligue de novo.
+2. Se o firmware for UEFI, a entrada de boot do disco pode não ser a primeira —
+   entre no menu de boot (F12/F11/F9) e escolha o SSD/HD.
+3. Se for BIOS antigo, ative o modo Legacy/CSM.
+
+### A instalação terminou mas o boot parou em "grub rescue>"
+
+O pendrive ou o disco previamente tinham outra tabela de partição e a BIOS
+ainda aponta para a antiga. Entre no firmware, apague a entrada antiga de boot
+e reboote pelo disco instalado. O script relê a tabela (`blockdev --rereadpt`) e
+recria os nós de partição, mas não mexe em NVRAM do firmware.
+
 
 ### O Hub não responde
 

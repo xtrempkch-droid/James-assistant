@@ -321,11 +321,11 @@ Nenhuma pergunta nada no caminho padrão e nenhuma pede senha de instalação.
 
 #### Colocar o sistema no HD: `james-install-to-disk`
 
-A imagem Alpine traz um instalador de disco. Dá boot pelo pendrive, entra como
-`hub` e roda:
+Tanto a imagem Ubuntu quanto a Alpine trazem o `james-install-to-disk`. Dá boot
+pelo pendrive, entra como `hub` e roda:
 
 ```bash
-sudo james-install-to-disk.sh
+sudo james-install-to-disk
 ```
 
 O script mostra os discos da máquina, pede o destino e exige que você digite
@@ -337,13 +337,13 @@ todo, e verifica se o que foi escrito realmente inicia (MBR, kernel, ESP).
 
 ```bash
 # ver os discos antes, sem tocar em nada
-sudo james-install-to-disk.sh --list
+sudo james-install-to-disk --list
 
 # alvo explicito, sem perguntas (automação)
-sudo james-install-to-disk.sh --target /dev/sda --yes
+sudo james-install-to-disk --target /dev/sda --yes
 
 # ver o que faria, sem escrever
-sudo james-install-to-disk.sh --target /dev/sda --dry-run
+sudo james-install-to-disk --target /dev/sda --dry-run
 ```
 
 Saída resumida de uma execução real (pendrive de 4 GB → disco de 64 GB):
@@ -361,8 +361,13 @@ Ao terminar: **desligue, remova o pendrive, ligue de novo**. O pendrive não é
 alterado e serve de reserva. Se quiser que o script reinicie sozinho, use
 `--reboot` (ele avisa antes de remover o pendrive).
 
-O script está em `/usr/local/bin/james-install-to-disk.sh` e também em
-`scripts/install-to-disk.sh` no repositório.
+O script está em `/usr/local/bin/james-install-to-disk` (e também como
+`.sh`), e em `scripts/install-to-disk.sh` no repositório.
+
+Nas imagens **Ubuntu** ele faz instalação de verdade: cria a tabela GPT (BIOS
+boot + ESP + raiz ext4), grava o `BOOTX64.EFI` no ESP, copia o sistema do
+overlay live para a raiz e instala o GRUB no MBR para boot por BIOS. Boota por
+**UEFI e por BIOS**, sem precisar mexer no firmware.
 
 <details>
 <summary>Fazer o mesmo à mão (sem o script)</summary>

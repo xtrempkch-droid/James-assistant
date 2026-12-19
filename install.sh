@@ -1200,6 +1200,7 @@ install_helper_scripts() {
     local pairs="
         $OPT_DIR/scripts/growroot.sh:/usr/local/bin/growroot.sh
         $OPT_DIR/scripts/install-to-disk.sh:/usr/local/bin/james-install-to-disk.sh
+        $OPT_DIR/scripts/install-to-disk.sh:/usr/local/bin/james-install-to-disk
         $OPT_DIR/scripts/reset_admin_password.py:/usr/local/bin/james-reset-admin-password
         $OPT_DIR/scripts/install_component.py:/usr/local/bin/james-install-component
         $OPT_DIR/scripts/sherpa_wake.py:/usr/local/bin/james-wake-word
