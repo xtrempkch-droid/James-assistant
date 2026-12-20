@@ -17,7 +17,7 @@ ser glibc, é a única onde a voz (Kokoro) funciona.
 | CPU | 2 núcleos | 6+ (2 dedicados à voz) |
 | RAM | 4 GB | 8 GB |
 | Disco | 20 GB | 60 GB (o `.gguf` de 3B ocupa ~2 GB) |
-| Pendrive | 1 GB | — |
+| Pendrive | 2 GB | 8 GB |
 
 O modelo de linguagem **não vem na imagem**. Você coloca depois, pelo painel ou
 por `scp` (seção 5).
@@ -103,7 +103,13 @@ Senha:   (está em credentials.txt, ao lado da imagem)
 ```
 
 A senha gerada na construção está em `credentials.txt`, no mesmo diretório do
-`.img`.
+`.img`. Baixando da página de **Releases** do GitHub, o arquivo se chama
+`credentials-ubuntu.txt`. Dentro da máquina, as duas senhas (hub e painel) estão
+em `/root/james-credentials.txt`.
+
+> Confira a linha **Build:** do arquivo com o que aparece no console
+> (`build 2026-…`) ou no rodapé de `http://<ip>:8090/admin/login`. Se não for o
+> mesmo número, a imagem gravada é outra e a senha do arquivo não entra.
 
 > **Se a senha for recusada, verifique a confusão de letras antes de qualquer
 > outra coisa.** As imagens mais antigas podem ter senhas com `1` (um) e `l`

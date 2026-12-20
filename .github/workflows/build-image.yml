@@ -279,6 +279,13 @@ jobs:
           if [ -d out ]; then
             sudo chown -R "$(id -u):$(id -g)" out
             chmod -R u+rwX,go+rX out
+            # Copia identificada por base: o job de release junta os artefatos
+            # das duas bases no mesmo diretorio, e dois `credentials.txt` com o
+            # mesmo nome se sobrescreveriam (a senha de uma imagem valendo para
+            # a outra). O nome por base evita a colisao.
+            if [ -f out/credentials.txt ]; then
+              cp out/credentials.txt "out/credentials-${{ matrix.base }}.txt"
+            fi
             ls -la out
           fi
 
@@ -325,6 +332,7 @@ jobs:
             out/*.iso
             out/*.sha256
             out/credentials.txt
+            out/credentials-*.txt
           if-no-files-found: error
           # 14 dias: a imagem com GGUF embutido passa de 4 GB e encheria a
           # cota de artefatos se ficasse os 90 dias padrao.
@@ -358,10 +366,15 @@ jobs:
         with:
           # Cria a release se a tag ainda nao tiver uma.
           generate_release_notes: true
+          # credentials.txt tambem vai: sem ele quem baixa a imagem da pagina de
+          # release nao tem a senha do usuario `hub` e nao consegue entrar. Ele
+          # ja' esta' dentro da imagem (/root/james-credentials.txt), entao
+          # anexar nao expoe nada que a propria imagem nao contenha.
           files: |
             dist/*.img
             dist/*.iso
             dist/*.sha256
+            dist/credentials-*.txt
           # O texto da release vive em RELEASE.md, versionado no repositorio.
           # Inline aqui ele divergiria na primeira edicao que alguem fizesse
           # so' no arquivo -- e o arquivo e' o que serve para publicar a mao.

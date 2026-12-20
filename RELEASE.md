@@ -85,8 +85,27 @@ pode testar quantas vezes quiser.
 
 ## Depois do primeiro boot
 
-O arquivo `credentials.txt` dentro do artefato traz o usuário e a senha do
-sistema. A máquina inicia sozinha, sem menu de instalação.
+A senha do usuário `hub` está em `credentials-ubuntu.txt` ou
+`credentials-alpine.txt`, anexado a esta release — e também dentro da imagem,
+em `/root/james-credentials.txt`. A máquina inicia sozinha, sem menu de
+instalação.
+
+> O arquivo traz a linha **Build:**. O mesmo número aparece no console, no
+> banner antes do `login:` e no rodapé de `http://<ip>:8090/admin/login`. Se
+> não bater com o do seu arquivo, a imagem gravada é outra.
+
+### Instalar no disco interno (imagem Ubuntu)
+
+A imagem roda do pendrive. Para o sistema morar no HD/SSD:
+
+```bash
+sudo james-install-to-disk --list      # só lista
+sudo james-install-to-disk            # pergunta o disco e APAGA
+```
+
+Ele cria GPT (BIOS boot + ESP + raiz ext4), grava o `BOOTX64.EFI`, registra a
+entrada de boot UEFI e instala o GRUB para boot por BIOS. Depois: desligue,
+remova o pendrive, ligue de novo.
 
 ```bash
 # login: hub  (senha em credentials.txt)

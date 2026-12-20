@@ -57,3 +57,12 @@ firmware/*/sdkconfig.old
 # managed_components/ e' baixado pelo component manager conforme
 # idf_component.yml. O lock sim, o conteudo nao.
 firmware/*/managed_components/
+
+# Artefatos de build (imagem ~850 MB, credenciais, hashes): nunca vao para o git.
+# Sao gerados por scripts/build-image.sh em out/ ou copiados para a raiz.
+*.img
+*.iso
+*.img.sha256
+*.iso.sha256
+credentials.txt
+/out/
