@@ -1412,7 +1412,7 @@ build_ubuntu() {
     # grub-common + grub2-common + grub-pc-bin: dao o grub-install e os
     # modulos i386-pc que o james-install-to-disk usa para o boot por BIOS.
     chroot_exec "$rootfs" "apt-get install -y --no-install-recommends \
-        ca-certificates casper curl dbus initramfs-tools \
+        ca-certificates casper curl dbus efibootmgr initramfs-tools \
         grub-common grub2-common grub-pc-bin \
         linux-image-generic locales openssh-server python3 rsync sqlite3 \
         sudo systemd systemd-sysv tzdata"

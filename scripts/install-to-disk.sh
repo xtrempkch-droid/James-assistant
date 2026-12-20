@@ -363,6 +363,57 @@ reread_partitions() {
     done
 }
 
+# Registra uma entrada de boot UEFI em NVRAM apontando para o ESP do disco.
+#
+# Muita BIOS/UEFI so' inicia um disco interno se existir uma entrada
+# Boot#### em NVRAM para o BOOTX64.EFI dele. O OVMF (maquinas virtuais)
+# procura sozinho; firmware real costuma nao procurar -- o disco instalado
+# fica invisivel no boot e a maquina cai no menu do firmware ou no proximo
+# dispositivo. Sem efibootmgr o instalador apenas avisa; com ele, cria a
+# entrada e a coloca em primeiro.
+register_uefi_boot_entry() {
+    local tgt="$1" parte="$2" saida numero atual novo
+
+    # `JAMES_EFI_DIR` e' so' para teste (aponta para um diretorio falso com um
+    # efibootmgr de mentira); em producao fica o caminho real do firmware.
+    [ -d "${JAMES_EFI_DIR:-/sys/firmware/efi}" ] || return 0
+    if ! command -v efibootmgr >/dev/null 2>&1; then
+        warn "efibootmgr ausente: o firmware pode nao achar o disco sozinho."
+        warn "  se nao iniciar pelo disco, use o menu de boot (F12/F11) e escolha-o"
+        return 0
+    fi
+
+    saida=$(efibootmgr --create --disk "$tgt" --part "$parte" \
+                --loader '\EFI\BOOT\BOOTX64.EFI' --label "James-assistant" 2>&1) || {
+        warn "efibootmgr falhou (${saida:-sem saida}); use o menu de boot do firmware"
+        return 0
+    }
+    # A linha vem como "Boot0009* James-assistant<TAB>HD(2,GPT,...)/File(...)":
+    # o rotulo NAO e' o fim da linha, ha' um TAB e o caminho do dispositivo
+    # depois. Exigir `$` aqui fazia o parse falhar sempre e o instalador avisar
+    # "criou a entrada mas nao consegui ler o numero".
+    numero=$(printf '%s\n' "$saida" \
+        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*[[:space:]]*James-assistant[[:space:]].*/\1/p' \
+        | head -1)
+    if [ -z "$numero" ]; then
+        warn "efibootmgr criou a entrada mas nao consegui ler o numero; use o menu de boot"
+        return 0
+    fi
+
+    atual=$(printf '%s\n' "$saida" | sed -n 's/^BootOrder: *//p' | head -1 | tr -d ' \r')
+    novo="$numero"
+    if [ -n "$atual" ]; then
+        local resto
+        resto=$(printf '%s' "$atual" | tr ',' '\n' | grep -v "^$numero\$" | paste -sd, -)
+        [ -n "$resto" ] && novo="$numero,$resto"
+    fi
+    if efibootmgr -o "$novo" >/dev/null 2>&1; then
+        log "entrada de boot UEFI registrada: Boot$numero (primeira na ordem)"
+    else
+        warn "nao consegui mudar a ordem de boot; a entrada Boot$numero existe"
+    fi
+}
+
 # Cria a tabela GPT do instalador:
 #   1. BIOS boot  (1 MiB)  -- o grub-install i386-pc embute o core.img aqui
 #   2. ESP        (32 MiB) -- recebe o esp.img pronto do build
@@ -411,6 +462,10 @@ install_live_ubuntu() {
     log "gravando o ESP em $esp"
     dd if="$ESP_IMG" of="$esp" bs=1M conv=fsync status=none \
         || die "$EXIT_FAIL" "falha ao gravar o ESP em $esp"
+
+    # Tenta registrar o disco no boot do firmware (NVRAM). Sem isso muitos
+    # firmwares nao acham o disco interno; o instalador avisa se nao der.
+    register_uefi_boot_entry "$tgt" 2
 
     log "formatando a raiz em $root (ext4, rotulo $ROOT_LABEL)"
     mkfs.ext4 -q -F -L "$ROOT_LABEL" "$root" \

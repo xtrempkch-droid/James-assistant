@@ -3182,6 +3182,78 @@ class InstallToDiskTests(unittest.TestCase):
         self.assertIn("grub-pc-bin", build)
         self.assertIn("grub2-common", build)
 
+    def test_uefi_boot_entry_is_registered(self) -> None:
+        """Firmware real nao procura o disco sozinho: precisa de Boot#### em NVRAM.
+
+        O instalador registra a entrada com efibootmgr (quando ha' UEFI e o
+        pacote esta' na imagem). Sem isso o disco instalado pode ficar
+        invisivel no boot, que foi o que aconteceu em hardware real.
+        """
+        texto = self.texto
+        self.assertIn("register_uefi_boot_entry", texto)
+        self.assertIn("efibootmgr --create --disk", texto)
+        self.assertIn("efibootmgr -o", texto)
+        self.assertIn("/sys/firmware/efi", texto)
+        # Chama durante a instalacao live.
+        self.assertIn('register_uefi_boot_entry "$tgt" 2', texto)
+
+    def test_build_installs_efibootmgr(self) -> None:
+        build = (REPO / "scripts" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn("efibootmgr", build)
+
+    def test_uefi_entry_number_is_parsed_from_real_efibootmgr_output(self) -> None:
+        """O numero da entrada vem no comeco da linha; o rotulo nao a encerra.
+
+        Saida real (Ubuntu 24.04): `Boot0009* James-assistant<TAB>HD(2,...)`.
+        Um sed que exigia fim de linha depois do rotulo nunca casava, e o
+        instalador avisava "criou a entrada mas nao consegui ler o numero".
+        """
+        import subprocess
+        fonte = self._funcao("register_uefi_boot_entry")
+        harness_lines = [
+            "#!/usr/bin/env bash",
+            "set -uo pipefail",
+            "warn() { printf 'WARN %s\\n' \"$*\"; }",
+            "log() { printf 'LOG %s\\n' \"$*\"; }",
+            fonte,
+            'register_uefi_boot_entry "$T/dev" 2',
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            efi = Path(tmp) / "efi"
+            efi.mkdir()
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            efiboot = bin_dir / "efibootmgr"
+            efiboot.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                "  *--create*)\n"
+                "    cat <<'OUT'\n"
+                "BootCurrent: 0002\n"
+                "BootOrder: 0000,0001,0002\n"
+                "Boot0000* UiApp\tFvVol(7cb8bdc9)/FvFile(eec25bdc)\n"
+                "Boot0002* EFI Internal Shell\tFvVol(7cb8bdc9)/FvFile(7c04a583)\n"
+                "Boot0009* James-assistant\tHD(2,GPT,670bb1bd,0x1000,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
+                "OUT\n"
+                "    ;;\n"
+                "  *-o*) printf 'BootOrder: %s\\n' \"$2\"; ;;\n"
+                "esac\n",
+                encoding="utf-8")
+            os.chmod(efiboot, 0o755)
+            script = Path(tmp) / "t.sh"
+            script.write_text("\n".join(harness_lines) + "\n", encoding="utf-8")
+            feito = subprocess.run(
+                ["bash", str(script)], capture_output=True, text=True, timeout=30,
+                env={**os.environ, "T": tmp,
+                     "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                     "JAMES_EFI_DIR": str(efi)})
+        self.assertEqual(feito.returncode, 0, feito.stderr)
+        self.assertIn("LOG entrada de boot UEFI registrada: Boot0009", feito.stdout)
+        self.assertNotIn("nao consegui ler o numero", feito.stdout)
+        self.assertNotIn("efibootmgr falhou", feito.stdout)
+        # A ordem final tem a entrada nova na frente.
+        self.assertNotIn("nao consegui mudar a ordem", feito.stdout)
+
     def test_installer_script_installed_under_both_names(self) -> None:
         install = (REPO / "install.sh").read_text(encoding="utf-8")
         self.assertIn("james-install-to-disk.sh", install)
