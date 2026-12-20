@@ -24,9 +24,12 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 import time
 import urllib.error
 import urllib.request
@@ -171,6 +174,17 @@ def service_start(unit: str, check: bool = True) -> None:
     """Inicia agora, sem mexer no boot."""
     if _have("systemctl"):
         _run(["systemctl", "start", unit], check=check)
+        return
+    if _have("rc-service"):
+        _run(["rc-service", _service_base(unit), "restart"], check=check)
+        return
+    raise RuntimeError(f"nao encontrei systemctl nem rc-service para {unit}")
+
+
+def service_restart(unit: str, check: bool = True) -> None:
+    """Reinicia para valer o que mudou no disco (modelo, configuracao)."""
+    if _have("systemctl"):
+        _run(["systemctl", "restart", unit], check=check)
         return
     if _have("rc-service"):
         _run(["rc-service", _service_base(unit), "restart"], check=check)
@@ -458,6 +472,112 @@ def restart_llama_services() -> None:
         _log(f"  llama-server da gpu {gpu} (re)iniciado")
 
 
+def _collect_wakeword_uploads(downloaded: list[Path] | None) -> dict[str, Path]:
+    """Devolve {nome: caminho} do modelo da palavra-gatilho enviado pelo painel.
+
+    O envio pode ser um ``.zip`` (o pacote inteiro do modelo, do jeito que veio
+    do treino) ou os arquivos avulsos (``encoder*.onnx``, ``decoder*.onnx``,
+    ``joiner*.onnx``, ``tokens.txt``, ``bpe.model``). Zips sao extraidos num
+    diretorio temporario em RAM (``tmpfs``), nunca no disco fisico.
+    """
+    parts: dict[str, Path] = {}
+    for path in downloaded or []:
+        path = Path(path)
+        if not path.is_file():
+            continue
+        if path.suffix.lower() == ".zip":
+            target = Path(tempfile.mkdtemp(prefix="james-wakeword-"))
+            try:
+                with zipfile.ZipFile(path) as bundle_zip:
+                    for member in bundle_zip.infolist():
+                        if member.is_dir():
+                            continue
+                        name = Path(member.filename).name
+                        if not name or name.startswith("."):
+                            continue
+                        # Extrai so' o nome base: zips de treino costumam ter
+                        # uma pasta no topo e nao queremos caminho relativo
+                        # vindo de fora decidindo onde o arquivo cai.
+                        destination = target / name
+                        with bundle_zip.open(member) as source, \
+                                open(destination, "wb") as handle:
+                            shutil.copyfileobj(source, handle)
+                        parts.setdefault(name, destination)
+            except zipfile.BadZipFile:
+                _log(f"  aviso: {path.name} nao e' um zip valido; ignorado")
+            continue
+        if path.suffix.lower() in (".onnx", ".txt", ".model"):
+            parts[path.name] = path
+    return parts
+
+
+WAKE_CONFIG = Path("/config/wake_word.yaml")
+
+
+def _set_yaml_scalar(text: str, key: str, value: str) -> str:
+    """Troca ``key: ...`` no yaml guardando comentarios e o resto do arquivo."""
+    pattern = re.compile(rf"(?m)^({re.escape(key)}:)[^\n]*$")
+    if pattern.search(text):
+        return pattern.sub(lambda match: f"{match.group(1)} {value}", text,
+                           count=1)
+    return text.rstrip("\n") + f"\n{key}: {value}\n"
+
+
+def _apply_wakeword_keyword_config(uploaded: dict[str, Path]) -> None:
+    """Casa a palavra-gatilho do yaml com o modelo que acabou de ser instalado.
+
+    O ``keywords.txt`` que vem no modelo traz a palavra e o limiar recomendado
+    (``▁assistente :2.0 #0.25 @assistente``). Quando ha' uma so' palavra -- o
+    caso de um modelo treinado para uma palavra -- aplicar isso evita o usuario
+    de ter que editar o yaml a mao depois de enviar o arquivo. Com mais de uma
+    palavra quem escolhe continua sendo o operador.
+    """
+    keywords = uploaded.get("keywords.txt")
+    if keywords is None or not WAKE_CONFIG.is_file():
+        return
+    try:
+        lines = [line.strip() for line in
+                 keywords.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+    except OSError:
+        return
+    if len(lines) != 1:
+        return
+    word, threshold, boost = "", None, None
+    for field in lines[0].split():
+        if field.startswith("@") and field[1:].strip():
+            word = field[1:].strip()
+        elif field.startswith("#"):
+            try:
+                threshold = float(field[1:])
+            except ValueError:
+                threshold = None
+        elif field.startswith(":"):
+            try:
+                boost = float(field[1:])
+            except ValueError:
+                boost = None
+    if not word:
+        return
+    try:
+        text = WAKE_CONFIG.read_text(encoding="utf-8")
+        text = _set_yaml_scalar(text, "word", json.dumps(word))
+        if threshold is not None:
+            text = _set_yaml_scalar(text, "sensitivity", f"{threshold:g}")
+        if boost is not None:
+            # O `:2.0` do keywords.txt e' o keywords_score. Sem ele o wrapper
+            # usa 1.5 e o limiar do modelo deixa de significar o que foi
+            # medido no treino (o mesmo 0.25 passa a disparar com qualquer
+            # fala, ou a nao disparar nunca).
+            text = _set_yaml_scalar(text, "score", f"{boost:g}")
+        WAKE_CONFIG.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        _log(f"  aviso: nao consegui ajustar {WAKE_CONFIG}: {exc}")
+        return
+    guard = f"{threshold:g}" if threshold is not None else "atual"
+    _log(f"  palavra-gatilho do yaml ajustada para {word!r} (limiar {guard})")
+
+
 def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
                      wheelhouse: Path | None = None) -> None:
     """Instala o ``sherpa-onnx-wake`` e o modelo acustico."""
@@ -506,7 +626,32 @@ def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
     # ou como um .onnx solto. Os dois formatos sao aceitos.
     model_dir = bundle / "model" if (bundle / "model").is_dir() else bundle
     parts = [path for path in model_dir.glob("*.onnx")]
-    if parts and (model_dir / "tokens.txt").is_file():
+    uploaded = _collect_wakeword_uploads(downloaded)
+    uploaded_parts = [path for name, path in uploaded.items()
+                      if name.endswith(".onnx")]
+    if uploaded_parts and "tokens.txt" in uploaded:
+        # Trocar de modelo e' trocar o conjunto inteiro: os .onnx do modelo
+        # anterior tem outro prefixo e o detector escolheria o primeiro em
+        # ordem alfabetica se ficassem no mesmo diretorio.
+        WAKE_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        for stale in WAKE_MODEL_DIR.glob("*.onnx"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        for stale in list(WAKE_MODEL_DIR.iterdir()):
+            if stale.name not in uploaded and stale.suffix in (".txt", ".model"):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        for name, path in sorted(uploaded.items()):
+            if name.endswith((".onnx", ".txt", ".model")):
+                _copy(path, WAKE_MODEL_DIR / name)
+        _log(f"  modelo enviado em {WAKE_MODEL_DIR}: "
+             f"{len(uploaded_parts)} arquivo(s) .onnx")
+        _apply_wakeword_keyword_config(uploaded)
+    elif parts and (model_dir / "tokens.txt").is_file():
         WAKE_MODEL_DIR.mkdir(parents=True, exist_ok=True)
         for part in parts:
             _copy(part, WAKE_MODEL_DIR / part.name)
@@ -521,7 +666,7 @@ def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
             model = alternatives[0]
     if model.is_file():
         _copy(model, MODELS_DIR / "wakeword_pt.onnx")
-    elif not parts:
+    elif not parts and not uploaded_parts:
         # O binario funciona sem o modelo, mas nao detecta nada. Avisar e' melhor
         # que falhar: o usuario pode copiar o .onnx depois.
         _log(f"  aviso: nenhum .onnx em {bundle}; copie o modelo para "
@@ -541,6 +686,9 @@ def install_wakeword(bundle: Path, downloaded: list[Path] | None = None,
 
     service_reload()
     service_enable_start("wake-word.service", check=False)
+    # `enable --now` nao mexe em quem ja' esta rodando: sem o restart o
+    # detector continuaria com o modelo antigo carregado na memoria.
+    service_restart("wake-word.service", check=False)
 
 
 def _sibling_bundle(bundle: Path, component_id: str) -> Path | None:
@@ -809,8 +957,13 @@ def process_requests(state_dir: Path) -> int:
 
         # O pacote registrado no pedido pode ter sido desmontado (pendrive
         # removido) entre o pedido e a execucao; nesse caso procuramos de novo.
-        bundle = Path(str(request.get("bundle") or ""))
-        if not bundle.is_dir():
+        # Pedido de upload nao traz "bundle": o `or ""` virava Path('.') e o
+        # `.is_dir()` era verdadeiro, entao a busca nunca acontecia e o
+        # instalador procurava o binario no diretorio de trabalho (falhava
+        # sempre com "sherpa-onnx-keyword-spotter nao encontrado").
+        raw_bundle = str(request.get("bundle") or "")
+        bundle = Path(raw_bundle) if raw_bundle else None
+        if bundle is None or not bundle.is_dir():
             found = ComponentManager(state_dir).find_bundle(component)
             if found is None and not downloaded:
                 _log(f"{component_id}: nem pacote nem download; pedido cancelado")

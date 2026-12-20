@@ -6,15 +6,16 @@ para quem recebe a máquina e não tem como baixar nada.
 
 | Pasta | Conteúdo | Tamanho | Roda em |
 |---|---|---|---|
-| `llama/` | `llama-server` | 19 MB | glibc **e** musl (build estático nosso, verificado) |
-| `wakeword/` | binário + onnxruntime (musl) + modelo zipformer + tokens + bpe.model | 40 MB | glibc **e** musl (verificado com inferência real) |
+| `llama/` | `llama-server` | 19 MB | musl (Alpine); a imagem Ubuntu troca pelo build glibc oficial |
+| `wakeword/` | binário + onnxruntime (musl) + modelo zipformer + tokens + bpe.model | 40 MB | musl (Alpine); a imagem Ubuntu troca binário e `.so` pelos glibc oficiais |
 | `kokoro/` | *(não vem aqui)* modelos ONNX da voz | ~354 MB | **só glibc** |
 | `audio/` | `arecord`, `aplay`, `amixer`, `libasound` e a config do ALSA | 1,5 MB | musl (pacotes oficiais do Alpine) |
 
 O `llama-server` foi testado no Alpine (musl) desta instalação: `--version`
 responde e uma inferência real devolveu texto (`llama-server` + `stories260K.gguf`,
 2395 tokens/s). É o build de `ggml-org/llama.cpp` com `BUILD_SHARED_LIBS=OFF`,
-`GGML_NATIVE=OFF` e `GGML_OPENMP=OFF` — um arquivo só, sem dependências.
+`GGML_NATIVE=OFF` e `GGML_OPENMP=OFF` — um arquivo só, ligado em libc musl
+(por isso não executa em Ubuntu; ver a seção da imagem Ubuntu no fim).
 
 O `sherpa-onnx-keyword-spotter` e' o oficial do sherpa-onnx, mas a
 `libonnxruntime.so` que vem nele e' glibc e aborta no musl. Compilei o
@@ -71,3 +72,21 @@ quando o pacote existe).
   `kws-zipformer-gigaspeech-3.3M` oficial (Apache-2.0).
 
 Os arquivos de licença originais estão em `packages/*/LICENSE`.
+
+## E na imagem Ubuntu (glibc)?
+
+Os binários desta pasta são musl (para o Alpine). Numa imagem Ubuntu eles não
+rodam: o `llama-server` musl nem executa (falta `/lib/ld-musl-x86_64.so.1`) e a
+`libonnxruntime.so` musl não abre (`libc.musl-x86_64.so.1: cannot open shared
+object file`). Por isso `scripts/build-image.sh --base ubuntu` troca, **no
+build**, o `packages/llama` e o `packages/wakeword` pelos builds oficiais glibc:
+
+| Pacote | Build glibc usado no Ubuntu |
+|---|---|
+| `llama/` | `ggml-org/llama.cpp` `b13539`, `llama-b13539-bin-ubuntu-x64.tar.gz` |
+| `wakeword/` | `k2-fsa/sherpa-onnx` `v2.0.3`, `sherpa-onnx-v2.0.3-linux-x64-shared.tar.bz2` |
+
+Os dois são baixados no build, conferidos por `sha256` fixo no script e
+guardados no cache; o modelo em `wakeword/model/` é o mesmo. A imagem Ubuntu
+também leva `python3-pip` e o pacote Python `kokoro-onnx` já instalado (a voz
+funciona sem internet; o painel só precisa receber os `.onnx`/`.bin`).

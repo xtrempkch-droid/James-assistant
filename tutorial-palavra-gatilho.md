@@ -538,6 +538,26 @@ sudo james-install-component --component wakeword
 Ele copia `encoder`/`decoder`/`joiner`/`tokens.txt`/`bpe.model` para
 `/models/wakeword/`.
 
+**Opção 3 — pelo painel, enviando o `.zip` do treino** (não precisa de shell):
+
+Painel → aba **Voz e componentes** → **Enviar um arquivo do seu computador** →
+escolha o `.zip` do modelo (ex.: `james_kws_assistente.zip`). O painel reconhece
+o destino pelo nome do arquivo e manda o `.zip` para a palavra-gatilho.
+
+O instalador então:
+
+1. extrai só os arquivos (sem as pastas internas do zip) na RAM (`/tmp`);
+2. apaga os `.onnx` do modelo anterior e copia os novos para `/models/wakeword`;
+3. lê o `keywords.txt` do pacote e ajusta `/config/wake_word.yaml` — `word`
+   (a frase depois do `@`), `sensitivity` (o `#0.25`) e `score` (o `:2.0`);
+4. reinicia o `wake-word.service`.
+
+Também funciona mandar os arquivos soltos (`encoder*.onnx`, `decoder*.onnx`,
+`joiner*.onnx`, `tokens.txt`, `bpe.model`): a instalação só começa quando
+todos chegaram. O que **não** pode é mandar arquivo de palavra-gatilho pelo
+destino da voz: os `.onnx` do KWS têm `encoder`/`decoder`/`joiner` no nome, e o
+painel usa isso para escolher a pasta.
+
 #### Validar o modelo novo
 
 ```bash

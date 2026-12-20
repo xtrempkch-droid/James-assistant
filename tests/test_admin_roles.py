@@ -1054,6 +1054,161 @@ class WakeWordWrapperTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             load_wake_config(self.dir / "nao-existe.yaml")
 
+
+class WakeWordUploadTests(unittest.TestCase):
+    """Trocar o modelo da palavra-gatilho pelo painel, sem shell.
+
+    O envio e' o mesmo caminho do .gguf: o navegador manda o arquivo cru para
+    ``/admin/api/uploads/<job>`` e o instalador copia para ``/models/wakeword``.
+    O que estes testes protegem: o .zip do treino e' aceito e extraido com os
+    nomes bases (sem a pasta que vem dentro), o modelo anterior sai do
+    diretorio, e a palavra/limiar do yaml acompanha o keywords.txt do modelo.
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-wakeup-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _zip(self) -> Path:
+        import zipfile
+        path = self.dir / "james_kws_assistente.zip"
+        with zipfile.ZipFile(path, "w") as bundle:
+            bundle.writestr("modelo/encoder-epoch-15.int8.onnx", b"E" * 100)
+            bundle.writestr("modelo/decoder-epoch-15.int8.onnx", b"D" * 50)
+            bundle.writestr("modelo/joiner-epoch-15.int8.onnx", b"J" * 20)
+            bundle.writestr("modelo/tokens.txt", "\u2581assistente 9\n")
+            bundle.writestr("modelo/bpe.model", b"B" * 10)
+            bundle.writestr("modelo/keywords.txt",
+                            "\u2581assistente :2.0 #0.25 @assistente\n")
+        return path
+
+    def test_zip_is_extracted_by_base_name(self) -> None:
+        from scripts.install_component import _collect_wakeword_uploads
+        parts = _collect_wakeword_uploads([self._zip()])
+        self.assertIn("encoder-epoch-15.int8.onnx", parts)
+        self.assertIn("tokens.txt", parts)
+        self.assertEqual(parts["encoder-epoch-15.int8.onnx"].read_bytes(),
+                         b"E" * 100)
+        # A pasta interna do zip nao pode vazar para o caminho de destino.
+        self.assertTrue(all("/" not in name for name in parts))
+        for path in parts.values():
+            path.unlink(missing_ok=True)
+
+    def test_zip_finishes_the_upload_alone(self) -> None:
+        from hub.admin import _ready_to_install
+        self.assertTrue(_ready_to_install("wakeword", [self._zip()]))
+
+    def test_loose_files_need_all_parts(self) -> None:
+        from hub.admin import _ready_to_install
+        base = [self.dir / "encoder-epoch-15.int8.onnx",
+                self.dir / "decoder-epoch-15.int8.onnx"]
+        for path in base:
+            path.write_bytes(b"x")
+        self.assertFalse(_ready_to_install("wakeword", base))
+        joiner = self.dir / "joiner-epoch-15.int8.onnx"
+        joiner.write_bytes(b"x")
+        self.assertFalse(_ready_to_install("wakeword", base + [joiner]))
+        tokens = self.dir / "tokens.txt"
+        tokens.write_text("x")
+        self.assertTrue(_ready_to_install("wakeword", base + [joiner, tokens]))
+
+    def test_yaml_follows_the_model_keywords(self) -> None:
+        from scripts.install_component import (_apply_wakeword_keyword_config,
+                                               WAKE_CONFIG, _collect_wakeword_uploads)
+        config = self.dir / "wake_word.yaml"
+        config.write_text('# comentario que fica\nword: "outra"\n'
+                          "sensitivity: 0.6\nmodel_dir: \"/models/wakeword\"\n",
+                          encoding="utf-8")
+        original = config
+        try:
+            import scripts.install_component as module
+            module.WAKE_CONFIG = config
+            _apply_wakeword_keyword_config(_collect_wakeword_uploads([self._zip()]))
+            text = config.read_text(encoding="utf-8")
+            self.assertIn('word: "assistente"', text)
+            self.assertIn("sensitivity: 0.25", text)
+            # O `:2.0` do keywords.txt e' o keywords_score; sem ele o limiar
+            # nao significa o que foi medido no treino.
+            self.assertIn("score: 2", text)
+            self.assertIn("# comentario que fica", text)
+            self.assertIn('model_dir: "/models/wakeword"', text)
+        finally:
+            import scripts.install_component as module
+            module.WAKE_CONFIG = original
+        for path in _collect_wakeword_uploads([self._zip()]).values():
+            path.unlink(missing_ok=True)
+
+    def _admin(self):
+        fx = AdminFixture()
+        self.addCleanup(shutil.rmtree, fx.root, True)
+        return fx
+
+    def test_upload_job_accepts_zip_and_rejects_other(self) -> None:
+        fx = self._admin()
+        state = fx.state()
+        data = self._zip().read_bytes()
+        job = state.receive_upload("admin", "wakeword", "james_kws_assistente.zip",
+                                   self._reader(data), len(data))
+        self.assertEqual(job["state"], STATE_DONE)
+        with self.assertRaises(ValueError):
+            state.receive_upload("admin", "wakeword", "malware.exe",
+                                 self._reader(b"x"), 1)
+
+    def test_request_without_bundle_finds_the_package(self) -> None:
+        """Pedido de upload nao traz "bundle"; o instalador precisa procurar.
+
+        `Path("")` e' `Path('.')`, entao `if not bundle.is_dir()` nunca entrava
+        e o instalador procurava o binario no diretorio de trabalho: todo envio
+        de palavra-gatilho falhava com "sherpa-onnx-keyword-spotter nao
+        encontrado", mesmo com o pacote em /opt/james-assistant/packages.
+        """
+        import scripts.install_component as module
+        state_dir = self.dir / "state"
+        (state_dir / "requests").mkdir(parents=True)
+        bundle = self.dir / "packages" / "wakeword"
+        bundle.mkdir(parents=True)
+        (bundle / "sherpa-onnx-keyword-spotter").write_text("x")
+        request = state_dir / "requests" / "wakeword.request"
+        request.write_text(json.dumps({
+            "component_id": "wakeword", "requested_by": "admin",
+            "requested_ts": int(time.time()), "downloaded": []}),
+            encoding="utf-8")
+        calls = []
+
+        class FakeManager:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def find_bundle(self, component):
+                return bundle
+
+        original_manager = module.ComponentManager
+        original_installers = dict(module.INSTALLERS)
+        module.ComponentManager = FakeManager
+        module.INSTALLERS["wakeword"] = (
+            lambda found, downloaded, wheelhouse: calls.append((found, downloaded)))
+        try:
+            failures = module.process_requests(state_dir)
+        finally:
+            module.ComponentManager = original_manager
+            module.INSTALLERS.clear()
+            module.INSTALLERS.update(original_installers)
+        self.assertEqual(failures, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], bundle)
+
+    @staticmethod
+    def _reader(data: bytes):
+        remaining = [data]
+
+        def read(count: int) -> bytes:
+            chunk = remaining[0][:count]
+            remaining[0] = remaining[0][count:]
+            return chunk
+
+        return read
+
+
 # ------------------------- socket TCP e indice da API ----------------------
 
 
@@ -3258,6 +3413,63 @@ class InstallToDiskTests(unittest.TestCase):
         install = (REPO / "install.sh").read_text(encoding="utf-8")
         self.assertIn("james-install-to-disk.sh", install)
         self.assertIn("/usr/local/bin/james-install-to-disk\n", install)
+
+
+class UbuntuGlibcPackageTests(unittest.TestCase):
+    """A imagem Ubuntu nao pode embarcar os binarios musl de packages/.
+
+    O que estava errado (visto na maquina real, Ubuntu 24.04):
+      - llama-server (musl) -> exec falha com "No such file or directory"
+        porque /lib/ld-musl-x86_64.so.1 nao existe em glibc;
+      - libonnxruntime.so (musl) -> "libc.musl-x86_64.so.1: cannot open shared
+        object file", wake-word em loop de restart;
+      - python3-pip ausente -> Kokoro falhava com "No module named pip".
+    """
+
+    def setUp(self) -> None:
+        self.build = (REPO / "scripts" / "build-image.sh").read_text(encoding="utf-8")
+
+    def test_ubuntu_swaps_the_musl_packages(self) -> None:
+        self.assertIn("stage_glibc_packages", self.build)
+        self.assertIn('stage_glibc_packages "$rootfs"', self.build)
+        self.assertIn("sherpa-onnx-keyword-spotter", self.build)
+        self.assertIn("libonnxruntime.so", self.build)
+
+    def test_ubuntu_brings_pip_and_libgomp(self) -> None:
+        self.assertIn("python3-pip", self.build)
+        self.assertIn("libgomp1", self.build)
+
+    def test_kokoro_python_package_enters_the_image(self) -> None:
+        self.assertIn("KOKORO_PY_PACKAGE", self.build)
+        self.assertIn("kokoro-onnx", self.build)
+        self.assertIn("pip3 install", self.build)
+
+    def test_glibc_assets_are_pinned_with_sha256(self) -> None:
+        import re
+        for name in ("LLAMA_GLIBC_SHA256", "SHERPA_GLIBC_SHA256"):
+            match = re.search(rf'readonly {name}="([0-9a-f]+)"', self.build)
+            self.assertIsNotNone(match, name)
+            self.assertEqual(len(match.group(1)), 64, name)
+        self.assertIn("LLAMA_GLIBC_TAG=", self.build)
+        self.assertIn("SHERPA_GLIBC_TAG=", self.build)
+
+    def test_chroot_exec_returns_the_command_status(self) -> None:
+        """`if ! chroot_exec ...` so' funciona se a funcao devolver o status.
+
+        Antes ela terminava no laco de umount (sempre 0): a falha de dentro do
+        chroot virava sucesso e o `|| warn` nunca disparava.
+        """
+        import re
+        match = re.search(r"^chroot_exec\(\) \{.*?^\}", self.build,
+                          re.S | re.M)
+        self.assertIsNotNone(match)
+        self.assertIn('return "$rc"', match.group(0))
+
+    def test_script_parses(self) -> None:
+        import subprocess
+        done = subprocess.run(["bash", "-n", str(REPO / "scripts" / "build-image.sh")],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
 
 if __name__ == "__main__":

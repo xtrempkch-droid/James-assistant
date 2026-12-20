@@ -58,6 +58,26 @@ readonly UBUNTU_SUITE="noble"
 readonly ALPINE_BRANCH="v3.20"
 readonly ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
 
+# Os pacotes de packages/ sao builds musl (Alpine): no Ubuntu (glibc) eles
+# morrem no loader ("libc.musl-x86_64.so.1: cannot open shared object file").
+# A imagem Ubuntu troca esses binarios pelos builds oficiais glibc das mesmas
+# versoes usadas no pacote musl, baixados no build e guardados no cache.
+#   llama.cpp b13539  (mesma build do llama-server musl de packages/llama)
+#   sherpa-onnx v2.0.3 (a mesma do pacote de palavra-gatilho)
+# O sha256 fixo e' o que garante que o download e' o arquivo auditado: o
+# GitHub libera releases novas, os assets dessas tags nao mudam.
+readonly LLAMA_GLIBC_TAG="b13539"
+readonly LLAMA_GLIBC_ASSET="llama-${LLAMA_GLIBC_TAG}-bin-ubuntu-x64.tar.gz"
+readonly LLAMA_GLIBC_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_GLIBC_TAG}/${LLAMA_GLIBC_ASSET}"
+readonly LLAMA_GLIBC_SHA256="e95e5ddcdd83d053965c035885bb1ff9cc65584c38be1d58e4c8cd6415779fbf"
+readonly SHERPA_GLIBC_TAG="v2.0.3"
+readonly SHERPA_GLIBC_ASSET="sherpa-onnx-${SHERPA_GLIBC_TAG}-linux-x64-shared.tar.bz2"
+readonly SHERPA_GLIBC_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/${SHERPA_GLIBC_TAG}/${SHERPA_GLIBC_ASSET}"
+readonly SHERPA_GLIBC_SHA256="615b1bf0140bf09051c15fde6579e48543696352ebd477217d2e69b49d9aec13"
+
+# O pacote Python da voz (scripts/install_component.py usa o mesmo nome).
+readonly KOKORO_PY_PACKAGE="kokoro-onnx"
+
 BASE=""
 PROFILE="gpu-simples"
 INCLUDE_MODEL=""
@@ -441,6 +461,7 @@ tool_install_hint() {
         sgdisk|parted)   echo "gdisk / parted" ;;
         losetup)         echo "util-linux" ;;
         curl)            echo "curl" ;;
+        bzip2)           echo "bzip2" ;;
         rsync)           echo "rsync" ;;
         *)               echo "$1" ;;
     esac
@@ -451,7 +472,7 @@ check_tools() {
     local common="mksquashfs xorriso losetup rsync"
 
     case "$BASE" in
-        ubuntu)  local need="$common debootstrap grub-mkrescue grub-mkimage mkfs.vfat mcopy mmd" ;;
+        ubuntu)  local need="$common curl bzip2 debootstrap grub-mkrescue grub-mkimage mkfs.vfat mcopy mmd" ;;
         # parted: tabela de particoes do disco cru. extlinux: boot BIOS.
         alpine)  local need="$common curl grub-mkrescue mkfs.vfat mkfs.ext4 extlinux parted dd" ;;
     esac
@@ -652,6 +673,98 @@ stage_model() {
     rootfs_do chmod 0644 "$chroot_root/models/$name"
 }
 
+# Baixa um asset de release para o cache e confere o sha256 antes de aceitar.
+# $1 url  $2 sha256 esperado  $3 caminho de destino
+fetch_glibc_asset() {
+    local url="$1" want="$2" dest="$3" have=""
+    if [ -f "$dest" ]; then
+        have=$(sha256sum "$dest" | cut -d' ' -f1)
+    fi
+    if [ "$have" = "$want" ]; then
+        log "cache glibc: $(basename "$dest") (sha256 ok)"
+        return 0
+    fi
+    log "baixando $(basename "$dest")"
+    run curl -fsSL --retry 3 -o "$dest.part" "$url" \
+        || fail_build "nao consegui baixar $url (rede ou certificados CA?)"
+    have=$(sha256sum "$dest.part" | cut -d' ' -f1)
+    if [ "$have" != "$want" ]; then
+        run rm -f "$dest.part"
+        fail_build "sha256 de $(basename "$dest") nao confere: esperado $want, obtido $have"
+    fi
+    run mv "$dest.part" "$dest"
+}
+
+# Troca os binarios musl de packages/ pelos builds glibc oficiais (Ubuntu).
+#
+# packages/llama e packages/wakeword foram compilados/empacotados para musl
+# (Alpine). Numa imagem Ubuntu eles falham no loader: o llama-server nem
+# executa ("No such file or directory" no /lib/ld-musl) e a libonnxruntime.so
+# musl nao abre ("libc.musl-x86_64.so.1: cannot open shared object file"), o
+# que deixava a palavra-gatilho em loop de restart. Os modelos em
+# packages/wakeword/model/ sao os mesmos -- so' o binario e as .so mudam.
+stage_glibc_packages() {
+    local chroot_root="$1"
+    local packages="$chroot_root/opt/james-assistant/packages"
+    if [ ! -d "$packages/llama" ] || [ ! -d "$packages/wakeword" ]; then
+        warn "packages/ausente no rootfs; binarios glibc nao trocados"
+        return 0
+    fi
+
+    local cache="${CACHE_DIR:-$WORK_DIR/cache}/glibc"
+    local unpack="$WORK_DIR/glibc"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        run mkdir -p "$cache" "$unpack"
+        fetch_glibc_asset "$LLAMA_GLIBC_URL" "$LLAMA_GLIBC_SHA256" \
+            "$cache/$LLAMA_GLIBC_ASSET"
+        fetch_glibc_asset "$SHERPA_GLIBC_URL" "$SHERPA_GLIBC_SHA256" \
+            "$cache/$SHERPA_GLIBC_ASSET"
+        run rm -rf "$unpack/llama" "$unpack/sherpa"
+        run mkdir -p "$unpack/llama" "$unpack/sherpa"
+        run tar -xzf "$cache/$LLAMA_GLIBC_ASSET" -C "$unpack/llama"
+        run tar -xjf "$cache/$SHERPA_GLIBC_ASSET" -C "$unpack/sherpa"
+    else
+        log "[dry-run] trocaria packages/llama e packages/wakeword pelos builds glibc"
+        return 0
+    fi
+
+    local llama_src="$unpack/llama/llama-${LLAMA_GLIBC_TAG}"
+    local sherpa_src="$unpack/sherpa/sherpa-onnx-${SHERPA_GLIBC_TAG}-linux-x64-shared"
+    [ -x "$llama_src/llama-server" ] || fail_build "llama-server ausente em $llama_src"
+    [ -x "$sherpa_src/bin/sherpa-onnx-keyword-spotter" ] \
+        || fail_build "sherpa-onnx-keyword-spotter ausente em $sherpa_src"
+
+    log "trocando packages/llama pelo llama.cpp glibc ($LLAMA_GLIBC_TAG)"
+    rootfs_do rm -rf "$packages/llama"
+    rootfs_do mkdir -p "$packages/llama"
+    # So' o servidor e as bibliotecas que ele carrega. Os backends de CPU
+    # (libggml-cpu-*.so) vao todos: o ggml escolhe o melhor para o processador
+    # na hora de subir, e um build so' com a variante x64 perde AVX2.
+    rootfs_do cp -a "$llama_src/llama-server" "$llama_src/LICENSE" \
+        "$llama_src/libllama-server-impl.so" "$packages/llama/"
+    local pattern path
+    for pattern in "libllama.so*" "libllama-common.so*" "libmtmd.so*" \
+                   "libggml.so*" "libggml-base.so*" "libggml-cpu-*.so"; do
+        for path in "$llama_src"/$pattern; do
+            [ -e "$path" ] || continue
+            rootfs_do cp -a "$path" "$packages/llama/"
+        done
+    done
+
+    log "trocando packages/wakeword pelo sherpa-onnx glibc ($SHERPA_GLIBC_TAG)"
+    rootfs_do rm -f "$packages/wakeword/sherpa-onnx-keyword-spotter"
+    rootfs_do cp -a "$sherpa_src/bin/sherpa-onnx-keyword-spotter" \
+        "$packages/wakeword/"
+    # As .so musl tem o mesmo nome das glibc: remover antes evita ficar com
+    # duas versoes misturadas e o loader pegar a errada.
+    rootfs_do rm -f "$packages/wakeword/libonnxruntime.so" \
+        "$packages/wakeword/libsherpa-onnx-c-api.so" \
+        "$packages/wakeword/libsherpa-onnx-cxx-api.so"
+    rootfs_do cp -a "$sherpa_src/lib/libonnxruntime.so" \
+        "$sherpa_src/lib/libsherpa-onnx-c-api.so" \
+        "$sherpa_src/lib/libsherpa-onnx-cxx-api.so" "$packages/wakeword/"
+}
+
 write_credentials() {
     local outdir="$1" password="$2" rootfs="${3:-}"
     local file="$outdir/credentials.txt"
@@ -791,6 +904,7 @@ chroot_exec() {
     fi
 
     log "chroot [$rootfs] ($shell): $cmd"
+    local rc=0
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] chroot %s %s -c %q\n' "$rootfs" "$shell" "$cmd"
     else
@@ -798,12 +912,12 @@ chroot_exec() {
             sudo chroot "$rootfs" /usr/bin/env -i \
                 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 HOME=/root TERM=dumb DEBIAN_FRONTEND=noninteractive \
-                "$shell" -c "$cmd"
+                "$shell" -c "$cmd" || rc=$?
         else
             chroot "$rootfs" /usr/bin/env -i \
                 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 HOME=/root TERM=dumb DEBIAN_FRONTEND=noninteractive \
-                "$shell" -c "$cmd"
+                "$shell" -c "$cmd" || rc=$?
         fi
     fi
 
@@ -817,6 +931,9 @@ chroot_exec() {
         fi
         unset 'CLEANUP_MOUNTS[m]'
     done
+    # Devolve o status do comando de dentro: quem chama em `if`/`||` desliga o
+    # errexit para a funcao inteira, e sem isto a falha virava sucesso.
+    return "$rc"
 }
 
 # Roda o install.sh do James-assistant dentro do rootfs, a partir da copia
@@ -1404,7 +1521,10 @@ build_ubuntu() {
 
     chroot_exec "$rootfs" "apt-get update -qq"
     # casper e' o que monta o sistema live no Ubuntu e instala os hooks de
-    # initramfs. python3-venv nao entra: o Hub e' stdlib puro.
+    # initramfs. O Hub e' stdlib puro, mas a VOZ nao: o servidor do Kokoro roda
+    # em Python e importa kokoro-onnx (numpy + onnxruntime). Sem python3-pip o
+    # painel falhava com "No module named pip" e a maquina ficava muda.
+    # libgomp1: o llama-server oficial (glibc) e' ligado em OpenMP.
     #
     # linux-image-generic e' o kernel: o debootstrap minbase nao traz nenhum,
     # e sem vmlinuz a ISO nao tem o que iniciar (o script aborta logo depois
@@ -1413,11 +1533,21 @@ build_ubuntu() {
     # modulos i386-pc que o james-install-to-disk usa para o boot por BIOS.
     chroot_exec "$rootfs" "apt-get install -y --no-install-recommends \
         ca-certificates casper curl dbus efibootmgr initramfs-tools \
-        grub-common grub2-common grub-pc-bin \
-        linux-image-generic locales openssh-server python3 rsync sqlite3 \
-        sudo systemd systemd-sysv tzdata"
+        grub-common grub2-common grub-pc-bin libgomp1 \
+        linux-image-generic locales openssh-server python3 python3-pip \
+        rsync sqlite3 sudo systemd systemd-sysv tzdata"
+
+    # A biblioteca da voz entra no build para a imagem funcionar SEM internet:
+    # o painel so' precisa receber os modelos .onnx/.bin pelo navegador. Se o
+    # indice Python nao responder, o build continua (a maquina ainda pode
+    # instalar o pacote depois, com python3-pip no lugar).
+    if ! chroot_exec "$rootfs" "pip3 install --break-system-packages --no-cache-dir \
+        --disable-pip-version-check --quiet ${KOKORO_PY_PACKAGE}"; then
+        warn "${KOKORO_PY_PACKAGE} nao instalado no build; o painel ainda pode instalar (python3-pip esta na imagem) ou use --wheelhouse"
+    fi
 
     stage_repo "$rootfs/opt/james-assistant"
+    stage_glibc_packages "$rootfs"
     stage_model "$rootfs"
     run_install_in_chroot "$rootfs"
     purge_affinity_dropins "$rootfs"

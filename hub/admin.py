@@ -130,6 +130,16 @@ def _ready_to_install(component_id: str, files: list[Path]) -> bool:
     if component_id == "kokoro":
         suffixes = {path.suffix for path in files}
         return ".onnx" in suffixes and ".bin" in suffixes
+    if component_id == "wakeword":
+        # Um .zip traz o modelo inteiro; o envio avulso so' fecha quando as
+        # quatro partes (encoder, decoder, joiner, tokens) estao no disco.
+        names = {path.name.lower() for path in files}
+        if any(name.endswith(".zip") for name in names):
+            return True
+        def _has(prefix: str) -> bool:
+            return any(name.startswith(prefix) for name in names)
+        return (_has("encoder") and _has("decoder") and _has("joiner")
+                and "tokens.txt" in names)
     return bool(files)
 
 
@@ -1220,14 +1230,19 @@ class AdminState:
         """Recebe um arquivo enviado pelo navegador e pede a instalacao.
 
         O ``job_id`` decide o destino: ``model`` vai para ``/models``; ``kokoro``
-        vai para os modelos da voz.
+        vai para ``/models/kokoro``; ``wakeword`` vai para ``/models/wakeword``.
         """
-        if job_id not in ("model", "kokoro"):
+        if job_id not in ("model", "kokoro", "wakeword"):
             raise ValueError("destino invalido para o envio")
         if job_id == "model" and Path(filename).suffix != ".gguf":
             raise ValueError("o modelo de linguagem precisa ser um arquivo .gguf")
         if job_id == "kokoro" and Path(filename).suffix not in (".onnx", ".bin"):
             raise ValueError("os modelos da voz sao .onnx e .bin")
+        if job_id == "wakeword" and Path(filename).suffix not in (
+                ".zip", ".onnx", ".txt", ".model"):
+            raise ValueError(
+                "para a palavra-gatilho envie o .zip do modelo ou os arquivos "
+                ".onnx/.txt/.model")
         if job_id == "kokoro":
             blocked = python_env_problem()
             if blocked:

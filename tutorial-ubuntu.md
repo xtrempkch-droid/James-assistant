@@ -511,8 +511,34 @@ O download é retomável: se cair no meio, clicar de novo continua de onde parou
 envio pelo navegador também acumula arquivos em vez de substituí-los, então dá
 para mandar o `.onnx` agora e o `.bin` depois.
 
+### Enviar os arquivos pelo navegador (sem internet no servidor)
+
+A aba **Voz e componentes** tem o cartão **Enviar um arquivo do seu computador**.
+O destino sai do **nome do arquivo** — não precisa escolher pasta nem pasta
+intermediária no seu computador:
+
+| Arquivo | Vai para | Observação |
+|---|---|---|
+| `kokoro-v1.0.onnx` | `/models/kokoro` | a voz (Kokoro) |
+| `voices-v1.0.bin` | `/models/kokoro` | precisa dos dois para instalar |
+| `kokoro-v1.0.fp16.onnx` | `/models/kokoro` | opcional; o `kokoro-v1.0.onnx` já basta |
+| `james_kws_assistente.zip` (ou `encoder/decoder/joiner .onnx` + `tokens.txt` + `bpe.model`) | `/models/wakeword` | palavra-gatilho; veja a seção 10 |
+| `*.gguf` | `/models` | modelo de linguagem |
+
+Envie **um por vez** e na ordem que quiser: o painel guarda o que chegou e só
+dispara a instalação quando o conjunto está completo (na voz, um `.onnx` e um
+`.bin`; na palavra-gatilho, o `.zip` inteiro ou as quatro partes soltas).
+
+O que **não** fazer: descompactar o modelo da palavra-gatilho e mandar os `.onnx`
+dele achando que é voz. O nome `encoder-...onnx` já manda para
+`/models/wakeword`; `kokoro-*.onnx` e `voices-*.bin` vão para `/models/kokoro`.
+
 A instalação faz tudo: copia o programa e os modelos, liga
 `kokoro.service` e **gera os áudios das saudações**. Pode levar alguns minutos.
+Na imagem Ubuntu o pacote Python da voz (`kokoro-onnx`) já vem instalado no
+build, então isso funciona **sem internet**; numa instalação antiga, o painel
+instala o pacote com `pip` (precisa de internet uma vez) ou com
+`--wheelhouse`.
 
 Depois, conferir:
 
@@ -582,6 +608,18 @@ Verificado nesta máquina: **6,62 s de áudio em 0,24 s de CPU** (RTF 0,037,
 > dispara em limiar nenhum**. Para português, copie para `/models/wakeword/` um
 > modelo treinado na língua (encoder/decoder/joiner + `tokens.txt` +
 > `bpe.model`). Nada no código fixa idioma nem palavra.
+
+Para trocar por um modelo em português **pelo painel**: aba **Voz e
+componentes** → **Enviar um arquivo do seu computador** → escolha o `.zip` do
+modelo (ex.: `james_kws_assistente.zip`). O instalador extrai os arquivos, troca
+os `.onnx` de `/models/wakeword`, ajusta `word`/`sensitivity`/`score` em
+`/config/wake_word.yaml` a partir do `keywords.txt` do pacote e reinicia o
+`wake-word.service`. Confira com `james-wake-word --check-only`.
+
+> O detector pode disparar demais com o limiar que veio do treino (modelos
+> pequenos treinados com TTS sintético costumam ser sensíveis): aumente
+> `sensitivity` em `/config/wake_word.yaml` (ex.: de 0,25 para 0,4) e reinicie
+> o serviço.
 
 A palavra vem de `/config/wake_word.yaml`:
 

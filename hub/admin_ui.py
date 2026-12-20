@@ -563,7 +563,9 @@ async function viewLog(id) {
 // 5 GB, sem barra o usuario acharia que travou.
 function uploadFile(jobId, file, statusId, onDone) {
   if (!file) { msg(statusId, 'Escolha um arquivo primeiro.', false); return; }
-  const alvo = jobId === 'kokoro' ? 'da voz' : 'do modelo';
+  const alvo = jobId === 'kokoro' ? 'os modelos da voz'
+    : jobId === 'wakeword' ? 'o modelo da palavra-gatilho'
+    : 'o modelo de linguagem';
   if (!confirm('Enviar "' + file.name + '" (' + humanBytes(file.size) + ') para o '
       + 'servidor?\n\nO arquivo vai pela rede local; pode levar alguns minutos. '
       + 'Não feche esta aba durante o envio.')) return;
@@ -611,11 +613,40 @@ function uploadFileSection() {
              'model-status', () => refreshModels());
 }
 
-function installKokoroFromFile() {
-  if (kokoroBlocked()) { msg('components-status', kokoroBlocked(), false); return; }
+// O botao "Enviar um arquivo do seu computador" atende os tres destinos. Quem
+// decide e' o nome do arquivo: o usuario nao precisa saber qual e' qual.
+function uploadDestination(name) {
+  const lower = String(name || '').toLowerCase();
+  if (lower.endsWith('.gguf')) return 'model';
+  if (lower.endsWith('.zip') || lower.endsWith('.txt') || lower.endsWith('.model')) {
+    return 'wakeword';
+  }
+  if (lower.endsWith('.bin')) return 'kokoro';
+  if (lower.endsWith('.onnx')) {
+    return /^(encoder|decoder|joiner)/.test(lower) ? 'wakeword' : 'kokoro';
+  }
+  return '';
+}
+
+function uploadFromComputer() {
   const input = document.getElementById('kokoro-file');
-  uploadFile('kokoro', input && input.files && input.files[0],
-             'components-status', () => refreshComponents());
+  const file = input && input.files && input.files[0];
+  if (!file) { msg('components-status', 'Escolha um arquivo primeiro.', false); return; }
+  const destino = uploadDestination(file.name);
+  if (!destino) {
+    msg('components-status', 'Não reconheci "' + file.name + '". Use os .onnx/.bin '
+        + 'da voz, o .zip (ou os .onnx/tokens.txt/bpe.model) da palavra-gatilho, '
+        + 'ou um .gguf.', false);
+    return;
+  }
+  if (destino === 'kokoro' && kokoroBlocked()) {
+    msg('components-status', kokoroBlocked(), false);
+    return;
+  }
+  uploadFile(destino, file, 'components-status', () => {
+    refreshComponents();
+    if (destino === 'model' && typeof refreshModels === 'function') refreshModels();
+  });
 }
 
 // --------------------------- modelo de linguagem -------------------------
@@ -1014,9 +1045,16 @@ def _html_upload_card() -> str:
         '<p class="hint">Use quando o servidor <b>não tem internet</b> (o caso '
         "normal): o arquivo sai do seu computador e vai pela rede local. É o "
         "mesmo que copiar por pendrive, sem sair da cadeira.</p>"
-        '<label class="field"><span>Arquivo (.onnx, .bin ou .gguf)</span>'
-        '<input type="file" id="kokoro-file" accept=".onnx,.bin,.gguf"></label>'
-        '<button class="primary" onclick="installKokoroFromFile()">'
+        '<p class="hint">O destino sai do nome do arquivo: <b>.onnx</b> e '
+        "<b>.bin</b> (kokoro-v1.0.onnx, voices-v1.0.bin) vão para a voz; "
+        "<b>encoder/decoder/joiner .onnx</b>, <b>tokens.txt</b>, "
+        "<b>bpe.model</b> ou o <b>.zip</b> do modelo vão para a "
+        "palavra-gatilho; <b>.gguf</b> vai para o modelo de linguagem. "
+        "Envie um por vez; pode repetir o envio quantas vezes quiser.</p>"
+        '<label class="field"><span>Arquivo (.onnx, .bin, .gguf, .zip, .txt)</span>'
+        '<input type="file" id="kokoro-file"'
+        ' accept=".onnx,.bin,.gguf,.zip,.txt,.model"></label>'
+        '<button class="primary" onclick="uploadFromComputer()">'
         "Enviar e instalar</button>"
         '<span id="components-status-bar" class="hidden" style="margin-top:0.5rem">'
         '<div class="bar"><span style="width:0"></span></div>'
@@ -1057,7 +1095,7 @@ def _html_tab_panels(data: dict, role: str) -> str:
         '<span id="components-status" class="msg"></span></div>'
         '<div class="card hidden" id="component-log-card"><h3>Detalhes</h3>'
         '<pre class="mono" id="component-log"></pre></div>'
-        f"{_html_upload_card() if role == ROLE_ADMIN and not data['kokoro'].get('blocked_reason') else ''}"
+        f"{_html_upload_card() if role == ROLE_ADMIN else ''}"
         "</section>")
 
     # -- modelo de linguagem (so' admin) --------------------------------
