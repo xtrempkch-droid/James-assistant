@@ -1490,6 +1490,13 @@ build_ubuntu() {
     local outdir
     outdir=$(dirname "$OUTPUT")
     run mkdir -p "$outdir" "$work"
+    # Um build anterior que falhou preserva a area de trabalho (para poder
+    # investigar o chroot), e o debootstrap NUM diretorio ja' populado morre
+    # em "Extracting base-files... tar failed". Recomecar do zero evita que a
+    # segunda tentativa falhe por causa de um resto da primeira.
+    if [ -d "$rootfs" ]; then
+        rootfs_do rm -rf "$rootfs"
+    fi
     rootfs_do mkdir -p "$rootfs"
 
     local password
@@ -1517,6 +1524,14 @@ build_ubuntu() {
         as_root cp "$policy" "$rootfs/usr/sbin/policy-rc.d"
         as_root chmod 0755 "$rootfs/usr/sbin/policy-rc.d"
         rm -f "$policy"
+    fi
+
+    # O debootstrap escreve sources.list so' com `main`, e python3-pip (de que
+    # a voz precisa) vem de `universe`. Sem o componente o apt responde
+    # "Package 'python3-pip' has no installation candidate" e o build aborta.
+    if [ "$DRY_RUN" -eq 0 ]; then
+        chroot_exec "$rootfs" "grep -q ' universe' /etc/apt/sources.list \
+            || sed -i 's/^deb \\(.*\\) main\$/deb \\1 main universe/' /etc/apt/sources.list"
     fi
 
     chroot_exec "$rootfs" "apt-get update -qq"

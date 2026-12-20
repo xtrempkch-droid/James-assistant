@@ -3465,6 +3465,25 @@ class UbuntuGlibcPackageTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertIn('return "$rc"', match.group(0))
 
+    def test_ubuntu_sources_get_universe(self) -> None:
+        """python3-pip vem de universe; o debootstrap so' escreve main."""
+        self.assertIn("main universe", self.build)
+        self.assertIn("/etc/apt/sources.list", self.build)
+
+    def test_build_starts_from_a_clean_rootfs(self) -> None:
+        """Area de trabalho preservada de um build que falhou quebra o debootstrap.
+
+        `debootstrap` num diretorio ja' populado aborta em
+        "Extracting base-files... tar failed"; recomecar do zero evita que a
+        segunda tentativa falhe por causa da primeira.
+        """
+        import re
+        match = re.search(r"^build_ubuntu\(\) \{.*?^\}", self.build,
+                          re.S | re.M)
+        self.assertIsNotNone(match)
+        corpo = match.group(0)
+        self.assertIn('rootfs_do rm -rf "$rootfs"', corpo)
+
     def test_script_parses(self) -> None:
         import subprocess
         done = subprocess.run(["bash", "-n", str(REPO / "scripts" / "build-image.sh")],

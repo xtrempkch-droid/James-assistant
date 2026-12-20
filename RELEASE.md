@@ -34,6 +34,13 @@ consultas externas opcionais (desligadas por padrão).
 Os binários externos no Alpine **são builds musl nossos**, verificados com
 inferência real. Não dependem de `gcompat`.
 
+Na imagem Ubuntu os binários de `packages/` são **trocados no build** pelos
+builds oficiais glibc da mesma versão (`llama.cpp b13539` e
+`sherpa-onnx v2.0.3`, com `sha256` fixo no `scripts/build-image.sh`), porque os
+musl não carregam em glibc. A imagem também leva `python3-pip` e o pacote
+Python `kokoro-onnx` já instalado: a voz só precisa receber os modelos
+`.onnx`/`.bin` pelo painel, sem internet.
+
 ## Passo a passo
 
 Cada sistema tem seu próprio tutorial. Siga o do arquivo que você baixou:
@@ -148,6 +155,6 @@ O nome precisa ser o que `/config/models.json` espera:
 | Componente | Versão empacotada |
 |---|---|
 | Hub / painel / memória | 1.0.0 |
-| `llama-server` | build musl estático (verificado com inferência real) |
-| Detector de palavra-gatilho | sherpa-onnx 1.12.15 + onnxruntime 1.28 (musl) |
-| Kokoro | só na imagem Ubuntu (`onnxruntime` de glibc) |
+| `llama-server` | musl estático (Alpine) / llama.cpp `b13539` glibc oficial (Ubuntu) |
+| Detector de palavra-gatilho | sherpa-onnx 2.0.3 (glibc na imagem Ubuntu; musl no pacote Alpine) |
+| Kokoro | só na imagem Ubuntu (`kokoro-onnx` já instalado no build) |
