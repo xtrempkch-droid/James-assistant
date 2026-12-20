@@ -39,6 +39,16 @@
       "playful_enabled": false,
       "output_type": "none",
       "output_target": ""
+    },
+    {
+      "device_id": "local",
+      "display_name": "Painel local (microfone e alto-falante)",
+      "api_key": "CHANGE_ME_local_9f8e7d6c5b4a",
+      "enabled": true,
+      "greeting_enabled": false,
+      "playful_enabled": false,
+      "output_type": "alsa",
+      "output_target": "plughw:0,0"
     }
   ]
 }

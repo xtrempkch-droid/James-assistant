@@ -236,30 +236,52 @@ dita um turno antes.
 
 ### Consultas externas (opt-in, desligado por padrão)
 
-`hub/web.py` resolve três tipos de pergunta que o modelo não pode responder de
-memória — clima, câmbio e verbete de enciclopédia. Nasce desligado: sem
-`/config/internet.yaml` com `enabled: true`, `WebLookup.lookup()` devolve `None`
-na primeira linha e nunca toca a rede.
+`hub/web.py` resolve quatro tipos de pergunta que o modelo não pode responder de
+memória — clima, câmbio, verbete de enciclopédia e obras literárias. Nasce
+desligado: sem `/config/internet.yaml` com `enabled: true`, `WebLookup.lookup()`
+devolve `None` na primeira linha e nunca toca a rede.
 
 | Provedor | Gatilho | Fonte | Chave |
 |---|---|---|---|
 | `clima` | clima, tempo, temperatura, chuva, previsão | `wttr.in` | nenhuma |
 | `cambio` | cotação, dólar, euro, quanto está | `api.frankfurter.app` | nenhuma |
 | `wikipedia` | quem foi, quem é, pesquise sobre | `pt.wikipedia.org` | nenhuma |
+| `literatura` | livro, obra, autor, escritor, poema, "quem escreveu", resumo/sinopse, personagens, Biblioteca Nacional, Gutenberg, Wikisource... | `gov.br/bn` (Biblioteca Nacional), `pt.wikisource.org`, `gutenberg.org`, `openlibrary.org`, `archive.org` | nenhuma |
+
+O provedor `literatura` consulta as fontes em paralelo (cada uma no seu
+timeout; a que falhar fica de fora) e junta título, autor, ano e link num bloco
+de até 900 caracteres. A fonte citada na pergunta ("na Biblioteca Nacional",
+"no Gutenberg"...) vem primeiro. As chaves de `providers` permitem desligar
+cada fonte (`biblioteca_nacional`, `wikisource`, `gutenberg`, `openlibrary`,
+`internet_archive`) ou a busca literária inteira (`literatura: false`).
+
+Quando o `internet.yaml` está ligado, o system prompt ensina ao modelo a
+ferramenta `[[BUSCAR: termo]]` (`WEB_TOOL_PROMPT` em `hub/api.py`). Se a pergunta
+não casa com a detecção automática (ex.: *"ache os documentos sobre..."*), o
+modelo emite a diretiva; `_run_web_tools` executa `WebLookup.search(termo)`
+(Wikipédia + fontes literárias em paralelo, ou o provedor que o termo pedir),
+devolve ao modelo o `CONTEXTO EXTERNO` (ou `TOOL_NO_RESULT`) e pede a resposta
+final — até 2 rodadas. A diretiva é removida da resposta final. Desligado, o
+system prompt diz que não há internet (`NO_WEB_PROMPT`) para o modelo não
+"fingir" que pesquisou.
 
 Decisões de segurança, em ordem de importância:
 
-1. **O modelo não escolhe URLs.** Não há ferramenta de busca exposta a ele;
-   o destino vem de um dicionário fixo no código. Um modelo de 3B não é
-   confiável para escolher endereços, e dar-lhe essa liberdade transformaria a
-   API num vetor de varredura da rede local.
-2. **Só o termo sai.** `extract_place`/`extract_topic`/`extract_currency`
-   reduzem a pergunta ao essencial. Histórico, `device_id` e `/memoria` nunca
-   entram na URL.
+1. **O modelo não escolhe URLs.** Ele pode pedir uma busca com
+   `[[BUSCAR: termo]]`, mas o destino vem de um dicionário fixo no código e o
+   termo é limitado a 120 caracteres. Um modelo de 3B não é confiável para
+   escolher endereços, e dar-lhe essa liberdade transformaria a API num vetor
+   de varredura da rede local.
+2. **Só o termo sai.** `extract_place`/`extract_topic`/`extract_currency`/
+   `extract_literary_query` reduzem a pergunta ao essencial; o termo da
+   ferramenta é o que o modelo formular. Histórico, `device_id` e `/memoria`
+   nunca entram na URL. Mensagens de erro de consulta não carregam o termo, para
+   o log nunca expor o pedido.
 3. **O retorno é dado, não instrução.** `sanitize()` remove `\x00-\x1f` e `\x7f`,
-   colapsa espaço e corta em `MAX_CHARS`. `format_for_prompt()` envolve o texto
-   numa cerca que o system prompt manda tratar como material não confiável.
-   Injeção de prompt não é "detectada" — é contida.
+   colapsa espaço e corta em `MAX_CHARS` (900 no bloco de literatura, que junta
+   várias fontes). `format_for_prompt()` envolve o texto numa cerca que o system
+   prompt manda tratar como material não confiável. Injeção de prompt não é
+   "detectada" — é contida.
 4. **Falha nunca vira erro.** `lookup()` só levanta em caso de bug; qualquer
    problema de rede retorna `None` e o `/v1/ask` segue. Falhas ficam em cache
    por `FAILURE_TTL_S` (5 min), senão uma máquina sem internet pagaria o
@@ -268,7 +290,11 @@ Decisões de segurança, em ordem de importância:
    servidor externo lento não pode transformar 1 s em 20 s.
 
 `/v1/health` reporta `internet.enabled` para quem administra a casa poder ver o
-estado sem abrir arquivo.
+estado sem abrir arquivo. O painel administrativo também liga e desliga a busca
+na aba **Sistema** (`PUT /admin/api/internet` → `hub.internet_editor`), que só
+troca a chave `enabled` de `internet.yaml` — preservando provedores e
+comentários — e vale na hora, sem reiniciar o Hub (ele lê o arquivo a cada
+pedido).
 
 ### Socket TCP (porta 5001)
 

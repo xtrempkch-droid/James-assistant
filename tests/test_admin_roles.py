@@ -516,6 +516,248 @@ class GreetingEditorTests(unittest.TestCase):
         self.assertTrue(any("quebra de linha" in error for error in errors))
 
 
+# ------------------------- busca pela internet -----------------------------
+
+
+class InternetEditorTests(unittest.TestCase):
+    """Botao do painel para ligar/desligar a busca externa (``internet.yaml``).
+
+    O Hub le' ``internet.yaml`` a cada pedido: o botao tem que mudar o que ele
+    ve' na proxima pergunta, preservando provedores e comentarios do arquivo.
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-internet-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / "internet.yaml"
+        from hub.internet_editor import InternetEditor
+        self.editor = InternetEditor(self.path)
+
+    def test_absent_file_reads_disabled(self) -> None:
+        state = self.editor.read()
+        self.assertFalse(state["enabled"])
+        self.assertFalse(state["exists"])
+        self.assertTrue(state["valid"])
+        self.assertEqual(state["error"], "")
+
+    def test_enable_creates_a_valid_minimal_file(self) -> None:
+        from hub.web import load_config
+        state = self.editor.set_enabled(True)
+        self.assertTrue(state["enabled"])
+        self.assertTrue(state["exists"])
+        self.assertTrue(state["valid"])
+        self.assertTrue(load_config(self.path).enabled)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(self.editor.set_enabled(False)["enabled"])
+        self.assertFalse(load_config(self.path).enabled)
+
+    def test_toggle_preserves_providers_and_comments(self) -> None:
+        from hub.web import load_config
+        self.path.write_text(
+            "# comentario que precisa sobreviver\n"
+            "enabled: true\n"
+            'default_city: "Rio de Janeiro"\n'
+            "timeout_s: 6\n"
+            "providers:\n"
+            "  clima: true\n"
+            "  cambio: false\n"
+            "  literatura: true\n"
+            "  wikisource: false\n", encoding="utf-8")
+        result = self.editor.set_enabled(False)
+        self.assertFalse(result["enabled"])
+        self.assertEqual(result["providers"],
+                         {"clima": True, "cambio": False, "literatura": True,
+                          "wikisource": False})
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("# comentario que precisa sobreviver", text)
+        self.assertIn("enabled: false", text)
+        self.assertIn('default_city: "Rio de Janeiro"', text)
+        self.assertIn("  wikisource: false", text)
+        config = load_config(self.path)
+        self.assertFalse(config.enabled)
+        self.assertEqual(config.default_city, "Rio de Janeiro")
+        self.assertEqual(config.timeout_s, 6.0)
+        self.assertIs(config.providers["cambio"], False)
+
+        result = self.editor.set_enabled(True)
+        self.assertTrue(result["enabled"])
+        self.assertTrue(load_config(self.path).enabled)
+        self.assertIn("  wikisource: false",
+                      self.path.read_text(encoding="utf-8"))
+
+    def test_trailing_comment_on_enabled_line_is_kept(self) -> None:
+        self.path.write_text("enabled: true  # ligado ontem\nproviders:\n"
+                             "  clima: true\n", encoding="utf-8")
+        self.editor.set_enabled(False)
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("enabled: false  # ligado ontem", text)
+
+    def test_repository_example_file_can_be_toggled(self) -> None:
+        """O exemplo traz tudo comentado: o botao acrescenta ``enabled:``."""
+        from hub.web import load_config
+        example = REPO / "config" / "internet.example.yaml"
+        if not example.is_file():
+            self.skipTest("internet.example.yaml ausente")
+        shutil.copy(example, self.path)
+        before = self.path.read_text(encoding="utf-8")
+        self.assertFalse(self.editor.read()["enabled"])
+        state = self.editor.set_enabled(True)
+        self.assertTrue(state["enabled"])
+        self.assertTrue(state["valid"])
+        self.assertTrue(load_config(self.path).enabled)
+        after = self.path.read_text(encoding="utf-8")
+        self.assertTrue(after.startswith(before.rstrip("\n")))
+        self.assertIn("enabled: true", after)
+        self.assertFalse(self.editor.set_enabled(False)["enabled"])
+        self.assertFalse(load_config(self.path).enabled)
+
+    def test_invalid_yaml_is_reported_and_toggle_rewrites_it(self) -> None:
+        """Arquivo quebrado desliga a busca em silencio; o botao conserta."""
+        from hub.web import load_config
+        self.path.write_text(
+            "enabled: true\nproviders:\n  clima: true\n biblioteca_nacional: true\n",
+            encoding="utf-8")
+        broken = self.editor.read()
+        self.assertFalse(broken["enabled"])
+        self.assertFalse(broken["valid"])
+        self.assertTrue(broken["error"])
+        state = self.editor.set_enabled(True)
+        self.assertTrue(state["valid"])
+        self.assertTrue(state["enabled"])
+        self.assertTrue(load_config(self.path).enabled)
+
+    def test_non_boolean_is_rejected_and_file_stays_intact(self) -> None:
+        self.path.write_text("enabled: false\n", encoding="utf-8")
+        before = self.path.read_text(encoding="utf-8")
+        for bad in ("true", 1, 0, None, [], {}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.editor.set_enabled(bad)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+    def test_toggle_changes_what_the_hub_lookup_sees_without_restart(self) -> None:
+        """O WebLookup le' o arquivo a cada pergunta: efeito imediato."""
+        from hub.web import WebLookup
+        lookup = WebLookup(self.dir, self.dir)
+        self.assertFalse(lookup.enabled)
+        self.editor.set_enabled(True)
+        self.assertTrue(lookup.enabled)
+        self.editor.set_enabled(False)
+        self.assertFalse(lookup.enabled)
+
+    def test_enabled_with_wrong_type_reads_as_disabled_like_the_hub(self) -> None:
+        self.path.write_text('enabled: "true"\n', encoding="utf-8")
+        state = self.editor.read()
+        self.assertFalse(state["enabled"])
+        self.assertTrue(state["valid"])
+
+    def test_enabled_line_inside_nested_block_is_not_touched(self) -> None:
+        """So' a chave de topo conta: uma chave aninhada nao pode ser trocada."""
+        self.path.write_text(
+            "providers:\n"
+            "  enabled: false\n", encoding="utf-8")
+        state = self.editor.set_enabled(True)
+        self.assertTrue(state["enabled"])
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn("  enabled: false", text)
+        self.assertIn("enabled: true\n", text)
+
+
+class InternetPanelTests(FixtureCase):
+    """Integracao do botao com o ``AdminState``, o dashboard e a rota."""
+
+    def test_state_round_trip_and_validation(self) -> None:
+        self.assertFalse(self.state.internet_status()["enabled"])
+        result = self.state.write_internet_enabled(True)
+        self.assertTrue(result["enabled"])
+        self.assertTrue(self.state.internet_status()["enabled"])
+        self.assertTrue((self.fx.config / "internet.yaml").is_file())
+        with self.assertRaises(ValueError):
+            self.state.write_internet_enabled("sim")
+        self.assertTrue(self.state.internet_status()["enabled"],
+                        "valor invalido nao pode alterar o arquivo")
+        self.assertFalse(self.state.write_internet_enabled(False)["enabled"])
+
+    def test_dashboard_exposes_internet_only_to_admin(self) -> None:
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        admin_data = self.state.dashboard_data("admin", ROLE_ADMIN, "csrf")
+        self.assertIn("internet", admin_data)
+        self.assertFalse(admin_data["internet"]["enabled"])
+        user_data = self.state.dashboard_data("maria", ROLE_USER, "csrf")
+        self.assertNotIn("internet", user_data)
+
+    def test_dashboard_html_has_the_toggle_only_for_admin(self) -> None:
+        from hub.admin_ui import html_dashboard
+        self.state.create_account("maria", "senhamaria1", ROLE_USER)
+        admin_page = html_dashboard(
+            self.state.dashboard_data("admin", ROLE_ADMIN, "csrf"))
+        self.assertIn('id="internet-card"', admin_page)
+        self.assertIn("toggleInternet", admin_page)
+        self.assertIn('id="internet-state"', admin_page)
+        user_page = html_dashboard(
+            self.state.dashboard_data("maria", ROLE_USER, "csrf"))
+        self.assertNotIn('id="internet-card"', user_page)
+
+    def _call_put_internet(self, session, payload):
+        from hub import admin as admin_mod
+        sent = []
+        auth_calls = []
+
+        class Handler:
+            admin_state = self.state
+
+            def _require_auth(self, **kwargs):
+                auth_calls.append(kwargs)
+                return session
+
+            def _read_json_body(self):
+                return payload
+
+            def _send_json(self, code, data):
+                sent.append((code, data))
+
+        handler = Handler()
+        admin_mod.AdminRequestHandler._put_internet(handler)
+        return sent, auth_calls
+
+    def test_put_internet_requires_admin_and_csrf(self) -> None:
+        sent, auth_calls = self._call_put_internet(None, {"enabled": True})
+        self.assertEqual(sent, [])
+        self.assertEqual(auth_calls[0]["minimum_role"], ROLE_ADMIN)
+        self.assertIs(auth_calls[0]["need_csrf"], True)
+        self.assertFalse(self.state.internet_status()["enabled"])
+
+    def test_put_internet_writes_and_answers_without_restart(self) -> None:
+        session = ("admin", ROLE_ADMIN, "token")
+        sent, _ = self._call_put_internet(session, {"enabled": True})
+        self.assertEqual(len(sent), 1)
+        code, data = sent[0]
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["enabled"])
+        self.assertIs(data["restart_required"], False)
+        self.assertTrue(self.state.internet_status()["enabled"])
+
+        sent, _ = self._call_put_internet(session, {"enabled": False})
+        self.assertEqual(sent[0][0], 200)
+        self.assertFalse(self.state.internet_status()["enabled"])
+
+    def test_put_internet_rejects_non_boolean(self) -> None:
+        session = ("admin", ROLE_ADMIN, "token")
+        for bad in ({"enabled": "true"}, {"enabled": 1}, {}, {"enabled": None}):
+            sent, _ = self._call_put_internet(session, bad)
+            self.assertEqual(sent[0][0], 400, bad)
+            self.assertFalse(sent[0][1]["ok"])
+            self.assertFalse(self.state.internet_status()["enabled"])
+
+    def test_internet_routes_are_registered(self) -> None:
+        import inspect
+        from hub.admin import AdminRequestHandler
+        get_source = inspect.getsource(AdminRequestHandler.do_GET)
+        put_source = inspect.getsource(AdminRequestHandler.do_PUT)
+        self.assertIn('"/admin/api/internet": self._get_internet', get_source)
+        self.assertIn('"/admin/api/internet": self._put_internet', put_source)
+
+
 # ------------------------------ componentes -------------------------------
 
 
@@ -546,6 +788,32 @@ class ComponentManagerTests(unittest.TestCase):
         self.assertIsNone(self.manager.find_bundle(get_component("llama")))
         self._make_bundle("llama", "llama-server")
         self.assertIsNotNone(self.manager.find_bundle(get_component("llama")))
+
+    def test_required_directory_counts_as_installed(self) -> None:
+        """``required_paths`` aceita diretorio (``/models/kokoro`` e um diretorio)."""
+        from hub.components import Component
+        binary = self.dir / "kokoro-server"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        models = self.dir / "kokoro"
+        models.mkdir()
+        component = Component(component_id="fake", name="Fake", purpose="",
+                              binary=str(binary), unit="",
+                              required_paths=(str(models),))
+        status = self.manager.status(component, check_health=False)
+        self.assertEqual(status.state, STATE_INSTALLED)
+
+    def test_alternate_system_binary_counts_as_installed(self) -> None:
+        """No Ubuntu o ``arecord`` e' o do alsa-utils (``/usr/bin/arecord``)."""
+        from hub.components import Component
+        system_bin = self.dir / "arecord"
+        system_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        component = Component(
+            component_id="audio", name="Audio", purpose="",
+            binary=str(self.dir / "nao-existe"), unit="",
+            alternate_binaries=(str(system_bin),),
+            required_paths=(str(self.dir / "lib-ausente"),))
+        status = self.manager.status(component, check_health=False)
+        self.assertEqual(status.state, STATE_INSTALLED)
 
     def test_cannot_install_without_bundle(self) -> None:
         with self.assertRaises(ValueError):
@@ -947,6 +1215,69 @@ class WakeWordWrapperTests(unittest.TestCase):
         self.assertNotIn(" ", label)
         self.assertEqual(label, "light_up")
 
+    def test_keywords_path_falls_back_when_runtime_dir_is_absent(self) -> None:
+        """``--check-only``/``--input-wav`` nao podem morrer se o servico parou.
+
+        Sem ``/run/wake-word`` (criado pelo systemd so' enquanto o servico roda),
+        gravar em ``/run/wake-word/keywords.txt`` dava PermissionError.
+        """
+        from scripts.sherpa_wake import keywords_path
+        path = keywords_path(Path("/proc/james-nao-existe/wake-word/event.pipe"))
+        self.assertTrue(os.access(path.parent, os.W_OK), path)
+        self.assertEqual(path.name, "keywords.txt")
+
+    def test_pipe_falls_back_when_runtime_dir_is_absent(self) -> None:
+        """``--input-wav`` com o servico parado nao pode falhar ao criar o FIFO."""
+        import stat
+        from scripts.sherpa_wake import ensure_pipe
+        pipe = ensure_pipe(Path("/proc/james-nao-existe/wake-word/event.pipe"))
+        self.addCleanup(lambda: pipe.unlink(missing_ok=True))
+        self.assertTrue(stat.S_ISFIFO(os.stat(pipe).st_mode), pipe)
+        self.assertNotEqual(str(pipe), "/proc/james-nao-existe/wake-word/event.pipe")
+
+    def test_silence_reset_fires_after_prolonged_quiet(self) -> None:
+        """1,5 s abaixo do piso de ruido reinicia o fluxo do detector.
+
+        Sem isso o estado do decodificador acumulava segundos de ruido e o
+        mesmo "james" que dispara num trecho de 6 s nao disparava no meio de
+        uma gravacao de 90 s.
+        """
+        from scripts.sherpa_wake import SilenceReset
+        resetter = SilenceReset()
+        quiet = [0.0] * 1600
+        fired_at = None
+        for step in range(30):
+            if resetter.feed(quiet, 0.1):
+                fired_at = step
+                break
+        self.assertIsNotNone(fired_at)
+        self.assertGreaterEqual(fired_at + 1, 15)
+
+    def test_silence_reset_never_fires_during_speech(self) -> None:
+        """Pausas curtas entre frases (0,8 s) nao podem reiniciar o fluxo."""
+        from scripts.sherpa_wake import SilenceReset
+        resetter = SilenceReset()
+        speech = [0.1 if index % 2 else -0.1 for index in range(1600)]
+        silence = [0.0] * 1600
+        for _ in range(6):
+            for _ in range(5):
+                self.assertFalse(resetter.feed(speech, 0.1))
+            for _ in range(8):
+                self.assertFalse(resetter.feed(silence, 0.1))
+
+    def test_silence_reset_tracks_noise_floor(self) -> None:
+        """O piso acompanha o ambiente: ruido mais alto nao vira silencio."""
+        from scripts.sherpa_wake import SilenceReset
+        resetter = SilenceReset()
+        loud_noise = [0.02 if index % 2 else -0.02 for index in range(1600)]
+        for _ in range(10):
+            self.assertFalse(resetter.feed(loud_noise, 0.1))
+        modest = [0.01 if index % 2 else -0.01 for index in range(1600)]
+        # 0,01 e' metade do ruido de fundo (0,02) -> abaixo de 2,5x o piso,
+        # conta como silencio e reinicia depois de 1,5 s.
+        fired = any(resetter.feed(modest, 0.1) for _ in range(20))
+        self.assertTrue(fired)
+
     def test_tokenizer_follows_model_case(self) -> None:
         """O vocabulario do gigaspeech so' tem maiusculas.
 
@@ -1153,6 +1484,38 @@ class WakeWordUploadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             state.receive_upload("admin", "wakeword", "malware.exe",
                                  self._reader(b"x"), 1)
+
+    def test_kokoro_models_in_models_dir_are_collected(self) -> None:
+        """``--component kokoro`` aceita modelos copiados para ``/models/kokoro``."""
+        import scripts.install_component as module
+        models = self.dir / "kokoro"
+        models.mkdir()
+        (models / "kokoro-v1.0.onnx").write_bytes(b"x")
+        (models / "voices-v1.0.bin").write_bytes(b"y")
+        original = module.KOKORO_MODELS_DIR
+        module.KOKORO_MODELS_DIR = models
+        try:
+            found = module._collect_kokoro_models(None, [])
+        finally:
+            module.KOKORO_MODELS_DIR = original
+        self.assertEqual(sorted(path.name for path in found),
+                         ["kokoro-v1.0.onnx", "voices-v1.0.bin"])
+
+    def test_musl_audio_binary_is_recognised(self) -> None:
+        """O pacote de audio musl nao pode ser copiado como se rodasse em glibc."""
+        import scripts.install_component as module
+        musl = self.dir / "arecord-musl"
+        musl.write_bytes(b"\x7fELF" + b"\0" * 20 + b"/lib/ld-musl-x86_64.so.1")
+        glibc = self.dir / "arecord-glibc"
+        glibc.write_bytes(b"\x7fELF" + b"\0" * 20 + b"/lib64/ld-linux-x86-64.so.2")
+        self.assertTrue(module._looks_musl_binary(musl))
+        self.assertFalse(module._looks_musl_binary(glibc))
+
+    def test_local_model_path_accepts_explicit_file(self) -> None:
+        import scripts.install_component as module
+        model = self.dir / "modelo.gguf"
+        model.write_bytes(b"GGUF")
+        self.assertEqual(module._local_model_path(str(model)), model)
 
     def test_request_without_bundle_finds_the_package(self) -> None:
         """Pedido de upload nao traz "bundle"; o instalador precisa procurar.
@@ -1669,6 +2032,647 @@ class WebFailureTests(unittest.TestCase):
 
         state.web = Boom()
         self.assertIsNone(_external_context(state, "qual a cotacao do dolar?"))
+
+
+class LiteraryLookupTests(unittest.TestCase):
+    """Biblioteca Nacional e outras fontes de obras literarias na internet."""
+
+    def setUp(self) -> None:
+        from hub.web import WebConfig
+        self.config = WebConfig(enabled=True, default_city="Curitiba",
+                                timeout_s=1.0)
+
+    # -- intencao e termo ---------------------------------------------
+
+    def test_literary_questions_are_detected(self) -> None:
+        from hub.web import detect_provider
+        for text in ("quem escreveu Dom Casmurro?",
+                     "resumo do livro O Cortiço",
+                     "qual o autor de Memórias Póstumas de Brás Cubas?",
+                     "procure o livro A Moreninha na Biblioteca Nacional",
+                     "me fale sobre a obra Grande Sertão: Veredas",
+                     "pesquise no gutenberg sobre Machado de Assis"):
+            self.assertEqual(detect_provider(text, self.config), "literatura", text)
+
+    def test_literary_beats_encyclopedia_when_the_book_is_explicit(self) -> None:
+        from hub.web import detect_provider
+        self.assertEqual(detect_provider("quem foi o autor de Dom Casmurro?",
+                                         self.config), "literatura")
+        # sem pista literaria continua indo para a wikipedia
+        self.assertEqual(detect_provider("quem foi Santos Dumont?", self.config),
+                         "wikipedia")
+
+    def test_ordinary_questions_still_are_not_literary(self) -> None:
+        from hub.web import detect_provider
+        for text in ("apague as luzes da sala", "qual a capital da Franca?",
+                     "que horas sao", "oi", "vai chover?"):
+            self.assertNotEqual(detect_provider(text, self.config), "literatura", text)
+
+    def test_literary_can_be_disabled_whole_or_per_source(self) -> None:
+        from hub.web import WebConfig, detect_provider, literary_sources_enabled
+        off = WebConfig(enabled=True, providers={"literatura": False})
+        self.assertNotEqual(detect_provider("quem escreveu Dom Casmurro?", off),
+                            "literatura")
+        partial = WebConfig(enabled=True, providers={
+            "biblioteca_nacional": False, "wikisource": False,
+            "gutenberg": False, "internet_archive": False})
+        self.assertEqual(literary_sources_enabled(partial), ("openlibrary",))
+        none = WebConfig(enabled=True, providers={
+            name: False for name in ("biblioteca_nacional", "wikisource",
+                                     "gutenberg", "openlibrary",
+                                     "internet_archive")})
+        self.assertEqual(literary_sources_enabled(none), ())
+        self.assertNotEqual(detect_provider("quem escreveu Dom Casmurro?", none),
+                            "literatura")
+
+    def test_yaml_providers_mapping_is_parsed(self) -> None:
+        from hub.web import load_config
+        directory = Path(tempfile.mkdtemp(prefix="james-lit-yaml-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        (directory / "internet.yaml").write_text(
+            'enabled: true\ndefault_city: "Rio de Janeiro"\ntimeout_s: 6\n'
+            "providers:\n"
+            "  clima: true\n  cambio: true\n  wikipedia: true\n"
+            "  literatura: true\n  biblioteca_nacional: true\n"
+            "  wikisource: true\n  gutenberg: true\n  openlibrary: true\n"
+            "  internet_archive: true\n", encoding="utf-8")
+        config = load_config(directory / "internet.yaml")
+        self.assertTrue(config.enabled)
+        self.assertEqual(config.timeout_s, 6.0)
+        self.assertIs(config.providers["biblioteca_nacional"], True)
+        self.assertIs(config.providers["literatura"], True)
+
+    def test_query_extraction_drops_command_words(self) -> None:
+        from hub.web import extract_literary_query
+        cases = {
+            "quem escreveu Dom Casmurro?": "Dom Casmurro",
+            "resumo do livro Dom Casmurro": "Dom Casmurro",
+            "qual o autor de Memórias Póstumas de Brás Cubas?":
+                "Memórias Póstumas de Brás Cubas",
+            "procure o livro O Cortiço na Biblioteca Nacional": "O Cortiço",
+            "me fale sobre a obra O Cortiço": "O Cortiço",
+            "pesquise no gutenberg sobre Machado de Assis": "Machado de Assis",
+            "quem foi o autor de Dom Casmurro?": "Dom Casmurro",
+            "pesquise sobre Dom Casmurro": "Dom Casmurro",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(extract_literary_query(text), expected, text)
+
+    # -- parsers ------------------------------------------------------
+
+    def test_biblioteca_nacional_entries_filter_noise(self) -> None:
+        from hub.web import _bn_entries
+        payload = {"items": [
+            {"title": "Cerâmica no Liceu de Artes", "type_title": "Notícia",
+             "@id": "https://www.gov.br/bn/pt-br/noticias/ceramica"},
+            {"title": "Dom Casmurro: edição comemorativa", "type_title": "Notícia",
+             "@id": "https://www.gov.br/bn/pt-br/noticias/dom-casmurro"},
+            {"title": "dom_casmurro.pdf", "type_title": "Arquivo",
+             "@id": "https://www.gov.br/bn/pt-br/arquivos/dom_casmurro.pdf"},
+        ]}
+        entries = _bn_entries(payload, "Dom Casmurro")
+        self.assertEqual(len(entries), 1)
+        self.assertIn("Dom Casmurro: edição comemorativa", entries[0])
+        self.assertIn("gov.br/bn/pt-br/noticias/dom-casmurro", entries[0])
+        self.assertNotIn("Cerâmica", entries[0])
+
+    def test_wikisource_prefers_main_pages_over_chapters(self) -> None:
+        from hub.web import _wikisource_titles
+        payload = {"query": {"search": [
+            {"title": "Dom Casmurro/I"}, {"title": "Dom Casmurro"},
+            {"title": "Quincas Borba"}, {"title": "Outra coisa"}]}}
+        self.assertEqual(_wikisource_titles(payload),
+                         ["Dom Casmurro", "Quincas Borba"])
+        only_chapters = {"query": {"search": [{"title": "Obra/I"},
+                                               {"title": "Obra/II"}]}}
+        self.assertEqual(_wikisource_titles(only_chapters), ["Obra/I", "Obra/II"])
+
+    def test_gutenberg_entries_parse_the_booklist_html(self) -> None:
+        from hub.web import _gutenberg_entries
+        page = (
+            '<li class="booklink"><a class="link" href="/ebooks/55752">'
+            '<span class="cell content"><span class="title">Dom Casmurro (Portuguese)</span>'
+            '<span class="subtitle">Machado de Assis</span></span></a></li>'
+            '<li class="booklink"><a class="link" href="/ebooks/54829">'
+            '<span class="cell content"><span class="title">Memorias (Portuguese)</span>'
+            '<span class="subtitle">Machado de Assis</span></span></a></li>')
+        entries = _gutenberg_entries(page)
+        self.assertEqual(len(entries), 2)
+        self.assertIn("Dom Casmurro (Portuguese)", entries[0])
+        self.assertIn("Machado de Assis", entries[0])
+        self.assertIn("gutenberg.org/ebooks/55752", entries[0])
+
+    def test_openlibrary_entries_accept_string_or_list_authors(self) -> None:
+        from hub.web import _openlibrary_entries
+        payload = {"docs": [
+            {"title": "Dom Casmurro", "author_name": ["Machado de Assis"],
+             "first_publish_year": 1899, "key": "/works/OL1003040W"},
+            {"title": "Quincas Borba", "author_name": "Machado de Assis",
+             "key": "/works/OL1W"},
+        ]}
+        entries = _openlibrary_entries(payload)
+        self.assertEqual(len(entries), 2)
+        self.assertIn("1899", entries[0])
+        self.assertIn("openlibrary.org/works/OL1003040W", entries[0])
+        self.assertIn("Machado de Assis", entries[1])
+
+    def test_archive_entries_filter_unrelated_titles(self) -> None:
+        from hub.web import _archive_entries
+        payload = {"response": {"docs": [
+            {"title": "The Black woman cross-culturally", "creator": "X",
+             "year": 1981, "identifier": "blackwoman"},
+            {"title": "O Cortiço", "creator": "Aluisio Azevedo",
+             "year": 2001, "identifier": "ocortico"},
+            {"title": "Braz Cubas", "creator": "Machado de Assis",
+             "year": 1955, "identifier": "brazcubas"},
+        ]}}
+        self.assertEqual(len(_archive_entries(payload, "O Cortiço")), 1)
+        entries = _archive_entries(payload, "Machado de Assis")
+        self.assertEqual(len(entries), 1)
+        self.assertIn("brazcubas", entries[0])
+        self.assertIn("archive.org/details/brazcubas", entries[0])
+
+    def test_bn_query_uses_the_official_portal_api(self) -> None:
+        from unittest.mock import patch
+        from hub import web
+        seen = {}
+
+        def fake_json(url, timeout):
+            seen["url"] = url
+            return {"items": [{"title": "Machado de Assis",
+                               "@id": "https://www.gov.br/bn/x",
+                               "type_title": "Página"}]}
+
+        with patch.object(web, "_fetch_json", fake_json):
+            entries = web.query_literary_bn("Machado de Assis", self.config)
+        self.assertIn("https://www.gov.br/bn/++api++/@search", seen["url"])
+        self.assertIn("SearchableText=Machado+de+Assis", seen["url"])
+        self.assertEqual(len(entries), 1)
+
+    # -- combinacao das fontes ----------------------------------------
+
+    def _patch_fetchers(self, mapping: dict):
+        from hub import web
+        original = web.LITERARY_FETCHERS
+        web.LITERARY_FETCHERS = mapping
+        self.addCleanup(setattr, web, "LITERARY_FETCHERS", original)
+
+    def test_query_literature_combines_sources_and_skips_failures(self) -> None:
+        from hub import web
+        calls = []
+
+        def boom(topic, config):
+            calls.append(("gutenberg", topic))
+            raise OSError("fora do ar")
+
+        self._patch_fetchers({
+            "biblioteca_nacional": lambda t, c: calls.append(("bn", t))
+            or ["Machado de Assis, 150 anos (gov.br/bn/x)"],
+            "wikisource": lambda t, c: calls.append(("ws", t))
+            or ["Dom Casmurro — romance brasileiro de 1899 por Machado de Assis"],
+            "gutenberg": boom,
+            "openlibrary": lambda t, c: [],
+            "internet_archive": lambda t, c: [],
+        })
+        result = web.query_literature("Machado de Assis", self.config,
+                                      text="quem escreveu Machado de Assis?")
+        self.assertEqual(result.provider, "literatura")
+        self.assertIn("Biblioteca Nacional:", result.text)
+        self.assertIn("Wikisource:", result.text)
+        self.assertNotIn("Project Gutenberg:", result.text)
+        self.assertIn("gov.br/bn", result.source)
+        self.assertIn("pt.wikisource.org", result.source)
+        self.assertEqual({call[1] for call in calls}, {"Machado de Assis"})
+
+    def test_mentioned_source_comes_first(self) -> None:
+        from hub import web
+        self._patch_fetchers({
+            "biblioteca_nacional": lambda t, c: ["BN 1"],
+            "wikisource": lambda t, c: ["WS 1"],
+            "gutenberg": lambda t, c: ["GUT 1"],
+            "openlibrary": lambda t, c: [],
+            "internet_archive": lambda t, c: [],
+        })
+        result = web.query_literature("Machado de Assis", self.config,
+                                      text="procure no gutenberg Machado de Assis")
+        self.assertLess(result.text.index("Project Gutenberg:"),
+                        result.text.index("Biblioteca Nacional:"))
+        self.assertLess(result.text.index("Project Gutenberg:"),
+                        result.text.index("Wikisource:"))
+
+    def test_landing_page_providers_are_not_queried_when_disabled(self) -> None:
+        from hub import web
+        called = []
+        self._patch_fetchers({
+            name: (lambda t, c, n=name: called.append(n) or [f"{n} 1"])
+            for name in web.LITERARY_SOURCES
+        })
+        config = web.WebConfig(enabled=True, timeout_s=1.0,
+                               providers={"biblioteca_nacional": False,
+                                          "internet_archive": False})
+        result = web.query_literature("Dom Casmurro", config)
+        self.assertNotIn("biblioteca_nacional", called)
+        self.assertNotIn("internet_archive", called)
+        self.assertIn("wikisource", called)
+        self.assertNotIn("Biblioteca Nacional:", result.text)
+        self.assertNotIn("Internet Archive:", result.text)
+
+    def test_query_literature_raises_when_no_source_answers(self) -> None:
+        from hub import web
+
+        def boom(topic, config):
+            raise OSError("sem internet")
+
+        self._patch_fetchers({name: boom for name in web.LITERARY_SOURCES})
+        with self.assertRaises(ValueError):
+            web.query_literature("Dom Casmurro", self.config)
+
+    def test_lookup_returns_literary_context_and_caches_failure(self) -> None:
+        from hub import web
+        directory = Path(tempfile.mkdtemp(prefix="james-lit-lookup-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        (directory / "internet.yaml").write_text(
+            'enabled: true\nproviders:\n  literatura: true\n  clima: false\n'
+            '  cambio: false\n  wikipedia: false\n', encoding="utf-8")
+        self._patch_fetchers({
+            name: (lambda t, c, n=name: ["Dom Casmurro — romance de 1899 por Machado de Assis"]
+                   if n == "wikisource" else [])
+            for name in web.LITERARY_SOURCES
+        })
+        result = web.WebLookup(directory, directory).lookup(
+            "quem escreveu Dom Casmurro?")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.provider, "literatura")
+        self.assertIn("Machado de Assis", result.text)
+
+        calls = []
+
+        def boom(topic, config):
+            calls.append(1)
+            raise OSError("sem internet")
+
+        self._patch_fetchers({name: boom for name in web.LITERARY_SOURCES})
+        lookup = web.WebLookup(directory, directory)
+        self.assertIsNone(lookup.lookup("quem escreveu Quincas Borba?"))
+        after_first = len(calls)
+        self.assertEqual(after_first, len(web.LITERARY_SOURCES))
+        self.assertIsNone(lookup.lookup("quem escreveu Quincas Borba?"))
+        self.assertEqual(len(calls), after_first,
+                         "falha recente em cache nao paga o timeout de novo")
+
+    def test_wikipedia_falls_back_to_mediawiki_search(self) -> None:
+        """Titulo exato 404 -> busca do MediaWiki acha o verbete."""
+        from unittest.mock import patch
+        from hub import web
+        urls = []
+
+        def fake_json(url, timeout):
+            urls.append(url)
+            if "/api/rest_v1/page/summary/" in url:
+                if url.endswith("/Guerra_do_Paraguai"):
+                    return {"title": "Guerra do Paraguai",
+                            "extract": "A Guerra do Paraguai foi um conflito."}
+                raise web.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if "list=search" in url:
+                # Primeiro um resultado sem relacao (como "18 de setembro").
+                return {"query": {"search": [{"title": "18 de setembro"},
+                                             {"title": "Guerra do Paraguai"}]}}
+            raise AssertionError(url)
+
+        with patch.object(web, "_fetch_json", fake_json):
+            result = web.query_wikipedia(
+                "Guerra do Paraguai exercito polones", self.config)
+        self.assertEqual(result.title, "Guerra do Paraguai")
+        self.assertIn("conflito", result.text)
+        self.assertTrue(any("list=search" in u for u in urls))
+
+    def test_wikipedia_search_rejects_unrelated_results(self) -> None:
+        """Busca do MediaWiki sem relacao com o termo = nada encontrado."""
+        from unittest.mock import patch
+        from hub import web
+
+        def fake_json(url, timeout):
+            if "/api/rest_v1/page/summary/" in url:
+                raise web.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return {"query": {"search": [{"title": "18 de setembro"},
+                                         {"title": "7 de maio"}]}}
+
+        with patch.object(web, "_fetch_json", fake_json):
+            with self.assertRaises(ValueError):
+                web.query_wikipedia(
+                    "terror exercito polones guerra do Paraguai", self.config)
+
+    def test_error_messages_do_not_echo_the_query(self) -> None:
+        """O log de falha nunca pode carregar o termo consultado."""
+        from unittest.mock import patch
+        from hub import web
+        self._patch_fetchers({name: (lambda t, c: []) for name in web.LITERARY_SOURCES})
+        try:
+            web.query_literature("segredo-do-usuario", self.config)
+        except ValueError as exc:
+            self.assertNotIn("segredo-do-usuario", str(exc))
+        else:
+            self.fail("esperava ValueError")
+        with patch.object(web, "query_wikipedia",
+                          side_effect=ValueError("wikipedia: nada encontrado")):
+            try:
+                web.query_general_search("topico-secreto", self.config)
+            except ValueError as exc:
+                self.assertNotIn("topico-secreto", str(exc))
+            else:
+                self.fail("esperava ValueError")
+
+    def test_long_pasted_text_does_not_trigger_automatic_lookup(self) -> None:
+        from hub import web
+        directory = Path(tempfile.mkdtemp(prefix="james-lit-long-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        (directory / "internet.yaml").write_text("enabled: true\n", encoding="utf-8")
+        called = []
+        self._patch_fetchers({
+            name: (lambda t, c: called.append(t) or ["x"])
+            for name in web.LITERARY_SOURCES
+        })
+        lookup = web.WebLookup(directory, directory)
+        pasted = "livro " * 80  # 480 chars: tutorial colado, nao pergunta
+        self.assertIsNone(lookup.lookup(pasted))
+        self.assertEqual(called, [])
+
+    def test_extraction_handles_document_requests(self) -> None:
+        from hub.web import extract_literary_query
+        self.assertEqual(
+            extract_literary_query(
+                "entao ache la os documentos sobre a luta brasil paraguai ."),
+            "a luta brasil paraguai")
+        self.assertEqual(
+            extract_literary_query("documento que relata o terror"),
+            "o terror")
+
+
+class WebToolDirectiveTests(unittest.TestCase):
+    """A ferramenta BUSCAR: o modelo pede, o Hub executa e devolve o contexto.
+
+    Antes disso o modelo nao sabia que podia consultar e "fingia" ter
+    pesquisado; agora ele emite ``[[BUSCAR: termo]]``, o Hub consulta os
+    provedores fixos e o modelo responde com o CONTEXTO EXTERNO (ou admite que
+    nao encontrou).
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-tool-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_parse_and_strip_directives(self) -> None:
+        from hub.web import parse_lookup_directive, strip_lookup_directives
+        self.assertEqual(parse_lookup_directive("[[BUSCAR: Dom Casmurro]]"),
+                         "Dom Casmurro")
+        self.assertEqual(parse_lookup_directive(
+            "Vou ver. [[ buscar :  Guerra do Paraguai ]]"), "Guerra do Paraguai")
+        self.assertIsNone(parse_lookup_directive("nenhuma diretiva"))
+        self.assertIsNone(parse_lookup_directive("[[BUSCAR:   ]]"))
+        self.assertEqual(
+            len(parse_lookup_directive("[[BUSCAR: " + "x" * 500 + "]]")),
+            120)
+        self.assertEqual(strip_lookup_directives("[[BUSCAR: X]]\nResposta"),
+                         "Resposta")
+        self.assertEqual(strip_lookup_directives("Resposta final"),
+                         "Resposta final")
+
+    def test_system_prompt_teaches_the_tool_only_when_enabled(self) -> None:
+        from hub.api import _build_messages
+
+        class _State:
+            def budget_tokens(self, _model):
+                return 0
+
+        device = {"device_id": "t"}
+        with_tool = _build_messages(_State(), device, "pesquise algo", False,
+                                    None, {}, None, web_enabled=True)
+        self.assertIn("[[BUSCAR:", with_tool[0]["content"])
+        self.assertIn("CONTEXTO EXTERNO", with_tool[0]["content"])
+        without = _build_messages(_State(), device, "pesquise algo", False,
+                                  None, {}, None, web_enabled=False)
+        self.assertNotIn("[[BUSCAR:", without[0]["content"])
+        self.assertIn("nao tem acesso a internet", without[0]["content"])
+
+    def _state(self, web):
+        import threading
+        from hub.api import HubState
+        from hub.window import WindowManager
+
+        class _Memory:
+            def __init__(self) -> None:
+                self.turns = []
+
+            def append_raw_turn(self, device_id, turn) -> None:
+                self.turns.append((device_id, turn))
+
+            def search(self, **_kwargs) -> list:
+                return []
+
+        state = HubState.__new__(HubState)
+        state.registry = _StubRegistry([{
+            "name": "m", "role": "llm", "port": 8080, "max_tokens": 256,
+            "context_budget_tokens": 4096,
+        }])
+        state.windows = WindowManager(max_windows=5, window_ttl_s=60.0)
+        state.memory = _Memory()
+        state.queues = {}
+        state._inflight = {}
+        state._inflight_lock = threading.Lock()
+        state._lock = threading.Lock()
+        state._budgets = {}
+        state.goodbye_words = ()
+        state.web = web
+        return state
+
+    def test_hub_executes_buscar_and_returns_grounded_answer(self) -> None:
+        from unittest.mock import patch
+        from hub import api
+        from hub.web import WebResult
+        calls = []
+
+        class _Web:
+            enabled = True
+
+            def lookup(self, _text):
+                return None
+
+            def search(self, term):
+                calls.append(term)
+                return WebResult("busca", term,
+                                 "Project Gutenberg: Dom Casmurro — Machado de Assis",
+                                 "gutenberg.org")
+
+        state = self._state(_Web())
+        llm_replies = ["[[BUSCAR: Dom Casmurro]]",
+                       "Dom Casmurro foi escrito por Machado de Assis."]
+        seen_messages = []
+
+        def fake_llm(model, messages, **kwargs):
+            seen_messages.append(list(messages))
+            return llm_replies.pop(0)
+
+        with patch.object(api, "_check_health", lambda *a, **k: True), \
+                patch.object(api, "_call_llm", fake_llm):
+            result = api._handle_ask_impl(
+                state, {"device_id": "chat"}, {"input_text": "me fale sobre Dom Casmurro"})
+
+        self.assertEqual(calls, ["Dom Casmurro"])
+        self.assertEqual(result["response_text"],
+                         "Dom Casmurro foi escrito por Machado de Assis.")
+        self.assertNotIn("[[BUSCAR", result["response_text"])
+        # A segunda chamada ao modelo recebeu o CONTEXTO EXTERNO como sistema.
+        second = seen_messages[1]
+        self.assertEqual(second[-2], {"role": "assistant",
+                                      "content": "[[BUSCAR: Dom Casmurro]]"})
+        self.assertEqual(second[-1]["role"], "system")
+        self.assertIn("CONTEXTO EXTERNO", second[-1]["content"])
+        self.assertIn("Machado de Assis", second[-1]["content"])
+
+    def test_hub_tells_model_when_search_finds_nothing(self) -> None:
+        from unittest.mock import patch
+        from hub import api
+
+        class _Web:
+            enabled = True
+
+            def lookup(self, _text):
+                return None
+
+            def search(self, _term):
+                return None
+
+        state = self._state(_Web())
+        replies = ["[[BUSCAR: exercito polones guerra do paraguai]]",
+                   "Nao encontrei esse assunto nas fontes consultadas."]
+        seen = []
+
+        def fake_llm(model, messages, **kwargs):
+            seen.append(list(messages))
+            return replies.pop(0)
+
+        with patch.object(api, "_check_health", lambda *a, **k: True), \
+                patch.object(api, "_call_llm", fake_llm):
+            result = api._handle_ask_impl(
+                state, {"device_id": "chat"},
+                {"input_text": "ache documentos sobre a luta brasil paraguai"})
+        self.assertIn("Nao encontrei", result["response_text"])
+        self.assertNotIn("[[BUSCAR", result["response_text"])
+        self.assertIn("BUSCA SEM RESULTADO", seen[1][-1]["content"])
+
+    def test_hub_strips_directive_when_rounds_are_exhausted(self) -> None:
+        from unittest.mock import patch
+        from hub import api
+        from hub.web import WebResult
+
+        class _Web:
+            enabled = True
+
+            def lookup(self, _text):
+                return None
+
+            def search(self, term):
+                return WebResult("busca", term, "algo", "fonte")
+
+        state = self._state(_Web())
+        calls = []
+
+        def fake_llm(model, messages, **kwargs):
+            calls.append(len(messages))
+            return "[[BUSCAR: sempre de novo]]"
+
+        with patch.object(api, "_check_health", lambda *a, **k: True), \
+                patch.object(api, "_call_llm", fake_llm):
+            result = api._handle_ask_impl(
+                state, {"device_id": "chat"}, {"input_text": "pesquise"})
+        # 1 chamada inicial + MAX_TOOL_ROUNDS rodadas
+        self.assertEqual(len(calls), 1 + api.MAX_TOOL_ROUNDS)
+        self.assertNotIn("[[BUSCAR", result["response_text"])
+
+    def test_without_internet_directive_is_stripped_and_no_search(self) -> None:
+        from unittest.mock import patch
+        from hub import api
+        searched = []
+
+        class _Web:
+            enabled = False
+
+            def search(self, term):
+                searched.append(term)
+                return None
+
+        state = self._state(_Web())
+        with patch.object(api, "_check_health", lambda *a, **k: True), \
+                patch.object(api, "_call_llm",
+                             lambda *a, **k: "[[BUSCAR: Dom Casmurro]]"):
+            result = api._handle_ask_impl(
+                state, {"device_id": "chat"}, {"input_text": "fale de Dom Casmurro"})
+        self.assertEqual(searched, [])
+        self.assertNotIn("[[BUSCAR", result["response_text"])
+        self.assertTrue(result["response_text"])
+
+    def test_tool_search_swallows_provider_errors(self) -> None:
+        from hub.api import _tool_search
+
+        class _Boom:
+            def search(self, _term):
+                raise RuntimeError("explodiu")
+
+        self.assertIsNone(_tool_search(_Boom(), "x"))
+
+    def test_general_search_combines_wikipedia_and_literature(self) -> None:
+        from unittest.mock import patch
+        from hub import web
+        original = web.LITERARY_FETCHERS
+        web.LITERARY_FETCHERS = {
+            "wikisource": lambda t, c: ["Dom Casmurro — romance de 1899"],
+            "biblioteca_nacional": lambda t, c: [],
+            "gutenberg": lambda t, c: [],
+            "openlibrary": lambda t, c: [],
+            "internet_archive": lambda t, c: [],
+        }
+        self.addCleanup(setattr, web, "LITERARY_FETCHERS", original)
+        config = web.WebConfig(enabled=True, timeout_s=1.0)
+        with patch.object(web, "query_wikipedia",
+                          lambda t, c: web.WebResult("wikipedia", "Dom Casmurro",
+                                                     "Romance de Machado de Assis.",
+                                                     "pt.wikipedia.org")):
+            result = web.query_general_search("Dom Casmurro", config)
+        self.assertEqual(result.provider, "busca")
+        self.assertIn("Wikipedia", result.text)
+        self.assertIn("Wikisource", result.text)
+        self.assertIn("pt.wikipedia.org", result.source)
+        self.assertIn("pt.wikisource.org", result.source)
+
+    def test_web_lookup_search_uses_general_search_and_caches_failure(self) -> None:
+        from unittest.mock import patch
+        from hub import web
+        (self.dir / "internet.yaml").write_text("enabled: true\ntimeout_s: 1\n",
+                                                 encoding="utf-8")
+        lookup = web.WebLookup(self.dir, self.dir)
+        self.assertIsNone(lookup.search(""))
+        with patch.object(web, "query_general_search",
+                          lambda t, c: web.WebResult("busca", t, "ok", "fonte")):
+            result = lookup.search("Dom Casmurro")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.text, "ok")
+
+        calls = []
+
+        def boom(term, config):
+            calls.append(term)
+            raise ValueError("busca: nada encontrado")
+
+        with patch.object(web, "query_general_search", boom):
+            self.assertIsNone(lookup.search("topico raro"))
+            after_first = len(calls)
+            self.assertIsNone(lookup.search("topico raro"))
+        self.assertEqual(len(calls), after_first)
+
+    def test_disabled_lookup_search_never_touches_network(self) -> None:
+        from hub import web
+        lookup = web.WebLookup(self.dir, self.dir)  # sem internet.yaml
+        self.assertIsNone(lookup.search("Dom Casmurro"))
 
 
 class WebHealthExposureTests(unittest.TestCase):
@@ -2549,6 +3553,21 @@ class ChatGreetingTests(FixtureCase):
         self.assertIsNotNone(text)
         self.assertTrue(text.strip())
 
+    def test_hub_greeting_cache_and_state_paths(self) -> None:
+        """Os WAVs do prerender ficam em /var/cache/greetings, nao em /cache.
+
+        O caminho antigo ``<config_dir>/../cache/greetings`` virava
+        ``/cache/greetings`` (nunca achava os WAVs, 204 sempre) e o estado
+        virava ``/greetings_state.json`` (Read-only file system no servico).
+        """
+        from hub.api import HubState
+        selector = HubState._build_greetings(
+            str(self.fx.config), "/memoria", "/var/lib/hub")
+        self.assertIsNotNone(selector)
+        self.assertEqual(selector._cache_dir, Path("/var/cache/greetings"))
+        self.assertEqual(selector._state_path,
+                         Path("/var/lib/hub/greetings_state.json"))
+
     def test_greeting_does_not_repeat_the_last_three(self) -> None:
         """Sem anti-repeticao a pagina abriria sempre com a mesma frase."""
         from hub.greetings import GreetingSelector
@@ -3245,6 +4264,134 @@ class WindowReopenTests(unittest.TestCase):
         self.assertEqual(manager.count(), 2)
 
 
+class _StubRegistry:
+    def __init__(self, models: list[dict]) -> None:
+        self._models = list(models)
+
+    def all(self) -> list[dict]:
+        return list(self._models)
+
+    def get(self, name: str) -> dict | None:
+        return next((m for m in self._models if m.get("name") == name), None)
+
+
+class ConversationWindowTests(unittest.TestCase):
+    """Janela de conversa continua: a despedida fecha e o cliente para.
+
+    O detector de palavra-gatilho reabre o microfone sozinho depois de cada
+    resposta; o Hub precisa (a) reconhecer a frase de despedida, (b) fechar a
+    janela e (c) avisar no `/v1/ask` para o voice-loop nao continuar escutando.
+    """
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-conv-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _state(self, goodbye_words=("tchau", "pode parar", "obrigado, era isso")):
+        import threading
+        from hub.api import HubState
+        from hub.window import WindowManager
+
+        class _Memory:
+            def __init__(self) -> None:
+                self.turns = []
+
+            def append_raw_turn(self, device_id, turn) -> None:
+                self.turns.append((device_id, turn))
+
+            def search(self, **_kwargs) -> list:
+                return []
+
+        state = HubState.__new__(HubState)  # nao carrega config do disco
+        state.registry = _StubRegistry([{
+            "name": "m", "role": "llm", "port": 8080, "max_tokens": 64,
+            "context_budget_tokens": 4096,
+        }])
+        state.windows = WindowManager(max_windows=5, window_ttl_s=60.0)
+        state.memory = _Memory()
+        state.queues = {}
+        state._inflight = {}
+        state._inflight_lock = threading.Lock()
+        state._lock = threading.Lock()
+        state._budgets = {}
+        state.goodbye_words = tuple(goodbye_words)
+        state.web = None
+        return state
+
+    def _ask(self, state, text: str, **extra) -> dict:
+        from unittest.mock import patch
+        from hub import api
+        body = {"input_text": text}
+        body.update(extra)
+        with patch.object(api, "_check_health", lambda *a, **k: True), \
+                patch.object(api, "_call_llm", lambda *a, **k: "resposta"):
+            return api._handle_ask_impl(state, {"device_id": "local"}, body)
+
+    def test_matches_goodbye_normalizes_accents_case_and_punctuation(self) -> None:
+        from hub.api import matches_goodbye
+        words = ("tchau", "pode parar", "obrigado, era isso")
+        for phrase in ("Tchau!", "  tchau. ", "TCHÁU", "Obrigado, era isso!"):
+            self.assertTrue(matches_goodbye(phrase, words), phrase)
+        self.assertTrue(matches_goodbye("pode parar.", ("Pode Parar",)))
+        for phrase in ("tchau, tudo bem?", "o que horas sao", "", "   "):
+            self.assertFalse(matches_goodbye(phrase, words), phrase)
+        self.assertFalse(matches_goodbye("tchau", ()),
+                         "lista vazia desliga a deteccao de despedida")
+
+    def test_load_goodbye_words_reads_wake_word_yaml(self) -> None:
+        from hub.api import DEFAULT_GOODBYE_WORDS, _load_goodbye_words
+        self.assertEqual(_load_goodbye_words(str(self.dir)),
+                         tuple(DEFAULT_GOODBYE_WORDS))
+        config = self.dir / "wake_word.yaml"
+        config.write_text(
+            'word: "james"\ncommand_capture: true\n'
+            "goodbye_words:\n"
+            '  - "tchau"\n'
+            "  - pode parar\n"
+            '  - "obrigado, era isso"\n', encoding="utf-8")
+        self.assertEqual(_load_goodbye_words(str(self.dir)),
+                         ("tchau", "pode parar", "obrigado, era isso"))
+        config.write_text("word: james\ngoodbye_words: []\n", encoding="utf-8")
+        self.assertEqual(_load_goodbye_words(str(self.dir)), ())
+
+    def test_goodbye_closes_window_and_flags_response(self) -> None:
+        from hub.window import WindowState
+        state = self._state()
+        first = self._ask(state, "que horas sao")
+        self.assertFalse(first["window_closed"])
+        self.assertEqual(first["input_text"], "que horas sao")
+        window = state.windows.get(first["window_id"])
+        self.assertEqual(window.state, WindowState.ABERTA)
+
+        farewell = self._ask(state, "Tchau!")
+        self.assertTrue(farewell["window_closed"])
+        self.assertEqual(farewell["window_id"], first["window_id"],
+                         "a despedida fecha a MESMA janela")
+        self.assertEqual(farewell["turn_num"], 2)
+        self.assertEqual(state.windows.get(first["window_id"]).state,
+                         WindowState.ENCERRANDO)
+        self.assertEqual(len(state.memory.turns), 2)
+
+    def test_goodbye_starts_a_new_window_after_new_window_request(self) -> None:
+        from hub.window import WindowState
+        state = self._state()
+        first = self._ask(state, "oi")
+        second = self._ask(state, "tchau", new_window=True)
+        self.assertTrue(second["window_closed"])
+        self.assertNotEqual(second["window_id"], first["window_id"])
+        self.assertEqual(second["turn_num"], 1)
+        self.assertEqual(state.windows.get(second["window_id"]).state,
+                         WindowState.ENCERRANDO)
+
+    def test_empty_goodbye_list_keeps_window_open(self) -> None:
+        from hub.window import WindowState
+        state = self._state(goodbye_words=())
+        result = self._ask(state, "tchau")
+        self.assertFalse(result["window_closed"])
+        self.assertEqual(state.windows.get(result["window_id"]).state,
+                         WindowState.ABERTA)
+
+
 class InstallToDiskTests(unittest.TestCase):
     """O instalador tem que funcionar na imagem Ubuntu (live) e na Alpine.
 
@@ -3409,6 +4556,79 @@ class InstallToDiskTests(unittest.TestCase):
         # A ordem final tem a entrada nova na frente.
         self.assertNotIn("nao consegui mudar a ordem", feito.stdout)
 
+    def test_stale_uefi_entry_is_not_promoted(self) -> None:
+        """Entrada velha com o mesmo rotulo nao pode virar a primeira do boot.
+
+        Aconteceu na maquina real: havia um ``Boot0000* James-assistant``
+        apontando para ``VenHw(...)`` (nao inicia nada). O ``--create`` imprimiu
+        a lista inteira e o primeiro match era o velho; a entrada nova era
+        ignorada na ordem de boot.
+        """
+        import subprocess
+        fonte = self._funcao("register_uefi_boot_entry")
+        harness_lines = [
+            "#!/usr/bin/env bash",
+            "set -uo pipefail",
+            "warn() { printf 'WARN %s\\n' \"$*\"; }",
+            "log() { printf 'LOG %s\\n' \"$*\"; }",
+            fonte,
+            'register_uefi_boot_entry "$T/dev" 2',
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            efi = Path(tmp) / "efi"
+            efi.mkdir()
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            log_path = Path(tmp) / "efi.log"
+            order_path = Path(tmp) / "order.txt"
+            efiboot = bin_dir / "efibootmgr"
+            efiboot.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                "  --create*)\n"
+                "    cat <<'OUT'\n"
+                "BootCurrent: 0004\n"
+                "BootOrder: 0000,0004\n"
+                "Boot0000* James-assistant\tVenHw(99e275e7)\n"
+                "Boot0004* UEFI: Pendrive\tPciRoot(0x0)\n"
+                "Boot0009* James-assistant\tHD(2,GPT,670bb1bd,0x1000,0x10000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
+                "OUT\n"
+                "    ;;\n"
+                '  "-b 0000 -B") printf \'deleted %s\\n\' "$*" >> "$LOG" ;;\n'
+                '  -o\\ *) printf \'%s\\n\' "$2" > "$ORDER" ;;\n'
+                "  \"\")\n"
+                "    cat <<'OUT'\n"
+                "BootCurrent: 0004\n"
+                "BootOrder: 0000,0004\n"
+                "Boot0000* James-assistant\tVenHw(99e275e7)\n"
+                "Boot0004* UEFI: Pendrive\tPciRoot(0x0)\n"
+                "OUT\n"
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8")
+            os.chmod(efiboot, 0o755)
+            script = Path(tmp) / "t.sh"
+            script.write_text("\n".join(harness_lines) + "\n", encoding="utf-8")
+            feito = subprocess.run(
+                ["bash", str(script)], capture_output=True, text=True, timeout=30,
+                env={**os.environ, "T": tmp,
+                     "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                     "JAMES_EFI_DIR": str(efi),
+                     "LOG": str(log_path), "ORDER": str(order_path)})
+            order_text = (order_path.read_text(encoding="utf-8").strip()
+                          if order_path.is_file() else "")
+            log_text = (log_path.read_text(encoding="utf-8")
+                        if log_path.is_file() else "")
+        self.assertEqual(feito.returncode, 0, feito.stderr)
+        self.assertIn("LOG entrada de boot UEFI registrada: Boot0009", feito.stdout)
+        self.assertEqual(order_text, "0009,0004")
+        self.assertIn("deleted", log_text)
+
+    def test_installed_system_masks_casper_md5check(self) -> None:
+        """O casper-md5check do live falha no disco instalado; tem que ser mascarado."""
+        self.assertIn("casper-md5check.service", self.texto)
+        self.assertIn("ln -sf /dev/null", self.texto)
+
     def test_installer_script_installed_under_both_names(self) -> None:
         install = (REPO / "install.sh").read_text(encoding="utf-8")
         self.assertIn("james-install-to-disk.sh", install)
@@ -3438,6 +4658,12 @@ class UbuntuGlibcPackageTests(unittest.TestCase):
     def test_ubuntu_brings_pip_and_libgomp(self) -> None:
         self.assertIn("python3-pip", self.build)
         self.assertIn("libgomp1", self.build)
+        self.assertIn("iproute2", self.build)
+
+    def test_ubuntu_installs_alsa_utils_and_drops_musl_audio(self) -> None:
+        """O audio em Ubuntu (glibc) e' o alsa-utils; o pacote musl nao roda."""
+        self.assertIn("alsa-utils", self.build)
+        self.assertIn('rm -rf "$packages/audio"', self.build)
 
     def test_kokoro_python_package_enters_the_image(self) -> None:
         self.assertIn("KOKORO_PY_PACKAGE", self.build)
@@ -3489,6 +4715,606 @@ class UbuntuGlibcPackageTests(unittest.TestCase):
         done = subprocess.run(["bash", "-n", str(REPO / "scripts" / "build-image.sh")],
                               capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class VoiceAssistantPipelineTests(unittest.TestCase):
+    """STT (Whisper), loop de voz local e a configuracao de TTS do Hub."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="james-voice-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    # -- STT ----------------------------------------------------------
+
+    def test_stt_finds_whisper_files_and_prefers_int8(self) -> None:
+        from scripts.stt_server import find_model_files
+        for name in ("base-encoder.onnx", "base-encoder.int8.onnx",
+                     "base-decoder.onnx", "base-decoder.int8.onnx",
+                     "base-tokens.txt"):
+            (self.dir / name).write_bytes(b"x")
+        files = find_model_files(self.dir)
+        self.assertEqual(files["encoder"].name, "base-encoder.int8.onnx")
+        self.assertEqual(files["decoder"].name, "base-decoder.int8.onnx")
+        self.assertEqual(files["tokens"].name, "base-tokens.txt")
+
+    def test_stt_without_encoder_raises_clean_error(self) -> None:
+        from scripts.stt_server import SttError, find_model_files
+        with self.assertRaises(SttError):
+            find_model_files(self.dir / "vazio")
+
+    def test_stt_decodes_wav_and_raw_pcm(self) -> None:
+        import base64
+        import io
+        import struct
+        import wave
+        from scripts.stt_server import decode_audio
+        samples = [0, 1000, -1000, 32000]
+        raw = struct.pack("<" + "h" * len(samples), *samples)
+        # PCM s16le mono 16 kHz cru: o contrato aceita alem de WAV.
+        decoded, rate = decode_audio(base64.b64encode(raw).decode())
+        self.assertEqual(rate, 16000)
+        self.assertEqual(len(decoded), len(samples))
+        self.assertAlmostEqual(float(decoded[3]), 32000 / 32768.0, places=4)
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            handle.writeframes(raw)
+        decoded_wav, rate_wav = decode_audio(
+            base64.b64encode(buffer.getvalue()).decode())
+        self.assertEqual(rate_wav, 16000)
+        self.assertEqual(len(decoded_wav), len(samples))
+
+    # -- loop de voz ---------------------------------------------------
+
+    def test_voice_loop_resolves_alsa_from_device(self) -> None:
+        from scripts.voice_loop import resolve_output
+        plan = resolve_output(
+            {"output_type": "alsa", "output_target": "plughw:0,0"}, {},
+            which=lambda name: f"/usr/bin/{name}" if name == "aplay" else None)
+        self.assertEqual((plan.backend, plan.target), ("alsa", "plughw:0,0"))
+
+    def test_voice_loop_pipewire_sink_falls_back_to_alsa_without_pw_play(self) -> None:
+        """O template traz `alsa_output.usb-dac-sala`, que nao existe aqui.
+
+        Sem PipeWire (`pw-play` ausente) e sem esse sink, o daemon tem que
+        achar o primeiro dispositivo ALSA em `aplay -l`, nao ficar mudo.
+        """
+        from scripts.voice_loop import resolve_output
+        class Result:
+            returncode = 0
+            stderr = ""
+            stdout = ("**** List of PLAYBACK Hardware Devices ****\n"
+                      "card 0: PCH [HDA Intel PCH], device 0: ALC662 rev1 Analog "
+                      "[ALC662 rev1 Analog]\n"
+                      "  Subdevices: 1/1\n")
+        plan = resolve_output(
+            {"output_type": "pipewire_sink", "output_target": "alsa_output.usb-dac-sala"},
+            {},
+            which=lambda name: "/usr/bin/aplay" if name == "aplay" else None,
+            run=lambda *a, **k: Result())
+        self.assertEqual((plan.backend, plan.target), ("alsa", "plughw:0,0"))
+        self.assertEqual(plan.source, "detectado")
+
+    def test_voice_loop_player_uses_aplay_and_removes_tmp_wav(self) -> None:
+        from scripts.voice_loop import Player
+        seen = []
+
+        def run(command, **kwargs):
+            seen.append((command, Path(command[-1]).exists()))
+            class Result:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return Result()
+
+        player = Player({"output_type": "alsa", "output_target": "plughw:0,0"},
+                        {}, self.dir, which=lambda name: "/usr/bin/aplay",
+                        run=run)
+        self.assertTrue(player.play(b"RIFFfake"))
+        self.assertEqual(seen[0][0][:4], ["aplay", "-q", "-D", "plughw:0,0"])
+        self.assertTrue(seen[0][1], "o WAV precisa existir na hora do aplay")
+        self.assertFalse(seen[0][0][-1].startswith("/run/"), "tmp de teste")
+        self.assertFalse(list(self.dir.glob("playback-*.wav")))
+        self.assertFalse(Path(seen[0][0][-1]).exists(), "apaga depois de tocar")
+
+    def test_voice_loop_player_falls_back_when_target_fails(self) -> None:
+        from scripts.voice_loop import Player
+        calls = []
+
+        class Result:
+            def __init__(self, returncode=0, stdout="", stderr=""):
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        def run(command, **kwargs):
+            calls.append(command)
+            if command[:2] == ["aplay", "-l"]:
+                return Result(stdout="card 0: PCH [HDA Intel PCH], device 0: "
+                                     "ALC662 rev1 Analog [ALC662 rev1 Analog]\n")
+            if "plughw:9,9" in command:
+                return Result(returncode=1, stderr="audio open error: No such file")
+            return Result()
+
+        player = Player({"output_type": "alsa", "output_target": "plughw:9,9"},
+                        {}, self.dir, which=lambda name: "/usr/bin/aplay",
+                        run=run)
+        self.assertTrue(player.play(b"RIFFfake"))
+        played = [c for c in calls if c[:2] == ["aplay", "-q"]]
+        self.assertEqual(played[0][3], "plughw:9,9")
+        self.assertEqual(played[1][3], "plughw:0,0")
+
+    def test_handle_wake_event_asks_hub_and_plays_response(self) -> None:
+        import base64
+        from scripts.voice_loop import handle_wake_event
+        devices = self.dir / "devices.json"
+        devices.write_text(json.dumps({"devices": [{
+            "device_id": "local", "display_name": "Local", "api_key": "k_local",
+            "enabled": True, "greeting_enabled": False, "playful_enabled": False,
+            "output_type": "alsa", "output_target": "plughw:0,0"}]}),
+            encoding="utf-8")
+        audio = self.dir / "command.wav"
+        audio.write_bytes(b"RIFFcomando")
+        runtime = self.dir / "runtime"
+        seen = {}
+
+        def fake_ask(base_url, api_key, payload, **kwargs):
+            seen.update(base_url=base_url, api_key=api_key, payload=payload)
+            # O marcador precisa existir enquanto o Hub e' consultado; e' o
+            # que faz o wake-word esperar em vez de ouvir a propria resposta.
+            seen["marker_during_ask"] = (runtime / "request").exists()
+            return {"ok": True,
+                    "response_audio_b64": base64.b64encode(b"RIFFresposta").decode()}
+
+        class FakePlayer:
+            def __init__(self, device, config, runtime_dir):
+                self.device = device
+            def play(self, wav_bytes):
+                seen["played"] = wav_bytes
+                return True
+
+        ok = handle_wake_event(
+            {"event": "wake_word", "word": "james",
+             "audio_path": str(audio)},
+            config={"device_id": "local"}, devices_path=devices,
+            hub_url="http://127.0.0.1:8080", runtime_dir=runtime,
+            player_factory=FakePlayer, ask=fake_ask)
+        self.assertTrue(ok)
+        self.assertEqual(seen["api_key"], "k_local")
+        self.assertEqual(seen["payload"]["input_mode"], "audio")
+        self.assertEqual(seen["payload"]["response_mode"], "audio")
+        self.assertTrue(seen["marker_during_ask"])
+        self.assertEqual(seen["played"], b"RIFFresposta")
+        self.assertFalse(audio.exists(), "o WAV do comando e' apagado depois")
+        self.assertFalse((runtime / "request").exists(),
+                         "o marcador some ao terminar (ou em erro)")
+
+    def test_handle_event_without_audio_is_ignored(self) -> None:
+        from scripts.voice_loop import handle_wake_event
+        devices = self.dir / "devices.json"
+        devices.write_text('{"devices": []}', encoding="utf-8")
+        self.assertFalse(handle_wake_event(
+            {"event": "wake_word", "word": "james"}, config={},
+            devices_path=devices, hub_url="http://127.0.0.1:8080",
+            runtime_dir=self.dir / "runtime"))
+
+    # -- janela de conversa --------------------------------------------
+
+    def _devices_file(self) -> Path:
+        devices = self.dir / "devices.json"
+        devices.write_text(json.dumps({"devices": [{
+            "device_id": "local", "display_name": "Local", "api_key": "k_local",
+            "enabled": True, "greeting_enabled": False, "playful_enabled": False,
+            "output_type": "alsa", "output_target": "plughw:0,0"}]}),
+            encoding="utf-8")
+        return devices
+
+    def _tone_chunk(self, amplitude: float) -> bytes:
+        import math
+        import struct
+        from scripts.sherpa_wake import CHUNK_SAMPLES
+        sample_rate = 16000
+        return b"".join(
+            struct.pack("<h", int(amplitude * 32767 *
+                                  math.sin(2 * math.pi * 440 * i / sample_rate)))
+            for i in range(CHUNK_SAMPLES))
+
+    def test_handle_event_starts_new_window_and_passes_ttl(self) -> None:
+        """O gatilho abre janela nova; o turno seguinte continua a mesma."""
+        import base64
+        from scripts.voice_loop import handle_wake_event
+        devices = self._devices_file()
+        audio = self.dir / "cmd.wav"
+        runtime = self.dir / "runtime"
+        seen = []
+
+        def fake_ask(base_url, api_key, payload, **kwargs):
+            seen.append(payload)
+            return {"ok": True,
+                    "response_audio_b64": base64.b64encode(b"RIFF").decode()}
+
+        class FakePlayer:
+            def __init__(self, *args):
+                pass
+
+            def play(self, data):
+                return True
+
+        audio.write_bytes(b"RIFFcomando")
+        ok = handle_wake_event(
+            {"event": "wake_word", "conversation": "start",
+             "window_ttl_s": 25, "audio_path": str(audio)},
+            config={"device_id": "local"}, devices_path=devices,
+            hub_url="http://127.0.0.1:8080", runtime_dir=runtime,
+            player_factory=FakePlayer, ask=fake_ask)
+        self.assertTrue(ok)
+        self.assertTrue(seen[0].get("new_window"))
+        self.assertEqual(seen[0].get("window_ttl_s"), 25.0)
+
+        audio.write_bytes(b"RIFFcomando2")
+        ok = handle_wake_event(
+            {"event": "wake_word", "conversation": "continue",
+             "window_ttl_s": 25, "audio_path": str(audio)},
+            config={"device_id": "local"}, devices_path=devices,
+            hub_url="http://127.0.0.1:8080", runtime_dir=runtime,
+            player_factory=FakePlayer, ask=fake_ask)
+        self.assertTrue(ok)
+        self.assertNotIn("new_window", seen[1],
+                         "turno da janela nao pode abrir conversa nova")
+        self.assertEqual(seen[1].get("window_ttl_s"), 25.0)
+
+    def test_handle_event_goodbye_writes_close_marker(self) -> None:
+        """Despedida: o Hub fecha a janela e o wake-word para de escutar."""
+        import base64
+        from scripts.voice_loop import CLOSE_NAME, handle_wake_event
+        devices = self._devices_file()
+        audio = self.dir / "cmd.wav"
+        audio.write_bytes(b"RIFFcomando")
+        runtime = self.dir / "runtime"
+        played = []
+
+        def fake_ask(base_url, api_key, payload, **kwargs):
+            return {"ok": True, "window_closed": True,
+                    "response_audio_b64": base64.b64encode(b"RIFFadeus").decode()}
+
+        class FakePlayer:
+            def __init__(self, *args):
+                pass
+
+            def play(self, data):
+                played.append(data)
+                return True
+
+        ok = handle_wake_event(
+            {"event": "wake_word", "conversation": "continue",
+             "audio_path": str(audio)},
+            config={"device_id": "local"}, devices_path=devices,
+            hub_url="http://127.0.0.1:8080", runtime_dir=runtime,
+            player_factory=FakePlayer, ask=fake_ask)
+        self.assertTrue(ok)
+        self.assertTrue((runtime / CLOSE_NAME).is_file())
+        self.assertEqual(played, [b"RIFFadeus"])
+
+    def test_command_capture_waits_longer_than_max_recording(self) -> None:
+        """No modo conversa `lead_s` (60 s) nao pode ser cortado por `max_s`."""
+        import io
+        from scripts.sherpa_wake import capture_command_audio
+        noise = self._tone_chunk(0.001)
+        speech = self._tone_chunk(0.2)
+        # 2 s iniciais (mais que max_s=2) + ruido + fala + silencio
+        stream = io.BytesIO(b"\x00\x00" * 32000 + noise * 2 + speech * 6 +
+                            noise * 11)
+        pcm = capture_command_audio(stream, lead_s=60.0, silence_s=1.0,
+                                    max_s=2.0)
+        self.assertIsNotNone(pcm, "a espera longa consumiu o limite de gravacao")
+        duration = len(pcm) / 2.0 / 16000
+        self.assertGreater(duration, 0.5)
+        self.assertLess(duration, 2.1)
+
+    def test_conversation_settings_defaults_and_disable(self) -> None:
+        from scripts.sherpa_wake import conversation_settings
+        default = conversation_settings({})
+        self.assertTrue(default["enabled"])
+        self.assertEqual(default["silence_timeout_s"], 60.0)
+        custom = conversation_settings({"conversation_window": "false",
+                                        "silence_timeout_s": 7})
+        self.assertFalse(custom["enabled"])
+        self.assertEqual(custom["silence_timeout_s"], 7.0)
+        clamped = conversation_settings({"silence_timeout_s": 99999})
+        self.assertEqual(clamped["silence_timeout_s"], 600.0)
+
+    def test_close_marker_helpers(self) -> None:
+        from scripts.sherpa_wake import clear_close_request, close_requested
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        self.assertFalse(close_requested(runtime))
+        (runtime / "close").write_text("1", encoding="utf-8")
+        self.assertTrue(close_requested(runtime))
+        clear_close_request(runtime)
+        self.assertFalse(close_requested(runtime))
+
+    def test_conversation_turn_captures_without_wake_word(self) -> None:
+        """Na janela aberta, o proximo comando e' publicado sem "james"."""
+        import io
+        import wave
+        from scripts.sherpa_wake import (command_capture_settings,
+                                         conversation_turn)
+
+        class Spotter:
+            sample_rate = 16000
+
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        (runtime / "ready").write_text("1", encoding="utf-8")
+        pipe = self.dir / "wake" / "event.pipe"
+        noise = self._tone_chunk(0.001)
+        speech = self._tone_chunk(0.2)
+        published = []
+        waited = []
+        stream = io.BytesIO(noise * 2 + speech * 6 + noise * 11)
+        keep = conversation_turn(
+            stream, Spotter(), pipe, "james", command_capture_settings({}),
+            {"enabled": True, "silence_timeout_s": 15.0}, runtime,
+            publish_fn=lambda p, payload: published.append(payload),
+            wait_fn=lambda d: waited.append(d))
+        self.assertTrue(keep)
+        self.assertEqual(len(published), 1)
+        self.assertEqual(published[0]["conversation"], "continue")
+        self.assertEqual(published[0]["window_ttl_s"], 15.0)
+        self.assertNotIn("detected", published[0])
+        self.assertTrue(Path(published[0]["audio_path"]).is_file())
+        with wave.open(published[0]["audio_path"], "rb") as handle:
+            self.assertEqual(handle.getframerate(), 16000)
+            self.assertEqual(handle.getnchannels(), 1)
+        self.assertEqual(waited, [runtime])
+
+    def test_conversation_turn_silence_ends_window(self) -> None:
+        import io
+        from scripts.sherpa_wake import (command_capture_settings,
+                                         conversation_turn)
+
+        class Spotter:
+            sample_rate = 16000
+
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        (runtime / "ready").write_text("1", encoding="utf-8")
+        published = []
+        keep = conversation_turn(
+            io.BytesIO(b"\x00\x00" * 32000), Spotter(),
+            self.dir / "wake" / "event.pipe", "james",
+            command_capture_settings({}),
+            {"enabled": True, "silence_timeout_s": 1.0}, runtime,
+            publish_fn=lambda p, payload: published.append(payload),
+            wait_fn=lambda d: None)
+        self.assertFalse(keep, "silencio prolongado encerra a janela")
+        self.assertEqual(published, [])
+
+    def test_conversation_turn_goodbye_marker_ends_window(self) -> None:
+        import io
+        from scripts.sherpa_wake import (command_capture_settings,
+                                         conversation_turn)
+
+        class Spotter:
+            sample_rate = 16000
+
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        (runtime / "ready").write_text("1", encoding="utf-8")
+        noise = self._tone_chunk(0.001)
+        speech = self._tone_chunk(0.2)
+        (runtime / "close").write_text("1", encoding="utf-8")
+        published = []
+        keep = conversation_turn(
+            io.BytesIO(noise * 2 + speech * 6 + noise * 11), Spotter(),
+            self.dir / "wake" / "event.pipe", "james",
+            command_capture_settings({}),
+            {"enabled": True, "silence_timeout_s": 15.0}, runtime,
+            publish_fn=lambda p, payload: published.append(payload),
+            wait_fn=lambda d: None)
+        self.assertFalse(keep, "despedida encerra a janela")
+        self.assertEqual(len(published), 1, "a despedida ainda e' respondida")
+        self.assertFalse((runtime / "close").exists(),
+                         "o marcador e' consumido ao encerrar")
+
+    def test_conversation_turn_without_voice_loop_closes(self) -> None:
+        import io
+        from scripts.sherpa_wake import (command_capture_settings,
+                                         conversation_turn)
+
+        class Spotter:
+            sample_rate = 16000
+
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        keep = conversation_turn(
+            io.BytesIO(b"\x00\x00" * 32000), Spotter(),
+            self.dir / "wake" / "event.pipe", "james",
+            command_capture_settings({}),
+            {"enabled": True, "silence_timeout_s": 15.0}, runtime,
+            publish_fn=lambda *a: None, wait_fn=lambda d: None)
+        self.assertFalse(keep)
+
+    # -- captura no wake-word -----------------------------------------
+
+    def test_command_capture_keeps_speech_and_preroll(self) -> None:
+        import io
+        import math
+        import struct
+        from scripts.sherpa_wake import CHUNK_SAMPLES, capture_command_audio
+        sample_rate = 16000
+
+        def chunk(amplitude: float) -> bytes:
+            return b"".join(
+                struct.pack("<h", int(amplitude * 32767 *
+                                      math.sin(2 * math.pi * 440 * i / sample_rate)))
+                for i in range(CHUNK_SAMPLES))
+
+        # 0,5 s de ruido baixo + 0,6 s de fala + 1 s de silencio
+        stream = io.BytesIO(chunk(0.0005) * 5 + chunk(0.2) * 6 + chunk(0.0005) * 10)
+        pcm = capture_command_audio(stream, sample_rate=sample_rate,
+                                    lead_s=2.0, silence_s=0.5, max_s=5.0)
+        self.assertIsNotNone(pcm)
+        duration = len(pcm) / 2.0 / sample_rate
+        self.assertGreater(duration, 0.5)
+        self.assertLess(duration, 2.0)
+
+    def test_command_capture_returns_none_on_silence(self) -> None:
+        import io
+        import struct
+        from scripts.sherpa_wake import CHUNK_SAMPLES, capture_command_audio
+        quiet = struct.pack("<" + "h" * CHUNK_SAMPLES, *([0] * CHUNK_SAMPLES))
+        self.assertIsNone(capture_command_audio(
+            io.BytesIO(quiet * 30), lead_s=1.0, max_s=5.0))
+
+    def test_command_capture_ignores_short_burst_and_waits_for_command(self) -> None:
+        """Rabicho do wake word seguido de pausa nao pode encerrar a escuta.
+
+        Cenario real: o usuario diz "James", espera ~1,3 s e so' entao fala o
+        comando. Um estalo/rabicho curto nao pode ser confundido com o comando
+        nem consumir o tempo de espera.
+        """
+        import io
+        import math
+        import struct
+        from scripts.sherpa_wake import CHUNK_SAMPLES, capture_command_audio
+        sample_rate = 16000
+
+        def noise(amplitude: float) -> bytes:
+            return b"".join(struct.pack("<h", int(amplitude * 32767 *
+                                                  math.sin(2 * math.pi * 440 * i / sample_rate)))
+                            for i in range(CHUNK_SAMPLES))
+
+        # silencio inicial (0,2 s) + rabicho curto (0,2 s) + pausa (1,3 s) +
+        # comando (0,6 s) + silencio
+        stream = io.BytesIO(noise(0.01) * 2 + noise(0.05) * 2 +
+                            noise(0.01) * 13 + noise(0.1) * 6 +
+                            noise(0.01) * 12)
+        pcm = capture_command_audio(stream, sample_rate=sample_rate,
+                                    lead_s=5.0, silence_s=1.0, max_s=8.0)
+        self.assertIsNotNone(pcm, "o comando real depois da pausa foi perdido")
+        duration = len(pcm) / 2.0 / sample_rate
+        self.assertGreater(duration, 0.5)
+        self.assertLess(duration, 3.0)
+
+    def test_write_command_wav_is_valid_and_cleans_stale(self) -> None:
+        import wave
+        from scripts.sherpa_wake import write_command_wav
+        stale = self.dir / "command-000.wav"
+        stale.write_bytes(b"velho")
+        path = write_command_wav(b"\x00\x00" * 1600, self.dir)
+        self.assertFalse(stale.exists())
+        self.assertTrue(path.name.startswith("command-"))
+        with wave.open(str(path), "rb") as handle:
+            self.assertEqual(handle.getframerate(), 16000)
+            self.assertEqual(handle.getnchannels(), 1)
+            self.assertEqual(handle.getnframes(), 1600)
+
+    def test_command_capture_settings_parse_yaml_values(self) -> None:
+        from scripts.sherpa_wake import command_capture_settings
+        defaults = command_capture_settings({})
+        self.assertTrue(defaults["enabled"])
+        self.assertEqual(defaults["lead_s"], 5.0)
+        custom = command_capture_settings({
+            "command_capture": "false", "command_silence_s": 0.6,
+            "command_max_s": 999})
+        self.assertFalse(custom["enabled"])
+        self.assertEqual(custom["silence_s"], 0.6)
+        self.assertEqual(custom["max_s"], 30.0, "teto de seguranca")
+
+    def test_wait_for_voice_loop_waits_until_request_disappears(self) -> None:
+        import threading
+        from scripts.sherpa_wake import wait_for_voice_loop
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        marker = runtime / "request"
+        marker.write_text("1", encoding="utf-8")
+        threading.Timer(0.15, marker.unlink).start()
+        started = time.monotonic()
+        wait_for_voice_loop(runtime, appear_s=1.0, done_s=2.0)
+        self.assertGreaterEqual(time.monotonic() - started, 0.1)
+
+    def test_voice_loop_available_checks_ready_marker(self) -> None:
+        from scripts.sherpa_wake import voice_loop_available
+        runtime = self.dir / "runtime"
+        runtime.mkdir()
+        self.assertFalse(voice_loop_available(runtime))
+        (runtime / "ready").write_text("1", encoding="utf-8")
+        self.assertTrue(voice_loop_available(runtime))
+
+    # -- Hub / configs -------------------------------------------------
+
+    def test_call_tts_uses_valid_kokoro_voice_by_default(self) -> None:
+        """O default `pt-br-female-1` nao existe no Kokoro e dava 503."""
+        from unittest.mock import patch
+        from hub import api
+        captured = {}
+
+        def fake_post(port, path, payload, timeout):
+            captured.update(port=port, path=path, payload=payload)
+            return b"RIFFaudio"
+
+        with patch.object(api, "_post_json", fake_post):
+            audio = api._call_tts({"name": "kokoro", "port": 8880}, "ola")
+        self.assertEqual(audio, b"RIFFaudio")
+        self.assertEqual(captured["payload"]["voice"], "pf_dora")
+        self.assertEqual(captured["path"], "/v1/synthesize")
+
+    def test_greetings_default_voice_is_pf_dora(self) -> None:
+        from scripts import prerender_greetings
+        self.assertEqual(prerender_greetings.DEFAULT_VOICE, "pf_dora")
+
+    def test_example_models_include_kokoro_tts_and_validate(self) -> None:
+        from hub.schema import validate_json_schema
+        schema = json.loads((REPO / "doc" / "schemas" / "models.schema.json")
+                            .read_text(encoding="utf-8"))
+        for name in ("models.example.json", "models.example-multi.json"):
+            payload = json.loads((REPO / "config" / name).read_text(encoding="utf-8"))
+            errors = validate_json_schema(payload, schema)
+            self.assertEqual(errors, [], name)
+            tts = [m for m in payload["models"] if m.get("role") == "tts"]
+            self.assertEqual(len(tts), 1, name)
+            self.assertEqual(tts[0]["name"], "kokoro")
+            self.assertEqual(tts[0]["port"], 8880)
+
+    def test_example_devices_include_local_alsa_device(self) -> None:
+        payload = json.loads((REPO / "config" / "devices.example.json")
+                             .read_text(encoding="utf-8"))
+        local = [d for d in payload["devices"] if d["device_id"] == "local"]
+        self.assertEqual(len(local), 1)
+        self.assertEqual(local[0]["output_type"], "alsa")
+        self.assertEqual(local[0]["output_target"], "plughw:0,0")
+
+    def test_device_editor_accepts_alsa_output(self) -> None:
+        path = self.dir / "devices.json"
+        shutil.copy(REPO / "config" / "devices.example.json", path)
+        editor = DeviceEditor(path)
+        editor.update("sala", {"output_type": "alsa",
+                               "output_target": "plughw:0,0"})
+        self.assertEqual(editor.get("sala")["output_type"], "alsa")
+
+    def test_units_and_affinity_cover_voice_services(self) -> None:
+        target = (REPO / "systemd" / "james-hub.target").read_text(encoding="utf-8")
+        self.assertIn("Wants=voice-loop.service", target)
+        self.assertIn("Wants=whisper-stt.service", target)
+        from scripts.apply_affinity import UNIT_CORE_KEYS
+        self.assertEqual(UNIT_CORE_KEYS.get("voice-loop"), "hub_cores")
+        self.assertEqual(UNIT_CORE_KEYS.get("whisper-stt"), "hub_cores")
+
+    def test_build_image_adds_sherpa_onx_python_package(self) -> None:
+        build = (REPO / "scripts" / "build-image.sh").read_text(encoding="utf-8")
+        self.assertIn('STT_PY_PACKAGE="sherpa-onnx"', build)
+        self.assertIn("${STT_PY_PACKAGE}", build)
+        self.assertIn("bzip2", build)
+
+    def test_install_sh_creates_local_device_and_wrappers(self) -> None:
+        text = (REPO / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("ensure_local_device", text)
+        self.assertIn("voice_loop.py:/usr/local/bin/james-voice", text)
+        self.assertIn("stt_server.py:/usr/local/bin/james-stt", text)
 
 
 if __name__ == "__main__":

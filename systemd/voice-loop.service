@@ -1,0 +1,72 @@
+# James-assistant -- loop de voz local (wake word -> Hub -> alto-falante).
+#
+# Le o FIFO /run/wake-word/event.pipe (o wake-word.service grava o evento com
+# o WAV do comando capturado), chama POST /v1/ask com input_mode=audio e
+# response_mode=audio usando a chave do aparelho `local`, e toca o WAV da
+# resposta em /run/voice (tmpfs) com aplay (ALSA) ou pw-play (PipeWire).
+#
+# O Hub não toca áudio sozinho: ele devolve o WAV para o cliente. Este daemon
+# é o cliente da própria máquina (microfone + alto-falante da placa-mãe).
+
+[Unit]
+Description=James-assistant loop de voz local (wake word -> Hub -> alto-falante)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target hub.service wake-word.service whisper-stt.service
+Wants=network-online.target
+PartOf=james-hub.target
+
+# A afinidade de CPU e' escrita por james-affinity.service com os
+# nucleos que existem NESTA maquina (nao os do perfil bruto). Sem este
+# ordering o drop-in pode nao existir ainda no primeiro boot.
+Wants=james-affinity.service
+After=james-affinity.service
+
+[Service]
+Type=simple
+User=hub
+Group=hub
+# /dev/snd/* e' root:audio 0660; o aplay e' filho deste servico.
+SupplementaryGroups=audio
+
+ExecStart=/usr/bin/python3 -m scripts.voice_loop \
+    --config /config/voice.yaml \
+    --devices /config/devices.json \
+    --pipe /run/wake-word/event.pipe \
+    --hub-url http://127.0.0.1:8080 \
+    --runtime-dir /run/voice
+
+# /run/voice e' tmpfs (RuntimeDirectory=): o WAV da resposta e os marcadores
+# ready/request nunca tocam o disco. /run/wake-word entra em ReadWritePaths
+# porque o daemon apaga o command-*.wav depois de ler.
+RuntimeDirectory=voice
+RuntimeDirectoryMode=0750
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Sem PrivateDevices de proposito: o aplay precisa de /dev/snd.
+ReadWritePaths=/run/voice /run/wake-word
+ReadOnlyPaths=/config
+
+# `python3 -m scripts.voice_loop` exige o repo no sys.path.
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant
+
+[Install]
+WantedBy=james-hub.target

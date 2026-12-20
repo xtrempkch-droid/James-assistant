@@ -77,6 +77,10 @@ readonly SHERPA_GLIBC_SHA256="615b1bf0140bf09051c15fde6579e48543696352ebd477217d
 
 # O pacote Python da voz (scripts/install_component.py usa o mesmo nome).
 readonly KOKORO_PY_PACKAGE="kokoro-onnx"
+# Reconhecimento de fala (whisper-stt.service / scripts/stt_server.py). Usa o
+# mesmo onnxruntime/numpy do kokoro-onnx; sem ele o /v1/ask com audio nao
+# transcreve e o loop de voz local nao funciona.
+readonly STT_PY_PACKAGE="sherpa-onnx"
 
 BASE=""
 PROFILE="gpu-simples"
@@ -697,12 +701,13 @@ fetch_glibc_asset() {
 
 # Troca os binarios musl de packages/ pelos builds glibc oficiais (Ubuntu).
 #
-# packages/llama e packages/wakeword foram compilados/empacotados para musl
-# (Alpine). Numa imagem Ubuntu eles falham no loader: o llama-server nem
-# executa ("No such file or directory" no /lib/ld-musl) e a libonnxruntime.so
-# musl nao abre ("libc.musl-x86_64.so.1: cannot open shared object file"), o
-# que deixava a palavra-gatilho em loop de restart. Os modelos em
-# packages/wakeword/model/ sao os mesmos -- so' o binario e as .so mudam.
+# packages/llama, packages/wakeword e packages/audio foram compilados/empacotados
+# para musl (Alpine). Numa imagem Ubuntu eles falham no loader: o llama-server
+# nem executa ("No such file or directory" no /lib/ld-musl), a libonnxruntime.so
+# musl nao abre ("libc.musl-x86_64.so.1: cannot open shared object file") e o
+# arecord musl nao carrega. Os modelos em packages/wakeword/model/ sao os
+# mesmos -- so' o binario e as .so mudam; o audio vem do alsa-utils (glibc) e
+# packages/audio e' removido da imagem.
 stage_glibc_packages() {
     local chroot_root="$1"
     local packages="$chroot_root/opt/james-assistant/packages"
@@ -763,6 +768,12 @@ stage_glibc_packages() {
     rootfs_do cp -a "$sherpa_src/lib/libonnxruntime.so" \
         "$sherpa_src/lib/libsherpa-onnx-c-api.so" \
         "$sherpa_src/lib/libsherpa-onnx-cxx-api.so" "$packages/wakeword/"
+
+    # packages/audio tambem e' musl (Alpine). No Ubuntu o arecord/alsa vem do
+    # alsa-utils instalado no build; manter o pacote musl so' levaria o
+    # instalador a copiar um binario que nao executa ("not found" no exec).
+    rootfs_do rm -rf "$packages/audio"
+    log "removido packages/audio musl (Ubuntu usa o alsa-utils do sistema)"
 }
 
 write_credentials() {
@@ -1546,19 +1557,23 @@ build_ubuntu() {
     # com "kernel nao encontrado em .../boot").
     # grub-common + grub2-common + grub-pc-bin: dao o grub-install e os
     # modulos i386-pc que o james-install-to-disk usa para o boot por BIOS.
+    # alsa-utils: no Ubuntu o pacote de packages/audio/ e' musl (Alpine) e nao
+    # carrega em glibc; o arecord do sistema (glibc) e' o que a palavra-gatilho
+    # usa. Sem ele o detector sobe e nao ouve nada.
     chroot_exec "$rootfs" "apt-get install -y --no-install-recommends \
-        ca-certificates casper curl dbus efibootmgr initramfs-tools \
-        grub-common grub2-common grub-pc-bin libgomp1 \
+        alsa-utils bzip2 ca-certificates casper curl dbus efibootmgr initramfs-tools \
+        grub-common grub2-common grub-pc-bin iproute2 libgomp1 \
         linux-image-generic locales openssh-server python3 python3-pip \
         rsync sqlite3 sudo systemd systemd-sysv tzdata"
 
-    # A biblioteca da voz entra no build para a imagem funcionar SEM internet:
-    # o painel so' precisa receber os modelos .onnx/.bin pelo navegador. Se o
-    # indice Python nao responder, o build continua (a maquina ainda pode
-    # instalar o pacote depois, com python3-pip no lugar).
+    # As bibliotecas Python entram no build para a imagem funcionar SEM internet:
+    # o painel so' precisa receber os modelos .onnx/.bin pelo navegador (e o
+    # Whisper do STT, quando instalado). Se o indice Python nao responder, o
+    # build continua (a maquina ainda pode instalar os pacotes depois, com
+    # python3-pip no lugar).
     if ! chroot_exec "$rootfs" "pip3 install --break-system-packages --no-cache-dir \
-        --disable-pip-version-check --quiet ${KOKORO_PY_PACKAGE}"; then
-        warn "${KOKORO_PY_PACKAGE} nao instalado no build; o painel ainda pode instalar (python3-pip esta na imagem) ou use --wheelhouse"
+        --disable-pip-version-check --quiet ${KOKORO_PY_PACKAGE} ${STT_PY_PACKAGE}"; then
+        warn "${KOKORO_PY_PACKAGE}/${STT_PY_PACKAGE} nao instalados no build; instale depois com python3-pip ou use --wheelhouse"
     fi
 
     stage_repo "$rootfs/opt/james-assistant"

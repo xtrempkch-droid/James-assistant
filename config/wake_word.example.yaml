@@ -1,7 +1,25 @@
 # Wake word — exemplo. Copiar para /config/wake_word.yaml no instalador.
-word: "assistente"
-model_file: "/models/wakeword_pt.onnx"
-sensitivity: 0.6
+# O modelo que acompanha o projeto e' treinado em INGLES: use uma palavra
+# inglesa curta (ex.: "james") -- veja config/wake_word.yaml.
+word: "james"
+model_dir: "/models/wakeword"
+sensitivity: 0.3
+
+# Depois de detectar, o detector grava o comando falado no mesmo microfone e
+# publica o WAV junto do evento (o voice-loop.service toca a resposta). So'
+# acontece quando o voice-loop.service esta' ativo (/run/voice/ready existe).
+command_capture: true
+# command_lead_s: 5.0      # espera a fala comecar depois do wake word
+# command_silence_s: 1.0   # silencio que encerra o comando
+# command_max_s: 12.0      # teto absoluto da gravacao
+
+# Janela de conversa continua: depois do primeiro comando, apos cada resposta
+# do assistente o detector escuta o proximo comando sozinho, sem exigir a
+# palavra-gatilho de novo. Encerra quando passa `silence_timeout_s` sem fala
+# ou quando o usuario diz uma `goodbye_words`. `false` volta a exigir a
+# palavra-gatilho a cada comando.
+conversation_window: true
+
 mode: "hybrid"        # "hybrid" | "cpu-only" | "edge-only"
 chime_enabled: true
 greeting_enabled: true
@@ -9,7 +27,9 @@ greeting_enabled: true
 # Caminho do chime (WAV 100ms pre-renderizado)
 chime_file: "/var/cache/chime/confirm.wav"
 
-# Silencio para encerrar a janela de conversa (segundos)
+# Silencio para encerrar a janela de conversa (segundos): tempo que a janela
+# continua escutando sem fala depois de cada resposta (e TTL da janela no Hub).
+# O primeiro comando depois da palavra-gatilho usa `command_lead_s` (5 s).
 silence_timeout_s: 60
 
 # Palavras que encerram a janela imediatamente (sem esperar silencio)

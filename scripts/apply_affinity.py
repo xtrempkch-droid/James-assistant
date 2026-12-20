@@ -63,6 +63,8 @@ UNIT_CORE_KEYS = {
     "prerender-greetings": "hub_cores",
     "retention": "hub_cores",
     "wake-word": "hub_cores",
+    "voice-loop": "hub_cores",
+    "whisper-stt": "hub_cores",
     "admin": "system_cores",
     "kokoro": "tts_cores",
 }

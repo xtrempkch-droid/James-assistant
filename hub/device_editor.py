@@ -27,13 +27,15 @@ from hub.auth import DeviceStore, _validate_device
 
 logger = logging.getLogger(__name__)
 
-# Valores aceitos hoje. Nao inventamos um terceiro: enquanto nada no Hub
-# consome outro tipo, oferecer a opcao no painel so' criaria configuracao
-# silenciosamente ignorada.
+# Valores aceitos hoje. ``alsa`` e' o PCM direto do ALSA (``plughw:0,0``),
+# usado pelo aparelho ``local`` / ``voice-loop`` em maquinas sem PipeWire e em
+# placas-mae diferentes (o indice C,D muda por maquina e se descobre com
+# ``aplay -l``). ``pipewire_sink`` e' o nome de um sink do PipeWire
+# (``alsa_output.pci-...analog-stereo``), usado quando ha' PipeWire.
 # ``none`` e' para aparelho que so' consome texto (o chat no navegador). Sem
 # ele, um canal de texto teria que mentir dizendo que toca audio em algum lugar
 # -- e o painel mostraria um seletor de saida que nao significa nada.
-OUTPUT_TYPES = ("pipewire_sink", "tcp_socket", "none")
+OUTPUT_TYPES = ("alsa", "pipewire_sink", "tcp_socket", "none")
 
 DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
 MAX_DISPLAY_NAME = 60

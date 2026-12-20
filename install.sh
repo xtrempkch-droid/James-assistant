@@ -597,6 +597,69 @@ PY
     fi
 }
 
+# Garante o aparelho ``local``: e' quem o voice-loop.service usa para falar
+# com o Hub quando a maquina tem microfone e alto-falante na propria placa-mae
+# (o Hub nao toca audio sozinho; cada aparelho/cliente toca o WAV devolvido).
+#
+# A saida padrao e' ALSA direto (``plughw:0,0``), que funciona sem PipeWire;
+# se a placa estiver em outro indice C,D, o proprio voice-loop detecta por
+# ``aplay -l`` como fallback. Painel: aba Aparelhos permite trocar para
+# ``pipewire_sink`` + nome do sink quando houver PipeWire.
+ensure_local_device() {
+    local devices="$CONFIG_DIR/devices.json"
+    [ -f "$devices" ] || { warn "$devices ausente; pulando aparelho local"; return 0; }
+
+    local key
+    key="$(python3 - "$devices" "$CRED_FILE" <<'PY'
+import json
+import os
+import secrets
+import sys
+
+path, cred_path = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as handle:
+    data = json.load(handle)
+
+devices = data.setdefault("devices", [])
+for device in devices:
+    if device.get("device_id") == "local":
+        print("")            # ja' existe: nada a fazer
+        raise SystemExit(0)
+
+key = "local_" + secrets.token_hex(16)
+devices.append({
+    "device_id": "local",
+    "display_name": "Painel local (microfone e alto-falante)",
+    "api_key": key,
+    "enabled": True,
+    "greeting_enabled": False,
+    "playful_enabled": False,
+    "output_type": "alsa",
+    "output_target": "plughw:0,0",
+})
+
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2, ensure_ascii=False)
+    handle.write("\n")
+os.replace(tmp, path)
+os.chmod(path, 0o640)
+
+with open(cred_path, "a", encoding="utf-8") as handle:
+    handle.write("%-12s %s\n" % ("local", key))
+os.chmod(cred_path, 0o600)
+print(key)
+PY
+)" || { warn "nao consegui garantir o aparelho local"; return 0; }
+
+    if [ -n "$key" ]; then
+        chown hub:hub "$devices" 2>/dev/null || true
+        log "aparelho local criado (chave em $CRED_FILE)"
+    else
+        log "aparelho local ja' existia"
+    fi
+}
+
 # O admin.service recusa subir sem /etc/hub/secret (chave HMAC do cookie de
 # sessao). Numa imagem em massa nao existe operador para rodar o passo do
 # README, entao o segredo e' gerado aqui.
@@ -1205,6 +1268,8 @@ install_helper_scripts() {
         $OPT_DIR/scripts/install_component.py:/usr/local/bin/james-install-component
         $OPT_DIR/scripts/sherpa_wake.py:/usr/local/bin/james-wake-word
         $OPT_DIR/scripts/chat_cli.py:/usr/local/bin/james-chat
+        $OPT_DIR/scripts/voice_loop.py:/usr/local/bin/james-voice
+        $OPT_DIR/scripts/stt_server.py:/usr/local/bin/james-stt
     "
     local entry
     for entry in $pairs; do
@@ -1525,6 +1590,7 @@ main() {
     # Depois da rotacao (que reescreve o arquivo de credenciais) e antes do
     # admin (que anexa a senha dele).
     ensure_chat_device
+    ensure_local_device
     stage_admin_credentials
     # Depois do admin: a conta do morador e' independente, mas cria-la aqui
     # deixa as duas senhas registradas juntas em $CRED_FILE.

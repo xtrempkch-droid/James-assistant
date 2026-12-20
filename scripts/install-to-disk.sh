@@ -372,7 +372,7 @@ reread_partitions() {
 # dispositivo. Sem efibootmgr o instalador apenas avisa; com ele, cria a
 # entrada e a coloca em primeiro.
 register_uefi_boot_entry() {
-    local tgt="$1" parte="$2" saida numero atual novo
+    local tgt="$1" parte="$2" saida antes depois numero novos n atual novo resto removidos antes_esp
 
     # `JAMES_EFI_DIR` e' so' para teste (aponta para um diretorio falso com um
     # efibootmgr de mentira); em producao fica o caminho real do firmware.
@@ -383,6 +383,13 @@ register_uefi_boot_entry() {
         return 0
     fi
 
+    # O que ja' existia em NVRAM. Sem isso, uma entrada antiga com o mesmo
+    # rotulo (as vezes apontando para VenHw(...), que nao inicia nada) era
+    # confundida com a nova: o script lia a primeira linha "James-assistant"
+    # da lista inteira e colocava a entrada velha em primeiro lugar.
+    antes=$(efibootmgr 2>/dev/null \
+        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*.*/\1/p' | sort -u)
+
     saida=$(efibootmgr --create --disk "$tgt" --part "$parte" \
                 --loader '\EFI\BOOT\BOOTX64.EFI' --label "James-assistant" 2>&1) || {
         warn "efibootmgr falhou (${saida:-sem saida}); use o menu de boot do firmware"
@@ -392,19 +399,51 @@ register_uefi_boot_entry() {
     # o rotulo NAO e' o fim da linha, ha' um TAB e o caminho do dispositivo
     # depois. Exigir `$` aqui fazia o parse falhar sempre e o instalador avisar
     # "criou a entrada mas nao consegui ler o numero".
-    numero=$(printf '%s\n' "$saida" \
-        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*[[:space:]]*James-assistant[[:space:]].*/\1/p' \
-        | head -1)
+    depois=$(printf '%s\n' "$saida" \
+        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*.*/\1/p' | sort -u)
+    novos=""
+    antes_esp=" $(printf '%s\n' "$antes" | tr '\n' ' ') "
+    for n in $depois; do
+        case "$antes_esp" in
+            *" $n "*) ;;
+            *) novos="$novos $n" ;;
+        esac
+    done
+    numero=""
+    for n in $novos; do
+        if printf '%s\n' "$saida" | grep -q "^Boot$n\*[[:space:]]*James-assistant"; then
+            numero="$n"
+            break
+        fi
+    done
+    [ -n "$numero" ] || numero=$(printf '%s' "$novos" | awk '{print $1}')
     if [ -z "$numero" ]; then
         warn "efibootmgr criou a entrada mas nao consegui ler o numero; use o menu de boot"
         return 0
     fi
 
+    # Remove entradas antigas com o mesmo rotulo que nao sejam a recem-criada.
+    removidos=""
+    for n in $(printf '%s\n' "$saida" \
+        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*[[:space:]]*James-assistant.*/\1/p'); do
+        [ "$n" = "$numero" ] && continue
+        if efibootmgr -b "$n" -B >/dev/null 2>&1; then
+            removidos="$removidos $n"
+        fi
+    done
+
     atual=$(printf '%s\n' "$saida" | sed -n 's/^BootOrder: *//p' | head -1 | tr -d ' \r')
     novo="$numero"
     if [ -n "$atual" ]; then
-        local resto
-        resto=$(printf '%s' "$atual" | tr ',' '\n' | grep -v "^$numero\$" | paste -sd, -)
+        resto=$(printf '%s' "$atual" | tr ',' '\n' \
+            | grep -v "^$numero\$" \
+            | while read -r item; do
+                  [ -n "$item" ] || continue
+                  case " $removidos " in
+                      *" $item "*) ;;
+                      *) printf '%s\n' "$item" ;;
+                  esac
+              done | paste -sd, -)
         [ -n "$resto" ] && novo="$numero,$resto"
     fi
     if efibootmgr -o "$novo" >/dev/null 2>&1; then
@@ -487,6 +526,12 @@ install_live_ubuntu() {
         die "$EXIT_FAIL" "rsync falhou ao copiar o sistema (ver /tmp/james-install-rsync.log)"
     fi
     log "copia concluida"
+
+    # Residuo do sistema live: no disco instalado nao ha ISO para conferir e o
+    # casper-md5check termina em failed a cada boot. Mascara a unit no destino.
+    rm -f "$mnt/etc/systemd/system/multi-user.target.wants/casper-md5check.service"
+    mkdir -p "$mnt/etc/systemd/system"
+    ln -sf /dev/null "$mnt/etc/systemd/system/casper-md5check.service"
 
     # fstab: raiz por rotulo (nao depende de UUID gerado no mkfs).
     cat > "$mnt/etc/fstab" <<FSTAB

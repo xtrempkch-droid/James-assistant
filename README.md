@@ -85,11 +85,13 @@ mesma autenticação, mesmas rotas.
 
 **Offline por padrão, com uma porta opcional.** Nenhuma conexão sai da máquina
 a menos que você crie `/config/internet.yaml` com `enabled: true`. Ligado, o
-modelo passa a responder clima, cotação e verbetes com dado real de três
-serviços públicos sem cadastro (`wttr.in`, `api.frankfurter.app`,
-`pt.wikipedia.org`) — e só o termo da consulta sai, nunca histórico ou
-`device_id`. Desligado, o comportamento é idêntico ao de uma instalação sem esse
-arquivo. `/v1/health` mostra o estado em `internet.enabled`.
+modelo passa a responder clima, cotação, verbetes e **obras literárias** com
+dado real de serviços públicos sem cadastro (`wttr.in`, `api.frankfurter.app`,
+`pt.wikipedia.org` e, para livros e autores, Biblioteca Nacional em `gov.br/bn`,
+`pt.wikisource.org`, `gutenberg.org`, `openlibrary.org` e `archive.org`) — e só
+o termo da consulta sai, nunca histórico ou `device_id`. Desligado, o
+comportamento é idêntico ao de uma instalação sem esse arquivo. `/v1/health`
+mostra o estado em `internet.enabled`.
 
 **Isolamento por GPU.** O sistema carrega um modelo por GPU, isolado por
 `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`. Não há offload silencioso: se o

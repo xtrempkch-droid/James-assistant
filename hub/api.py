@@ -20,24 +20,28 @@ import http.client
 import http.server
 import json
 import logging
+import re
 import signal
 import socket
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any
 
 from hub import __version__, rawlog
 from hub.auth import AuthError, DeviceStore, authenticate
 from hub.budget import compute_for_model
-from hub.greetings import GreetingSelector
+from hub.greetings import GreetingSelector, _parse_yaml_minimal
 from hub.memory import MemoryStore
 from hub.routing import (DEFAULT_PRIORITY, PRIORITY_RANK, ModelRegistry,
                           Queue, clamp_priority)
-from hub.web import WebLookup, format_for_prompt
+from hub.web import (WebLookup, format_for_prompt, parse_lookup_directive,
+                     strip_lookup_directives)
 from hub.window import WindowManager
 
 logger = logging.getLogger(__name__)
@@ -47,6 +51,49 @@ MAX_WINDOWS = 5
 WINDOW_TTL_S = 60.0
 DEFAULT_MAX_TOKENS = 512
 SYSTEM_PROMPT = "Voce e o assistente residencial. Responda em portugues."
+# Quando `/config/internet.yaml` esta' ligado, o system prompt ensina a
+# ferramenta BUSCAR. Sem isso o modelo nao sabia que podia consultar e
+# "fingia" ter pesquisado (inventava fontes e titulos). O modelo escolhe apenas
+# o TERMO; o destino continua sendo a lista fixa de provedores do hub.web.
+WEB_TOOL_PROMPT = (
+    "\n\nVoce tem uma ferramenta de consulta externa (internet) chamada BUSCAR.\n"
+    "Quando o usuario pedir para buscar, pesquisar, achar, procurar ou consultar "
+    "algo, ou quando voce precisar de informacao que nao sabe com certeza "
+    "(livros, autores, obras literarias, documentos, fatos historicos, "
+    "verbetes), responda APENAS com uma linha neste formato exato:\n"
+    "[[BUSCAR: termo curto da busca]]\n\n"
+    "Regras:\n"
+    "- no maximo uma busca por resposta;\n"
+    "- o termo deve ter de 2 a 6 palavras, sem a pergunta inteira;\n"
+    "- nao anuncie que vai buscar antes: apenas emita o comando;\n"
+    "- se o prompt ja trouxer um bloco CONTEXTO EXTERNO, nao emita BUSCAR: "
+    "responda usando somente esse contexto;\n"
+    "- depois que o sistema devolver o CONTEXTO EXTERNO, responda ao usuario "
+    "usando somente as informacoes dele e diga claramente quando a busca nao "
+    "encontrou nada;\n"
+    "- nunca invente fontes, titulos ou links;\n"
+    "- voce nao tem acesso a internet alem da ferramenta BUSCAR: nunca diga que "
+    "pesquisou ou consultou sites sem ter recebido um CONTEXTO EXTERNO."
+)
+# Sem internet, o modelo precisa saber que nao tem como consultar nada.
+NO_WEB_PROMPT = (
+    "\n\nVoce nao tem acesso a internet nem a fontes externas; nao diga que "
+    "pesquisou, consultou ou acessou sites, livros ou documentos."
+)
+# Devolvida ao modelo quando a ferramenta BUSCAR nao encontrou nada: ele deve
+# dizer isso ao usuario em vez de inventar.
+TOOL_NO_RESULT = (
+    "BUSCA SEM RESULTADO: nada foi encontrado nas fontes consultadas para "
+    "\"{term}\". Responda ao usuario em portugues dizendo que nao encontrou "
+    "esse assunto nas fontes consultadas (Biblioteca Nacional, Wikisource, "
+    "Project Gutenberg, Open Library, Internet Archive, Wikipedia) e NAO "
+    "invente informacoes nem fontes."
+)
+# Rodadas de BUSCAR aceitas por pergunta: uma para buscar, outra para refinar.
+MAX_TOOL_ROUNDS = 2
+# Frases que encerram a conversa (usadas quando `/config/wake_word.yaml` nao
+# traz `goodbye_words`). O config e' a fonte de verdade; isto e' so' o padrao.
+DEFAULT_GOODBYE_WORDS = ("tchau", "pode parar", "obrigado, era isso")
 GIT_COMMIT = "dev"
 
 TIMEOUT_STT = 30
@@ -59,7 +106,7 @@ LOW_PRIORITY_MAX_TOKENS = 256
 # Quanto tempo o cliente deve esperar antes de tentar de novo quando o
 # assistente esta' ocupado com um pedido mais importante.
 BUSY_RETRY_AFTER_S = 15
-TIMEOUT_TTS = 10
+TIMEOUT_TTS = 30
 TIMEOUT_HEALTH = 2
 
 class _Conflict(RuntimeError):
@@ -165,11 +212,15 @@ class HubState:
         self.registry = ModelRegistry(f"{config_dir}/models.json")
         self.windows = WindowManager(max_windows=MAX_WINDOWS, window_ttl_s=WINDOW_TTL_S)
         self.greetings: GreetingSelector | None = self._build_greetings(
-            config_dir, memoria_dir)
+            config_dir, memoria_dir, state_dir)
         # Consultas externas: desligado a menos que /config/internet.yaml exista
         # com enabled: true. Desligado, WebLookup.lookup() devolve None sem
         # tocar a rede -- o comportamento offline de sempre.
         self.web = WebLookup(config_dir, state_dir)
+        # Frases de despedida ("tchau"...): vivem no wake_word.yaml, o mesmo
+        # arquivo que o cliente de voz local le'. Servem para o Hub encerrar a
+        # janela e avisar o cliente a parar de escutar.
+        self.goodbye_words = _load_goodbye_words(config_dir)
         self.queues: dict[str, Queue] = {}
         for model in self.registry.all():
             if model.get("role") == "llm" and isinstance(model.get("max_queue"), int):
@@ -189,17 +240,28 @@ class HubState:
                     self.devices.count(), len(self.registry.all()), len(self.queues))
 
     @staticmethod
-    def _build_greetings(config_dir: str, memoria_dir: str) -> GreetingSelector | None:
+    def _build_greetings(config_dir: str, memoria_dir: str,
+                         state_dir: str = "/var/lib/hub") -> GreetingSelector | None:
         """Cria o seletor de saudacoes; config ausente degrada para ``None``.
 
         Saudacao e cosmetica: um ``greetings.yaml`` faltando nao deve impedir o
         Hub de atender. Os endpoints devolvem 204 nesse caso.
+
+        Os WAVs ficam em ``/var/cache/greetings`` (onde o prerender grava e a
+        unit do Hub tem ``ReadWritePaths``) e o estado em
+        ``<state_dir>/greetings_state.json``. Antes era
+        ``<config_dir>/../cache/greetings`` (= ``/cache/greetings``) e
+        ``<memoria_dir>/../greetings_state.json`` (= ``/greetings_state.json``):
+        no sistema real os WAVs nunca eram achados (204 sempre) e gravar o
+        estado em ``/`` falhava com "Read-only file system".
         """
+        cache_dir = "/var/cache/greetings"
+        state_path = f"{state_dir.rstrip('/')}/greetings_state.json"
         try:
             return GreetingSelector(
                 config_path=f"{config_dir}/greetings.yaml",
-                cache_dir=f"{config_dir}/../cache/greetings",
-                state_path=f"{memoria_dir}/../greetings_state.json")
+                cache_dir=cache_dir,
+                state_path=state_path)
         except ValueError as exc:
             logger.warning("saudacoes desabilitadas: %s", exc)
             return None
@@ -361,7 +423,7 @@ def _call_llm(model: dict, messages: list, timeout: int = TIMEOUT_LLM,
 def _call_tts(model: dict, text: str, timeout: int = TIMEOUT_TTS) -> bytes:
     """Sintetiza ``text`` e devolve os bytes do WAV."""
     started = time.monotonic()
-    payload = {"text": text, "voice": str(model.get("voice", "pt-br-female-1")),
+    payload = {"text": text, "voice": str(model.get("voice", "pf_dora")),
                "speed": 1.0}
     audio = _post_json(_port_of(model), "/v1/synthesize", payload, timeout)
     logger.debug("tts: %d chars -> %d bytes em %.0f ms", len(text), len(audio),
@@ -385,6 +447,49 @@ def _check_health(model: dict, timeout: int = TIMEOUT_HEALTH) -> bool:
 def _first_with_role(registry: ModelRegistry, role: str) -> dict | None:
     """Primeiro modelo do registry com o papel pedido."""
     return next((m for m in registry.all() if m.get("role") == role), None)
+
+
+def _normalize_phrase(text: object) -> str:
+    """Minusculas, sem acento e so' palavras: base para comparar frases."""
+    decomposed = unicodedata.normalize("NFKD", str(text or ""))
+    plain = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", plain.lower()).strip()
+
+
+def matches_goodbye(text: str, goodbye_words) -> bool:
+    """``True`` quando ``text`` e' uma das frases de despedida configuradas.
+
+    A comparacao normaliza caixa, acentos e pontuacao: "Tchau!" e "tchau"
+    contam igual, porque o STT devolve pontuacao que nao existe no yaml.
+    """
+    normalized = _normalize_phrase(text)
+    if not normalized:
+        return False
+    for item in goodbye_words or ():
+        candidate = _normalize_phrase(item)
+        if candidate and normalized == candidate:
+            return True
+    return False
+
+
+def _load_goodbye_words(config_dir: str) -> tuple[str, ...]:
+    """Le ``goodbye_words`` de ``<config_dir>/wake_word.yaml``.
+
+    O arquivo e' o mesmo que o detector de palavra-gatilho le'. Ausente ou
+    invalido usa a lista padrao do projeto; uma lista vazia no yaml desliga a
+    deteccao de despedida.
+    """
+    path = Path(config_dir) / "wake_word.yaml"
+    try:
+        payload = _parse_yaml_minimal(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.debug("%s ilegivel (%s); usando despedidas padrao", path, exc)
+        return tuple(DEFAULT_GOODBYE_WORDS)
+    raw = payload.get("goodbye_words")
+    if not isinstance(raw, list):
+        return tuple(DEFAULT_GOODBYE_WORDS)
+    return tuple(item.strip() for item in raw
+                 if isinstance(item, str) and item.strip())
 
 
 def _validate_ask_body(body: dict) -> dict:
@@ -569,9 +674,16 @@ def _history_messages(window: "object | None", model: dict, state: HubState
 def _build_messages(state: HubState, device: dict, input_text: str,
                     include_memory: bool, window: "object | None" = None,
                     model: dict | None = None,
-                    web_context: str | None = None) -> list:
-    """Monta as mensagens do chat: system, memoria, externo, historico e pergunta."""
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+                    web_context: str | None = None,
+                    web_enabled: bool = False) -> list:
+    """Monta as mensagens do chat: system, memoria, externo, historico e pergunta.
+
+    ``web_enabled`` decide o que o system prompt diz sobre consultas externas:
+    ligado, ensina a ferramenta ``[[BUSCAR: termo]]``; desligado, avisa que nao
+    ha' internet (para o modelo nao fingir que pesquisou).
+    """
+    system = SYSTEM_PROMPT + (WEB_TOOL_PROMPT if web_enabled else NO_WEB_PROMPT)
+    messages = [{"role": "system", "content": system}]
 
     if web_context:
         # Antes do historico: e' informacao de apoio para a pergunta atual, nao
@@ -617,6 +729,55 @@ def _external_context(state: HubState, input_text: str) -> str | None:
                        exc_info=True)
         return None
     return format_for_prompt(result) if result is not None else None
+
+
+def _tool_search(web, term: str):
+    """Executa a busca da ferramenta BUSCAR; ``None`` em qualquer falha."""
+    try:
+        search = getattr(web, "search", None)
+        if callable(search):
+            return search(term)
+        # Compatibilidade com WebLookup de versoes anteriores (so' lookup()).
+        return web.lookup(term)
+    except Exception:
+        logger.warning("ferramenta BUSCAR falhou; seguindo sem contexto",
+                       exc_info=True)
+        return None
+
+
+def _run_web_tools(state: HubState, model: dict, messages: list,
+                   response_text: str, max_tokens_cap: int | None) -> str:
+    """Executa pedidos ``[[BUSCAR: termo]]`` do modelo e devolve a resposta final.
+
+    O modelo escolhe apenas o TERMO; o destino continua vindo dos provedores
+    publicos configurados em ``/config/internet.yaml`` (ver ``hub.web``). Cada
+    rodada devolve ao modelo o ``CONTEXTO EXTERNO`` -- ou a informacao de que a
+    busca nao achou nada -- e pede a resposta final. A diretiva nunca chega ao
+    cliente: ``strip_lookup_directives`` a remove no fim.
+    """
+    web = getattr(state, "web", None)
+    if web is None:
+        return response_text
+    for _ in range(MAX_TOOL_ROUNDS):
+        term = parse_lookup_directive(response_text)
+        if term is None:
+            break
+        result = _tool_search(web, term)
+        # O turno do modelo vira a chamada canonica da ferramenta: o proximo
+        # passo recebe o resultado como mensagem de sistema (DADO cercado).
+        messages.append({"role": "assistant",
+                         "content": f"[[BUSCAR: {term}]]"})
+        if result is not None:
+            messages.append({"role": "system",
+                             "content": format_for_prompt(result)})
+        else:
+            messages.append({"role": "system",
+                             "content": TOOL_NO_RESULT.format(term=term)})
+        response_text = _call_llm(model, messages,
+                                  max_tokens_cap=max_tokens_cap)
+        logger.info("ferramenta BUSCAR executada (%s)",
+                    "com resultado" if result is not None else "sem resultado")
+    return strip_lookup_directives(response_text)
 
 
 def _synthesize(state: HubState, response_text: str) -> str | None:
@@ -671,6 +832,10 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         if fields["new_window"]:
             _close_device_window(state, device, "goodbye")
 
+        goodbye = matches_goodbye(
+            input_text,
+            getattr(state, "goodbye_words", DEFAULT_GOODBYE_WORDS))
+
         window = _acquire_window(state, device, model, fields["window_ttl_s"])
 
         request_id = uuid.uuid4().hex
@@ -682,13 +847,25 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         })
 
         web_context = _external_context(state, input_text)
+        web = getattr(state, "web", None)
+        web_enabled = bool(web is not None and getattr(web, "enabled", False))
 
         messages = _build_messages(state, device, input_text,
                                    fields["include_memory"], window, model,
-                                   web_context)
-        response_text = _call_llm(
-            model, messages,
-            max_tokens_cap=(LOW_PRIORITY_MAX_TOKENS if priority == "low" else None))
+                                   web_context, web_enabled=web_enabled)
+        max_tokens_cap = (LOW_PRIORITY_MAX_TOKENS if priority == "low" else None)
+        response_text = _call_llm(model, messages,
+                                  max_tokens_cap=max_tokens_cap)
+        if web_enabled:
+            # O modelo pode pedir buscar algo que a deteccao automatica nao
+            # pegou (foi o que faltava: ele "fingia" pesquisar em vez de usar
+            # os provedores). A ferramenta executa, devolve o contexto e o
+            # modelo responde de novo -- agora com dado real.
+            response_text = _run_web_tools(state, model, messages,
+                                           response_text, max_tokens_cap)
+        response_text = strip_lookup_directives(response_text)
+        if not response_text:
+            response_text = "Nao consegui formular uma resposta agora."
     finally:
         state.end_request(model_name, priority)
 
@@ -701,6 +878,11 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         "model": model.get("name"),
     })
     window.add_turn(input_text, response_text)
+    if goodbye:
+        # A despedida foi respondida e gravada; agora a janela fecha. O
+        # cliente de voz usa `window_closed` para parar de escutar sem exigir
+        # a palavra-gatilho de novo na proxima conversa.
+        state.windows.close(window.window_id, "goodbye")
 
     audio_b64 = None
     if fields["response_mode"] == "audio":
@@ -710,8 +892,10 @@ def _handle_ask_impl(state: HubState, device: dict, body: dict) -> dict:
         "ok": True,
         "window_id": window.window_id,
         "turn_num": turn_num,
+        "input_text": input_text,
         "response_text": response_text,
         "response_audio_b64": audio_b64,
+        "window_closed": bool(goodbye),
         "latency_ms": int((time.monotonic() - started) * 1000),
         "model": model.get("name"),
     }

@@ -59,6 +59,7 @@ from hub.downloader import DownloadManager, DownloadError
 from hub.device_editor import OUTPUT_TYPES, DeviceEditor
 from hub.greeting_editor import GreetingEditor
 from hub.greetings import GreetingSelector
+from hub.internet_editor import InternetEditor
 from hub.schema import validate_json_schema
 from hub.users import (ROLE_ADMIN, ROLE_USER, UserStore, parse_password_hash,
                        role_at_least, validate_password, validate_username,
@@ -254,6 +255,9 @@ class AdminState:
         self.users = UserStore(self._config_dir)
         self.devices = DeviceEditor(self._config_dir / "devices.json")
         self.greetings = GreetingEditor(self._config_dir / "greetings.yaml")
+        # O botao "busca pela internet" do painel so' troca o `enabled` de
+        # /config/internet.yaml; o Hub le' o arquivo a cada consulta.
+        self.internet = InternetEditor(self._config_dir / "internet.yaml")
         self.components = ComponentManager(state_dir=components_dir)  # None = padrao
         state_root = (Path(components_dir) if components_dir is not None
                       else Path("/var/lib/hub/components"))
@@ -860,6 +864,23 @@ class AdminState:
         logger.info("painel configurado para escutar em %s:%d", host, listen_port)
         return {"listen_host": host, "listen_port": listen_port}
 
+    # -- busca externa (internet) -------------------------------------------
+
+    def internet_status(self) -> dict:
+        """Estado da busca externa (``/config/internet.yaml``) para o painel."""
+        return self.internet.read()
+
+    def write_internet_enabled(self, enabled: bool) -> dict:
+        """Liga/desliga a busca externa; vale na hora, sem reiniciar o Hub.
+
+        O ``WebLookup`` do Hub le' ``internet.yaml`` a cada pedido, entao a
+        mudanca feita pelo painel (outro processo, com escrita em ``/config``)
+        e' vista na proxima pergunta.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled deve ser booleano (true ou false)")
+        return self.internet.set_enabled(enabled)
+
     # -- conversa por texto ------------------------------------------------
 
     @property
@@ -1328,6 +1349,7 @@ class AdminState:
             data["models"] = self.read_models()
             data["priorities"] = self.read_priorities()
             data["settings"] = self.settings()
+            data["internet"] = self.internet_status()
         return data
 
 
@@ -1548,6 +1570,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/devices": self._get_devices,
             "/admin/api/greetings": self._get_greetings,
             "/admin/api/accounts": self._get_accounts,
+            "/admin/api/internet": self._get_internet,
             "/admin/api/components": self._get_components,
             "/admin/api/components/kokoro/offer": self._get_kokoro_offer,
             "/admin/api/components/kokoro/refresh": self._post_kokoro_refresh,
@@ -1579,6 +1602,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "/admin/api/priorities": self._put_priorities,
             "/admin/api/greetings": self._put_greetings,
             "/admin/api/settings": self._put_settings,
+            "/admin/api/internet": self._put_internet,
         })
 
     def do_DELETE(self) -> None:
@@ -1917,6 +1941,12 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(200, {"accounts": self.admin_state.accounts()})
 
+    def _get_internet(self) -> None:
+        """Estado da busca externa (so' admin: e' ajuste de rede)."""
+        if self._require_auth(minimum_role=ROLE_ADMIN) is None:
+            return
+        self._send_json(200, self.admin_state.internet_status())
+
     def _get_components(self) -> None:
         """Estado dos componentes instalaveis (voz, modelos, wake word)."""
         if self._require_auth() is None:
@@ -2022,6 +2052,33 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         logger.info("endereco do painel alterado por %s: %s:%d", session[0],
                     result["listen_host"], result["listen_port"])
         self._send_json(200, {"ok": True, **result, "restart_required": True})
+
+    def _put_internet(self) -> None:
+        """Liga/desliga a busca externa em ``internet.yaml`` (so' admin)."""
+        session = self._require_auth(need_csrf=True, minimum_role=ROLE_ADMIN)
+        if session is None:
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            self._send_json(400, {"ok": False,
+                                  "error": "enabled deve ser booleano (true ou false)"})
+            return
+        try:
+            result = self.admin_state.write_internet_enabled(enabled)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False,
+                                  "error": "falha ao gravar internet.yaml",
+                                  "detail": str(exc)})
+            return
+        logger.info("busca externa %s por %s",
+                    "ativada" if enabled else "desativada", session[0])
+        self._send_json(200, {"ok": True, **result, "restart_required": False})
 
     # -- aparelhos ---------------------------------------------------------
 

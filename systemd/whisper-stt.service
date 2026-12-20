@@ -1,0 +1,65 @@
+# James-assistant -- STT Whisper (sherpa-onnx, CPU, :8083).
+#
+# O Hub chama este servico em POST /v1/audio/transcriptions quando recebe
+# input_mode=audio (loop de voz local, ESP32, etc.). O modelo Whisper fica em
+# /models/whisper (encoder/decoder/tokens do sherpa-onnx-whisper-base).
+#
+# Sem modelo instalado a unit e' pulada (ExecCondition devolve 1 = skip), o
+# target continua ativo e o /v1/ask com audio responde 503 com mensagem clara.
+
+[Unit]
+Description=James-assistant STT (Whisper via sherpa-onnx, CPU :8083)
+Documentation=file:///opt/james-assistant/doc/GDS.md
+After=network-online.target
+Wants=network-online.target
+PartOf=james-hub.target
+
+# A afinidade de CPU e' escrita por james-affinity.service com os
+# nucleos que existem NESTA maquina (nao os do perfil bruto). Sem este
+# ordering o drop-in pode nao existir ainda no primeiro boot.
+Wants=james-affinity.service
+After=james-affinity.service
+
+[Service]
+Type=simple
+User=hub
+Group=hub
+
+# Sem encoder ONNX nao ha' STT: exit 1 faz o systemd pular a unit (skip),
+# nao marcar "failed" no boot de uma maquina que nao instalou o modelo.
+ExecCondition=/usr/bin/python3 -c "import glob,sys; sys.exit(0 if glob.glob('/models/whisper/*encoder*.onnx') else 1)"
+
+ExecStart=/usr/bin/python3 -m scripts.stt_server --model-dir /models/whisper --host 127.0.0.1 --port 8083 --language pt --threads 4
+
+Restart=on-failure
+RestartSec=5
+# Carregar o Whisper base em CPU leva poucos segundos; 120 s e' folga para
+# disco mecanico legado.
+TimeoutStartSec=120
+TimeoutStopSec=15
+
+# --- hardening -----------------------------------------------------------
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# Modelo Whisper e config somente-leitura.
+ReadOnlyPaths=/models /config
+
+# `python3 -m scripts.stt_server` exige o repo no sys.path.
+WorkingDirectory=/opt/james-assistant
+Environment=PYTHONPATH=/opt/james-assistant
+
+[Install]
+WantedBy=james-hub.target

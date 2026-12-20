@@ -57,7 +57,7 @@ if str(_REPO_ROOT) not in sys.path:
 from hub.components import (COMPONENTS, DEFAULT_PACKAGES_DIR, DEFAULT_STATE_DIR,
                             REQUEST_TTL_S, STATE_FAILED, STATE_INSTALLED,
                             Component, ComponentManager, get_component,
-                            python_env_problem)
+                            libc_flavour, python_env_problem)
 
 logger = logging.getLogger("scripts.install_component")
 
@@ -262,6 +262,12 @@ def _collect_kokoro_models(bundle: Path | None, downloaded: list[Path]) -> list[
             found.extend(sorted(path for path in directory.iterdir()
                                 if path.is_file()
                                 and path.suffix in (".onnx", ".bin")))
+    # Modelos copiados a mao para /models/kokoro (scp/pendrive) tambem contam:
+    # a mensagem de erro do proprio instalador manda copiar para ca'.
+    if KOKORO_MODELS_DIR.is_dir():
+        found.extend(sorted(path for path in KOKORO_MODELS_DIR.iterdir()
+                            if path.is_file()
+                            and path.suffix in (".onnx", ".bin")))
     found.extend(path for path in downloaded if path.is_file())
     # Um .onnx (modelo) e um .bin (vozes) sao o minimo para falar.
     unique: dict[str, Path] = {}
@@ -293,7 +299,13 @@ def install_kokoro(bundle: Path | None, downloaded: list[Path] | None = None,
 
     KOKORO_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     for source in models:
-        _copy(source, KOKORO_MODELS_DIR / source.name)
+        target = KOKORO_MODELS_DIR / source.name
+        try:
+            same = source.resolve() == target.resolve()
+        except OSError:
+            same = False
+        if not same:
+            _copy(source, target)
     _log(f"  modelos em {KOKORO_MODELS_DIR}: "
          f"{len(list(KOKORO_MODELS_DIR.iterdir()))} arquivo(s)")
 
@@ -455,6 +467,10 @@ def restart_llama_services() -> None:
     gpus = llama_gpus()
     if not gpus:
         _log("  nenhum modelo llm em /config/models.json; llama-server nao iniciado")
+        return
+    if not (BIN_DIR / "llama-server").is_file():
+        _log("  aviso: llama-server ainda nao instalado; rode "
+             "'james-install-component --component llama' e reinicie")
         return
     for gpu in gpus:
         if _have("systemctl"):
@@ -706,6 +722,32 @@ AUDIO_LIB_DIR = Path("/usr/local/lib/james-audio")
 AUDIO_SHARE_DIR = Path("/usr/share/alsa")
 
 
+def _system_arecord() -> str | None:
+    """``/usr/bin/arecord`` do alsa-utils, quando o sistema tem um."""
+    for candidate in ("/usr/bin/arecord", "/bin/arecord"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _looks_musl_binary(path: Path) -> bool:
+    """``True`` quando o ELF pede o loader musl (``/lib/ld-musl-*``)."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"\x7fELF") and b"ld-musl" in head
+
+
+def _is_our_arecord_shim(path: Path) -> bool:
+    """``True`` quando ``path`` e' o shim gerado por :func:`install_audio`."""
+    try:
+        return "james-audio" in path.read_text(encoding="utf-8", errors="ignore")[:512]
+    except OSError:
+        return False
+
+
 def install_audio(bundle: Path, downloaded: list[Path] | None = None,
                   wheelhouse: Path | None = None) -> None:
     """Instala o ``arecord`` e a ``libasound`` empacotados.
@@ -724,6 +766,30 @@ def install_audio(bundle: Path, downloaded: list[Path] | None = None,
         raise RuntimeError(f"{bundle}: arecord nao encontrado")
     if not library.is_file():
         raise RuntimeError(f"{bundle}: libasound.so.2.0.0 nao encontrado")
+
+    # O pacote de packages/audio e' musl (Alpine). No Ubuntu (glibc) ele nao
+    # carrega ("not found" no exec); la' o arecord certo e' o do alsa-utils.
+    if _looks_musl_binary(recorder) and libc_flavour() != "musl":
+        system = _system_arecord()
+        shim = BIN_DIR / "arecord"
+        if system is not None:
+            if shim.is_file() and _is_our_arecord_shim(shim):
+                shim.unlink()
+                _log(f"  shim antigo removido: {shim}")
+            _log(f"  {system} (alsa-utils do sistema) ja' fornece o arecord; "
+                 "pacote musl de packages/audio ignorado")
+            return
+        raise RuntimeError(
+            "o pacote de audio de packages/audio e' musl (Alpine) e esta "
+            "maquina e' glibc (Ubuntu); ele nao carrega aqui. Instale o "
+            "alsa-utils do sistema ('sudo apt-get install -y alsa-utils') ou "
+            "use uma imagem Ubuntu atualizada, que ja' traz /usr/bin/arecord.")
+
+    system = _system_arecord()
+    if system is not None and not (BIN_DIR / "arecord").is_file():
+        _log(f"  {system} (alsa-utils do sistema) ja' fornece o arecord; "
+             "nada a instalar")
+        return
 
     AUDIO_LIB_DIR.mkdir(parents=True, exist_ok=True)
     # Copiado com o nome 'arecord' de proposito: o binario do alsa-utils e' o
@@ -768,8 +834,13 @@ def install_audio(bundle: Path, downloaded: list[Path] | None = None,
 
     # /dev/snd/* e' root:audio 0660. Sem o grupo, o servico roda, "abre" o
     # dispositivo e leva "Permission denied" na hora de gravar.
-    result = subprocess.run(["addgroup", "hub", "audio"],
-                            capture_output=True, text=True, check=False)
+    # No Ubuntu 24.04 o `addgroup usuario grupo` foi removido ("unspecified
+    # operation"); usermod -aG e' a forma portavel quando ele existe.
+    if _have("usermod"):
+        command = ["usermod", "-aG", "audio", "hub"]
+    else:
+        command = ["addgroup", "hub", "audio"]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
     if result.returncode == 0:
         _log("  usuario hub adicionado ao grupo audio")
     else:
@@ -981,6 +1052,40 @@ def process_requests(state_dir: Path) -> int:
     return failures
 
 
+def _local_model_path(explicit: str | None) -> Path:
+    """Caminho do ``.gguf`` para ``--component model``.
+
+    ``--bundle`` pode apontar para o arquivo (ex.: ``/tmp/modelo.gguf``). Sem
+    ele, procura em ``/models`` o arquivo que ``/config/models.json`` espera --
+    e' o caso do tutorial, que copia o ``.gguf`` para ``/models`` e chama
+    ``james-install-component --component model``.
+    """
+    if explicit:
+        return Path(explicit)
+    try:
+        payload = json.loads(Path("/config/models.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"/config/models.json ilegivel ({exc})") from None
+    wanted: list[str] = []
+    for model in payload.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        declared = str(model.get("model_file") or "")
+        name = Path(declared).name if declared else ""
+        if name and name not in wanted:
+            wanted.append(name)
+    for name in wanted:
+        candidate = MODELS_DIR / name
+        if candidate.is_file():
+            return candidate
+    if wanted:
+        raise RuntimeError(
+            "nenhum .gguf de /config/models.json encontrado em /models "
+            f"(esperado: {', '.join(wanted)}). Copie o arquivo para /models/ "
+            "e rode de novo.")
+    raise RuntimeError("nenhum modelo com model_file em /config/models.json")
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     """Interpreta a linha de comando."""
     parser = argparse.ArgumentParser(prog="install_component",
@@ -1025,9 +1130,24 @@ def main(argv: list[str] | None = None) -> int:
 
     wheelhouse = Path(args.wheelhouse) if args.wheelhouse else None
     if args.component == "model":
-        logger.error("--component model precisa de um pedido do painel "
-                     "(o arquivo .gguf vem do download)")
-        return 2
+        try:
+            source = _local_model_path(args.bundle)
+            if not source.is_file():
+                raise RuntimeError(f"{source}: arquivo .gguf nao encontrado")
+            message = promote_model([source], source.name)
+        except Exception as exc:
+            logger.error("%s", exc)
+            return 1
+        _write_status(state_dir, "model", STATE_INSTALLED, message, "manual")
+        logger.info("%s", message)
+        return 0
+
+    if args.component == "audio":
+        system = _system_arecord()
+        if system is not None:
+            logger.info("arecord do sistema encontrado em %s; nada a instalar",
+                        system)
+            return 0
 
     component = get_component(args.component)
     bundle = Path(args.bundle) if args.bundle else manager.find_bundle(component)

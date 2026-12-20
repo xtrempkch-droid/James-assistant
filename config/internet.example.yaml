@@ -7,14 +7,23 @@
 # Ligue apenas se você aceitar estas três consequências:
 #
 #   1. O TERMO da consulta sai da sua casa. Não sai o histórico da conversa,
-#      nem o nome do aparelho, nem nada de /memoria — mas "Santos Dumont" ou a
-#      cidade que você pediu vão para o servidor de fora.
+#      nem o nome do aparelho, nem nada de /memoria — mas "Santos Dumont", a
+#      cidade ou o nome do livro que você pediu vão para o servidor de fora.
 #   2. Se a internet cair, as respostas que dependiam do dado externo passam a
 #      ser dadas "de cabeça" pelo modelo — e o modelo pode errar.
 #   3. Só são usados serviços públicos, sem cadastro, sem chave de API e sem
-#      telemetria: wttr.in (clima), api.frankfurter.app (câmbio, dados do Banco
-#      Central Europeu) e pt.wikipedia.org (resumos). Nenhum deles recebe
-#      identificação.
+#      telemetria:
+#        - wttr.in (clima)
+#        - api.frankfurter.app (câmbio, dados do Banco Central Europeu)
+#        - pt.wikipedia.org (resumos de verbetes)
+#        - www.gov.br/bn (portal da Fundação Biblioteca Nacional, via API
+#          REST pública do portal — o catálogo acervo.bn.gov.br fica atrás de
+#          Cloudflare e não é acessível por cliente HTTP)
+#        - pt.wikisource.org (obras de domínio público em português)
+#        - www.gutenberg.org (Project Gutenberg)
+#        - openlibrary.org (Open Library, do Internet Archive)
+#        - archive.org (Internet Archive, textos digitalizados)
+#      Nenhum deles recebe identificação.
 #
 # Para ligar: descomente e salve como /config/internet.yaml
 #
@@ -25,7 +34,8 @@
 #
 # Tempo máximo de espera por consulta, em segundos (0.5 a 30).
 # Padrão 4: isto roda no caminho da resposta, então um servidor lento não pode
-# transformar uma pergunta de 1 s em 20 s.
+# transformar uma pergunta de 1 s em 20 s. No caso de literatura as fontes são
+# consultadas em paralelo, então o tempo total fica perto deste valor.
 #timeout_s: 4
 #
 # Quais provedores ficam disponíveis. Todos ligados por padrão quando o
@@ -34,3 +44,20 @@
 #  clima: true
 #  cambio: true
 #  wikipedia: true
+#  literatura: true            # buscas de obras literárias (livro, autor, poema...)
+#  biblioteca_nacional: true   # portal gov.br/bn (Fundação Biblioteca Nacional)
+#  wikisource: true            # pt.wikisource.org
+#  gutenberg: true             # Project Gutenberg
+#  openlibrary: true           # Open Library
+#  internet_archive: true      # Internet Archive
+#
+# `literatura: false` desliga a busca literária inteira; as chaves abaixo dele
+# desligam só uma fonte. Exemplo: manter só a Biblioteca Nacional e o
+# Wikisource:
+#providers:
+#  literatura: true
+#  biblioteca_nacional: true
+#  wikisource: true
+#  gutenberg: false
+#  openlibrary: false
+#  internet_archive: false

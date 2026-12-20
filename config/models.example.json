@@ -6,7 +6,10 @@
       "gpu": 0,
       "port": 8081,
       "model_file": "/models/qwen2.5-3b-instruct-q4_k_m.gguf",
-      "capabilities": ["chat", "home_control"],
+      "capabilities": [
+        "chat",
+        "home_control"
+      ],
       "context_budget_tokens": "AUTO",
       "cache_type": "fp16",
       "max_queue": 4,
@@ -22,8 +25,10 @@
       "role": "stt",
       "gpu": 0,
       "port": 8083,
-      "model_file": "/models/whisper-base-int8.gguf",
-      "capabilities": ["transcribe"],
+      "model_file": "/models/whisper/base-encoder.int8.onnx",
+      "capabilities": [
+        "transcribe"
+      ],
       "context_budget_tokens": "AUTO",
       "cache_type": "fp16",
       "max_queue": 10,
@@ -33,6 +38,25 @@
       "strict_context": false,
       "max_windows_per_gpu": "AUTO",
       "priority": "high"
+    },
+    {
+      "name": "kokoro",
+      "role": "tts",
+      "gpu": 0,
+      "port": 8880,
+      "model_file": "/models/kokoro/kokoro-v1.0.onnx",
+      "capabilities": [
+        "tts"
+      ],
+      "context_budget_tokens": "AUTO",
+      "cache_type": "fp16",
+      "max_queue": 4,
+      "queue_ttl_s": 30,
+      "overflow_policy": "wait",
+      "fallback_model": null,
+      "strict_context": false,
+      "max_windows_per_gpu": "AUTO",
+      "priority": "normal"
     }
   ]
 }

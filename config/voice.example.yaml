@@ -1,0 +1,21 @@
+# Loop de voz local — exemplo. Copiar para /config/voice.yaml no instalador.
+#
+# O voice-loop.service le o FIFO /run/wake-word/event.pipe, pega o WAV do
+# comando capturado pelo wake-word.service, chama POST /v1/ask (input_mode
+# audio + response_mode audio) com a chave do aparelho abaixo e toca a
+# resposta no alto-falante.
+device_id: "local"
+
+# Saida de audio. Vazio = usa output_type/output_target do aparelho em
+# /config/devices.json (aba Aparelhos do painel):
+#   output_type: "alsa"          output_target: "plughw:0,0"   -> aplay
+#   output_type: "pipewire_sink" output_target: "alsa_output.pci-0000_00_1b.0.analog-stereo"
+#                                                            -> pw-play
+# Se o alvo configurado falhar (ex.: nome de exemplo que nao existe nesta
+# placa), o daemon detecta o primeiro dispositivo em `aplay -l` e tenta de novo.
+#
+# Para forcar um destino sem mexer no aparelho:
+#   output_device: "plughw:0,0"
+#   output_backend: "auto"      # "auto" | "alsa" | "pipewire"
+output_device: ""
+output_backend: "auto"

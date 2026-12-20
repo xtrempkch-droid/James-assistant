@@ -32,14 +32,17 @@ from __future__ import annotations
 
 import argparse
 import glob
+import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 # O instalador **copia** este arquivo para /usr/local/bin/james-wake-word, entao
@@ -75,6 +78,338 @@ CAPI_LIBS = ("/usr/local/lib/james-wakeword/libsherpa-onnx-c-api.so",
              "/usr/local/lib/james-wakeword/libsherpa-onnx-c-api.so.1")
 # Quantas amostras por leitura do microfone: 100 ms a 16 kHz.
 CHUNK_SAMPLES = 1600
+
+# Silencio prolongado que reinicia o fluxo do detector (ver SilenceReset).
+SILENCE_RESET_S = 1.5
+# Piso absoluto (RMS em [-1, 1]) para considerar um bloco silencioso mesmo
+# quando o piso adaptativo ainda nao convergiu.
+SILENCE_FLOOR = 0.0015
+
+# --- captura do comando depois da palavra-gatilho --------------------------
+# O detector e' o dono do microfone (um `arecord` so'). Depois de detectar, ele
+# continua lendo o mesmo fluxo para gravar o comando e publica o WAV junto do
+# evento -- assim o loop de voz nao disputa o ALSA (em placa sem PipeWire so'
+# um processo abre o dispositivo de captura por vez).
+COMMAND_SAMPLE_RATE = 16000
+COMMAND_LEAD_S = 5.0        # quanto esperar a fala comecar depois do wake
+COMMAND_SILENCE_S = 1.0     # silencio que encerra o comando
+COMMAND_MAX_S = 12.0        # teto absoluto da gravacao do comando
+COMMAND_MIN_SPEECH_S = 0.25 # menos que isso e' ruido/chime, nao comando
+COMMAND_PRE_ROLL_S = 0.2    # audio guardado antes de detectar a fala
+VOICE_RUNTIME_DIR = "/run/voice"
+# Janela de conversa: depois da palavra-gatilho e da primeira resposta, o
+# detector continua capturando comandos sem exigir "james" de novo ate' o
+# silencio de `silence_timeout_s` ou uma frase de despedida.
+CONVERSATION_SILENCE_TIMEOUT_S = 60.0
+CONVERSATION_CLOSE_NAME = "close"
+
+
+def voice_runtime_dir() -> Path:
+    """Diretorio de runtime do ``voice-loop.service`` (override por env)."""
+    override = os.environ.get("JAMES_VOICE_RUNTIME_DIR")
+    return Path(override) if override else Path(VOICE_RUNTIME_DIR)
+
+
+def voice_loop_available(runtime_dir: Path | None = None) -> bool:
+    """``True`` quando o ``voice-loop.service`` criou o arquivo ``ready``."""
+    directory = Path(runtime_dir) if runtime_dir is not None else voice_runtime_dir()
+    try:
+        return (directory / "ready").is_file()
+    except OSError:
+        return False
+
+
+def _parse_bool(value: object, default: bool) -> bool:
+    """Booleano de yaml: aceita ``true``/``false`` e strings equivalentes."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("0", "false", "nao", "no", "off"):
+            return False
+        if lowered in ("1", "true", "sim", "yes", "on"):
+            return True
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _number_option(config: dict, key: str, default: float, low: float,
+                   high: float) -> float:
+    """Numero do yaml dentro de ``[low, high]``, ou ``default``."""
+    raw = config.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return default
+    return min(max(float(raw), low), high)
+
+
+def command_capture_settings(config: dict) -> dict:
+    """Opcoes de captura do comando, com defaults e limites seguros."""
+    return {
+        "enabled": _parse_bool(config.get("command_capture", True), True),
+        "lead_s": _number_option(config, "command_lead_s", COMMAND_LEAD_S,
+                                 0.5, 15.0),
+        "silence_s": _number_option(config, "command_silence_s",
+                                    COMMAND_SILENCE_S, 0.3, 5.0),
+        "max_s": _number_option(config, "command_max_s", COMMAND_MAX_S,
+                                1.0, 30.0),
+        "min_speech_s": COMMAND_MIN_SPEECH_S,
+        "pre_roll_chunks": max(1, int(round(
+            COMMAND_PRE_ROLL_S * COMMAND_SAMPLE_RATE / CHUNK_SAMPLES))),
+    }
+
+
+def conversation_settings(config: dict) -> dict:
+    """Configuracao da janela de conversa continua (sem repetir o gatilho).
+
+    ``conversation_window: false`` desliga o modo continuo e volta ao
+    comportamento de exigir a palavra-gatilho a cada comando. O tempo de
+    silencio vem de ``silence_timeout_s`` (segundos).
+    """
+    return {
+        "enabled": _parse_bool(config.get("conversation_window", True), True),
+        "silence_timeout_s": _number_option(
+            config, "silence_timeout_s", CONVERSATION_SILENCE_TIMEOUT_S,
+            1.0, 600.0),
+    }
+
+
+def close_requested(runtime_dir: Path | None = None) -> bool:
+    """``True`` quando o voice-loop pediu o fim da conversa (despedida)."""
+    directory = Path(runtime_dir) if runtime_dir is not None else voice_runtime_dir()
+    try:
+        return (directory / CONVERSATION_CLOSE_NAME).is_file()
+    except OSError:
+        return False
+
+
+def clear_close_request(runtime_dir: Path | None = None) -> None:
+    """Remove o pedido de fim de conversa (consumido ou de uma sessao antiga)."""
+    directory = Path(runtime_dir) if runtime_dir is not None else voice_runtime_dir()
+    try:
+        (directory / CONVERSATION_CLOSE_NAME).unlink()
+    except OSError:
+        pass
+
+
+def capture_command_audio(stream, sample_rate: int = COMMAND_SAMPLE_RATE,
+                          chunk_samples: int = CHUNK_SAMPLES,
+                          lead_s: float = COMMAND_LEAD_S,
+                          silence_s: float = COMMAND_SILENCE_S,
+                          max_s: float = COMMAND_MAX_S,
+                          min_speech_s: float = COMMAND_MIN_SPEECH_S,
+                          pre_roll_chunks: int = 2) -> bytes | None:
+    """Le o PCM s16le do ``arecord`` e devolve os bytes do comando falado.
+
+    Espera a fala comecar (ate' ``lead_s``), guarda ``pre_roll_chunks`` blocos
+    anteriores para nao cortar a primeira silaba e encerra depois de
+    ``silence_s`` de silencio. ``max_s`` limita so' a gravacao (nao a espera):
+    sem isso o modo conversa, que espera ate' ``silence_timeout_s`` (60 s) pela
+    proxima fala, nunca chegaria a gravar dentro de ``max_s``. Devolve ``None``
+    quando ninguem falou (so' o wake word ou janela vazia) ou a fala foi curta
+    demais.
+    """
+    chunk_bytes = chunk_samples * 2
+    noise: float | None = None
+    speech_started = False
+    speech_s = 0.0
+    quiet_s = 0.0
+    waited_s = 0.0
+    recorded_s = 0.0
+    pre_roll: list[bytes] = []
+    collected: list[bytes] = []
+
+    while waited_s < lead_s and recorded_s < max_s:
+        try:
+            chunk = stream.read(chunk_bytes)
+        except (OSError, ValueError):
+            return None
+        if not chunk:
+            return None
+        if len(chunk) % 2:
+            chunk += b"\x00"
+        samples = pcm_to_floats(chunk)
+        if not samples:
+            continue
+        duration_s = len(samples) / float(sample_rate)
+        rms = math.sqrt(sum(value * value for value in samples) / len(samples))
+        if noise is None:
+            noise = rms
+        elif rms < noise:
+            noise = 0.8 * noise + 0.2 * rms
+        else:
+            noise = min(rms, noise * 1.02 + 1e-6)
+        threshold = max(noise * 1.8, 0.012)
+        speech = rms >= threshold
+
+        if not speech_started:
+            if speech:
+                speech_started = True
+                collected = pre_roll[-pre_roll_chunks:] + [chunk]
+                speech_s = duration_s
+                recorded_s = duration_s
+                quiet_s = 0.0
+                pre_roll = []
+            else:
+                pre_roll.append(chunk)
+                if len(pre_roll) > pre_roll_chunks:
+                    pre_roll.pop(0)
+                waited_s += duration_s
+            continue
+
+        collected.append(chunk)
+        recorded_s += duration_s
+        if speech:
+            speech_s += duration_s
+            quiet_s = 0.0
+        else:
+            quiet_s += duration_s
+            if quiet_s >= silence_s:
+                if speech_s >= min_speech_s:
+                    break
+                # Rabicho do wake word ou estalo curto: nao e' comando.
+                # Descarta e continua esperando a fala de verdade dentro do
+                # mesmo prazo de lead (importante quando se fala "James",
+                # espera um pouco e so' entao diz o comando).
+                logger.debug("segmento curto (%.2f s) descartado na captura",
+                             speech_s)
+                waited_s += speech_s + quiet_s
+                speech_started = False
+                speech_s = 0.0
+                quiet_s = 0.0
+                recorded_s = 0.0
+                collected = []
+                pre_roll = []
+
+    if not speech_started or speech_s < min_speech_s:
+        return None
+    return b"".join(collected)
+
+
+def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = COMMAND_SAMPLE_RATE) -> bytes:
+    """Empacota PCM s16le mono num WAV em memoria (sem tocar no disco)."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(int(sample_rate))
+        handle.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def write_command_wav(pcm: bytes, directory: Path,
+                      sample_rate: int = COMMAND_SAMPLE_RATE) -> Path:
+    """Grava o WAV do comando em tmpfs (``/run/wake-word``) e devolve o caminho."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for stale in directory.glob("command-*.wav"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    path = directory / f"command-{int(time.time() * 1000)}.wav"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(pcm16_to_wav_bytes(pcm, sample_rate))
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, path)
+    return path
+
+
+def wait_for_voice_loop(runtime_dir: Path | None = None, appear_s: float = 10.0,
+                        done_s: float = 90.0) -> None:
+    """Espera o loop de voz processar o comando (marcador ``request``).
+
+    O loop cria ``/run/voice/request`` ao receber o evento e apaga quando
+    termina de tocar a resposta. Esperar evita o detector capturar a propria
+    fala do alto-falante. Se o marcador nao aparecer (loop fora do ar), segue.
+    """
+    directory = Path(runtime_dir) if runtime_dir is not None else voice_runtime_dir()
+    marker = directory / "request"
+    deadline = time.monotonic() + appear_s
+    while time.monotonic() < deadline:
+        try:
+            if marker.exists():
+                break
+        except OSError:
+            break
+        time.sleep(0.05)
+    else:
+        logger.warning("voice loop nao assumiu o comando em %.0f s; seguindo",
+                       appear_s)
+        return
+    deadline = time.monotonic() + done_s
+    while marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if marker.exists():
+        logger.warning("voice loop ainda ocupado depois de %.0f s; seguindo",
+                       done_s)
+
+
+def _command_payload(word: str, hit: str | None, audio_path: Path | None,
+                     sample_rate: int, conversation: str,
+                     window_ttl_s: float | None = None) -> dict:
+    """JSON publicado no FIFO para um comando (do wake word ou da janela)."""
+    payload = {"event": "wake_word", "word": word,
+               "ts": round(time.time(), 3), "source": "sherpa-onnx",
+               "conversation": conversation}
+    if hit is not None:
+        payload["detected"] = hit
+    if audio_path is not None:
+        payload.update({
+            "audio_path": str(audio_path),
+            "audio_format": "wav",
+            "sample_rate": sample_rate,
+        })
+        if window_ttl_s is not None:
+            payload["window_ttl_s"] = float(window_ttl_s)
+    return payload
+
+
+def conversation_turn(stream, spotter, pipe: Path, word: str, settings: dict,
+                      conversation: dict, runtime_dir: Path | None = None, *,
+                      publish_fn=None, wait_fn=None) -> bool:
+    """Um turno da janela de conversa aberta (sem palavra-gatilho).
+
+    Le o microfone ate' ``silence_timeout_s`` esperando o proximo comando.
+    Devolve ``True`` se o comando foi capturado e publicado (a janela continua
+    aberta para o proximo turno) e ``False`` quando a janela deve fechar:
+    silencio prolongado, voice-loop indisponivel ou despedida sinalizada pelo
+    voice-loop (``/run/voice/close``).
+    """
+    if not voice_loop_available(runtime_dir):
+        logger.warning("voice loop indisponivel; janela de conversa encerrada")
+        return False
+    if publish_fn is None:
+        publish_fn = publish
+    if wait_fn is None:
+        wait_fn = wait_for_voice_loop
+    started = time.monotonic()
+    pcm = capture_command_audio(
+        stream, sample_rate=spotter.sample_rate,
+        lead_s=conversation["silence_timeout_s"],
+        silence_s=settings["silence_s"], max_s=settings["max_s"],
+        min_speech_s=settings["min_speech_s"],
+        pre_roll_chunks=settings["pre_roll_chunks"])
+    if not pcm:
+        logger.info("janela de conversa encerrada por silencio (%.0f s sem fala)",
+                    conversation["silence_timeout_s"])
+        return False
+    try:
+        audio_path = write_command_wav(pcm, pipe.parent, spotter.sample_rate)
+    except OSError as exc:
+        logger.error("nao consegui gravar o comando: %s", exc)
+        return False
+    logger.info("comando da janela capturado: %.2f s -> %s",
+                len(pcm) / 2.0 / spotter.sample_rate, audio_path)
+    payload = _command_payload(word, None, audio_path, spotter.sample_rate,
+                               "continue", conversation["silence_timeout_s"])
+    publish_fn(pipe, payload)
+    wait_fn(runtime_dir)
+    if close_requested(runtime_dir):
+        clear_close_request(runtime_dir)
+        logger.info("conversa encerrada por palavra de despedida (%.1f s)",
+                    time.monotonic() - started)
+        return False
+    return True
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
@@ -347,6 +682,28 @@ def _split_into_tokens(text: str, vocabulary: dict[str, int]) -> list[str] | Non
         pieces.append(matched)
         index += len(matched)
     return pieces
+
+
+def keywords_path(output_pipe: Path) -> Path:
+    """Onde gravar o ``keywords.txt`` gerado sem depender do runtime dir.
+
+    Com o servico rodando, ``/run/wake-word`` existe (``RuntimeDirectory=``) e
+    e' gravavel pelo ``hub``. Fora do servico (``--check-only`` ou
+    ``--input-wav`` com o ``wake-word.service`` parado) ``/run/wake-word`` nao
+    existe e ``/run`` nao e' gravavel: gravar la' dava ``PermissionError`` e o
+    comando de diagnostico do tutorial morria com traceback. Cai para
+    ``/var/cache/wake-word`` e depois para ``/tmp``.
+    """
+    candidates = [output_pipe.parent, Path("/var/cache/wake-word"),
+                  Path("/tmp") / f"james-wake-word-{os.getuid()}"]
+    for directory in candidates:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(directory, os.W_OK):
+            return directory / "keywords.txt"
+    return candidates[-1] / "keywords.txt"
 
 
 def write_keywords_file(destination: Path, line: str, score: float,
@@ -629,6 +986,18 @@ class KeywordSpotter:
                                                        self._stream)
         return keyword
 
+    def reset(self) -> None:
+        """Zera o estado do fluxo (hipoteses, contexto e encoder).
+
+        O reset interno do sherpa-onnx so' acontece depois de 1,5 s seguidos
+        de tokens blank. Com ruido de fundo o modelo emite tokens espurios e o
+        estado nunca zera: medido nesta maquina, o mesmo "james" que dispara
+        num trecho de 6 s nao disparava no meio de uma gravacao de 90 s. Quem
+        chama decide quando resetar (ver :class:`SilenceReset`).
+        """
+        if getattr(self, "_spotter", None) and getattr(self, "_stream", None):
+            self._lib.SherpaOnnxResetKeywordStream(self._spotter, self._stream)
+
     def close(self) -> None:
         """Libera o fluxo e o detector (idempotente)."""
         if getattr(self, "_stream", None):
@@ -643,6 +1012,56 @@ class KeywordSpotter:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+
+class SilenceReset:
+    """Decide quando reiniciar o fluxo depois de silencio prolongado.
+
+    O reset interno do sherpa-onnx so' acontece depois de 1,5 s de tokens
+    blank seguidos. Com ruido de fundo o modelo emite tokens espurios de vez
+    em quando e o estado do decodificador acumula segundos de audio; medido
+    na maquina real, o mesmo "james" que dispara num trecho isolado de 6 s
+    nao disparava no meio de uma gravacao de 90 s. Reiniciar o fluxo quando o
+    nivel fica abaixo do piso de ruido por 1,5 s devolve o detector ao estado
+    limpo sem cortar fala em andamento.
+
+    O piso de ruido e' adaptativo: cai rapido quando o ambiente fica mais
+    quieto e sobe devagar quando aparece fala, para nao confundir a propria
+    palavra com silencio.
+    """
+
+    def __init__(self, quiet_s: float = SILENCE_RESET_S,
+                 factor: float = 2.5, floor: float = SILENCE_FLOOR) -> None:
+        self.quiet_s = float(quiet_s)
+        self.factor = float(factor)
+        self.floor = float(floor)
+        self._noise: float | None = None
+        self._quiet = 0.0
+
+    @property
+    def noise_floor(self) -> float:
+        """Piso de ruido estimado (RMS em [-1, 1]); 0 antes do primeiro bloco."""
+        return self._noise if self._noise is not None else 0.0
+
+    def feed(self, samples: list[float], duration_s: float) -> bool:
+        """Recebe um bloco; devolve ``True`` quando o fluxo deve ser reiniciado."""
+        if not samples:
+            return False
+        rms = math.sqrt(sum(value * value for value in samples) / len(samples))
+        if self._noise is None:
+            self._noise = rms
+        elif rms < self._noise:
+            self._noise = 0.8 * self._noise + 0.2 * rms
+        else:
+            self._noise = min(rms, self._noise * 1.02 + 1e-6)
+        if rms < max(self._noise * self.factor, self.floor):
+            self._quiet += float(duration_s)
+            if self._quiet >= self.quiet_s:
+                self._quiet = 0.0
+                return True
+        else:
+            self._quiet = 0.0
+        return False
 
 
 # ------------------------------ publicacao --------------------------------
@@ -699,15 +1118,37 @@ def list_audio_devices() -> dict:
 
 
 def ensure_pipe(pipe_path: Path) -> Path:
-    """Garante que o FIFO existe (o systemd usa RuntimeDirectory; openrc nao)."""
-    pipe_path.parent.mkdir(parents=True, exist_ok=True)
-    if not pipe_path.exists():
+    """Garante que o FIFO existe (o systemd usa RuntimeDirectory; openrc nao).
+
+    Fora do servico (``--input-wav`` com o ``wake-word.service`` parado) o
+    diretorio ``/run/wake-word`` nao existe e ``/run`` nao e' gravavel pelo
+    ``hub``; nesse caso o FIFO vai para um diretorio em ``/tmp``. O evento de
+    diagnostico e' opcional (ninguem le), mas o comando nao pode morrer com
+    traceback.
+    """
+    candidates = [pipe_path]
+    fallback = Path("/tmp") / f"james-wake-word-{os.getuid()}" / pipe_path.name
+    if fallback != pipe_path:
+        candidates.append(fallback)
+    last_error: OSError | None = None
+    for candidate in candidates:
         try:
-            os.mkfifo(pipe_path, 0o660)
-            logger.info("FIFO criado em %s", pipe_path)
+            candidate.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise ConfigurationError(f"nao consegui criar {pipe_path}: {exc}") from None
-    return pipe_path
+            last_error = exc
+            continue
+        if not os.access(candidate.parent, os.W_OK):
+            last_error = OSError(f"{candidate.parent}: sem permissao de escrita")
+            continue
+        if not candidate.exists():
+            try:
+                os.mkfifo(candidate, 0o660)
+                logger.info("FIFO criado em %s", candidate)
+            except OSError as exc:
+                last_error = exc
+                continue
+        return candidate
+    raise ConfigurationError(f"nao consegui criar {pipe_path}: {last_error}") from None
 
 
 # --------------------------------- main -----------------------------------
@@ -794,13 +1235,15 @@ def warn_if_word_foreign(tokens_path: Path, word: str, explicit: str) -> None:
     if not looks_english(hint):
         return
     logger.warning(
-        "o modelo tem vocabulario em ingles e a palavra %r nao e' inglesa: "
-        "ela foi escrita letra a letra, e o detector provavelmente nao vai "
-        "disparar (medido: 'assistente' em pt-BR nao dispara). Opcoes: usar "
-        "uma palavra em ingles, preencher 'tokens:' em config/wake_word.yaml, "
-        "ou copiar para /models/wakeword um modelo treinado na lingua da "
-        "palavra. Se o modelo ja' for em portugues, treinado com transcricoes "
-        "em caixa alta e sem acento, ignore este aviso", word)
+        "o modelo tem vocabulario em ingles e a palavra %r foi montada com os "
+        "tokens desse vocabulario. Se ela nao for inglesa (ex.: 'assistente'), "
+        "o detector provavelmente nao vai disparar -- medido: 'assistente' em "
+        "pt-BR nao dispara em limiar nenhum. Opcoes: usar uma palavra inglesa "
+        "(ex.: 'james', 'assistant', 'light up'), preencher 'tokens:' em "
+        "config/wake_word.yaml, ou copiar para /models/wakeword um modelo "
+        "treinado na lingua da palavra. Se o modelo ja' for em portugues, "
+        "treinado com transcricoes em caixa alta e sem acento, ignore este "
+        "aviso", word)
 
 
 def wait_for_capture(config: dict, retry_s: float = CAPTURE_RETRY_S) -> list[str]:
@@ -859,7 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_score = config.get("score")
         score = float(raw_score) if isinstance(raw_score, (int, float)) else 1.5
         keywords = write_keywords_file(
-            Path(args.output_pipe).parent / "keywords.txt", line, score, word,
+            keywords_path(Path(args.output_pipe)), line, score, word,
             sensitivity)
         logger.info("palavra-gatilho: %r (%s) | familia: %s | limiar: %.2f",
                     word, source, family, sensitivity)
@@ -896,7 +1339,11 @@ def main(argv: list[str] | None = None) -> int:
                                "subir mas nao vai ouvir nada")
             return 0
 
-        pipe = ensure_pipe(Path(args.output_pipe))
+        try:
+            pipe = ensure_pipe(Path(args.output_pipe))
+        except ConfigurationError as exc:
+            logger.error("%s", exc)
+            return 2
         if args.input_wav:
             return listen_wav(spotter, Path(args.input_wav), pipe, word)
         try:
@@ -905,7 +1352,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("interrompido")
             return 0
         logger.info("captura: %s", " ".join(capture))
-        return listen(spotter, capture, pipe, word)
+        return listen(spotter, capture, pipe, word, config)
     finally:
         spotter.close()
 
@@ -974,15 +1421,19 @@ def listen_wav(spotter: "KeywordSpotter", path: Path, pipe: Path,
                     spotter.sample_rate)
         samples = resample(samples, rate, spotter.sample_rate)
     hits = 0
+    resetter = SilenceReset()
     started = time.monotonic()
     for offset in range(0, len(samples), CHUNK_SAMPLES):
-        hit = spotter.feed(samples[offset:offset + CHUNK_SAMPLES])
+        chunk = samples[offset:offset + CHUNK_SAMPLES]
+        hit = spotter.feed(chunk)
         if hit:
             hits += 1
             logger.info("palavra detectada aos %.2f s (%r)",
                         offset / spotter.sample_rate, hit)
             publish(pipe, {"event": "wake_word", "word": word, "detected": hit,
                            "ts": round(time.time(), 3), "source": "sherpa-onnx"})
+        elif resetter.feed(chunk, len(chunk) / spotter.sample_rate):
+            spotter.reset()
     elapsed = time.monotonic() - started
     duration = len(samples) / spotter.sample_rate if spotter.sample_rate else 0
     logger.info("%s: %.2f s de audio, %d deteccao(oes), %.2f s de CPU, RTF %.3f",
@@ -991,46 +1442,139 @@ def listen_wav(spotter: "KeywordSpotter", path: Path, pipe: Path,
 
 
 def listen(spotter: "KeywordSpotter", capture: list[str], pipe: Path,
-           word: str) -> int:
+           word: str, config: dict | None = None) -> int:
     """Le o microfone continuamente e publica um evento a cada deteccao.
 
     O ``arecord`` e' reiniciado quando morre (microfone ocupado no boot, placa
-    que reaparece no meio da noite) em vez de derrubar o servico.
+    que reaparece no meio da noite) em vez de derrubar o servico. Depois de
+    cada deteccao, se o ``voice-loop.service`` estiver ativo, o mesmo fluxo
+    grava o comando falado e o evento leva ``audio_path`` (ver
+    :func:`capture_command_audio`).
+
+    Com ``conversation_window`` habilitado (padrao), depois do primeiro
+    comando a janela de conversa fica aberta: apos a resposta do assistente o
+    detector volta a escutar sozinho, sem exigir a palavra-gatilho de novo, e
+    fecha quando passa ``silence_timeout_s`` sem fala ou quando o voice-loop
+    sinaliza despedida (``/run/voice/close``).
     """
     bytes_per_chunk = CHUNK_SAMPLES * 2
+    settings = command_capture_settings(config or {})
+    conversation = conversation_settings(config or {})
+    runtime_dir = voice_runtime_dir()
+    window_open = False
+    clear_close_request(runtime_dir)
     while True:
+        spotter.reset()
+        resetter = SilenceReset()
+        restart_delay = CAPTURE_RETRY_S
         process = subprocess.Popen(capture, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
         logger.info("captura: pid %d", process.pid)
         try:
             assert process.stdout is not None
-            while True:
-                chunk = process.stdout.read(bytes_per_chunk)
-                if not chunk:
-                    break
-                hit = spotter.feed(pcm_to_floats(chunk))
-                if hit:
-                    publish(pipe, {"event": "wake_word", "word": word,
-                                   "detected": hit,
-                                   "ts": round(time.time(), 3),
-                                   "source": "sherpa-onnx"})
-                    logger.info("palavra-gatilho detectada (%r)", hit)
+            if window_open:
+                # Modo conversa: sem palavra-gatilho. O `arecord` e' reiniciado
+                # a cada turno para descartar o audio da resposta que ficou no
+                # cano enquanto o alto-falante toca.
+                window_open = conversation_turn(
+                    process.stdout, spotter, pipe, word, settings,
+                    conversation, runtime_dir)
+                restart_delay = 0.2
+            else:
+                while True:
+                    chunk = process.stdout.read(bytes_per_chunk)
+                    if not chunk:
+                        break
+                    samples = pcm_to_floats(chunk)
+                    hit = spotter.feed(samples)
+                    if hit:
+                        audio_path: Path | None = None
+                        if settings["enabled"] and voice_loop_available(runtime_dir):
+                            logger.info("palavra-gatilho detectada (%r); "
+                                        "capturando o comando", hit)
+                            try:
+                                pcm = capture_command_audio(
+                                    process.stdout,
+                                    sample_rate=spotter.sample_rate,
+                                    lead_s=settings["lead_s"],
+                                    silence_s=settings["silence_s"],
+                                    max_s=settings["max_s"],
+                                    min_speech_s=settings["min_speech_s"],
+                                    pre_roll_chunks=settings["pre_roll_chunks"])
+                            except Exception:  # noqa: BLE001 - nunca derrubar o servico
+                                logger.exception("falha ao capturar o comando")
+                                pcm = None
+                            if pcm:
+                                try:
+                                    audio_path = write_command_wav(
+                                        pcm, pipe.parent, spotter.sample_rate)
+                                    logger.info("comando capturado: %.2f s -> %s",
+                                                len(pcm) / 2.0 / spotter.sample_rate,
+                                                audio_path)
+                                except OSError as exc:
+                                    logger.error("nao consegui gravar o comando: %s", exc)
+                            else:
+                                logger.info("nenhum comando falado depois da palavra-gatilho")
+                        payload = _command_payload(
+                            word, hit, audio_path, spotter.sample_rate,
+                            "start", conversation["silence_timeout_s"])
+                        publish(pipe, payload)
+                        logger.info("palavra-gatilho detectada (%r)", hit)
+                        if audio_path is not None:
+                            wait_for_voice_loop(runtime_dir)
+                            if close_requested(runtime_dir):
+                                clear_close_request(runtime_dir)
+                                logger.info("conversa encerrada na primeira fala")
+                                window_open = False
+                            else:
+                                window_open = bool(conversation["enabled"])
+                                if window_open:
+                                    logger.info(
+                                        "janela de conversa aberta: sem palavra-gatilho "
+                                        "por ate' %.0f s de silencio",
+                                        conversation["silence_timeout_s"])
+                            # A resposta tocando no alto-falante e o audio que
+                            # ficou no cano do arecord nao podem entrar no
+                            # detector: reinicia a captura imediatamente.
+                            restart_delay = 0.2
+                            break
+                    elif resetter.feed(samples, len(samples) / spotter.sample_rate):
+                        logger.debug("silencio prolongado; fluxo do detector reiniciado")
+                        spotter.reset()
         except KeyboardInterrupt:
             logger.info("interrompido")
             return 0
         finally:
+            # Fechar o cano antes de terminar: se o arecord ficou bloqueado
+            # escrevendo enquanto o detector esperava o voice-loop, o EPIPE
+            # faz ele sair na hora -- sem os 5 s do wait(timeout=5).
+            try:
+                if process.stdout is not None:
+                    process.stdout.close()
+            except OSError:
+                pass
             if process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=5)
+                    process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
             if process.stderr is not None:
-                detail = process.stderr.read().decode("utf-8", "replace").strip()
+                try:
+                    detail = process.stderr.read().decode("utf-8", "replace").strip()
+                except (OSError, ValueError):
+                    detail = ""
                 if detail:
                     logger.error("captura terminou: %s", detail.splitlines()[-1])
-        logger.warning("a captura parou; reiniciando em %.0f s", CAPTURE_RETRY_S)
-        time.sleep(CAPTURE_RETRY_S)
+        if restart_delay >= 1.0:
+            logger.warning("a captura parou; reiniciando em %.0f s", restart_delay)
+        else:
+            logger.debug("reiniciando a captura apos o comando")
+        time.sleep(restart_delay)
 
 
 if __name__ == "__main__":

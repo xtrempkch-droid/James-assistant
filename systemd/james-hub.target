@@ -4,7 +4,9 @@
 # Ordem de boot (GDS secao 14):
 #   network-online -> hub-models (sequencial) -> kokoro -> prerender
 #                  -> hub -> admin
-#                  -> wake-word (paralelo, depois de hub)
+#                  -> whisper-stt (CPU, pulado se nao houver modelo)
+#                  -> voice-loop + wake-word (loop de voz local; o wake-word
+#                     grava o comando e o voice-loop toca a resposta)
 
 [Unit]
 Description=James-assistant Hub (API + Admin + Models + TTS + Wake Word)
@@ -17,7 +19,9 @@ Wants=network-online.target
 Wants=hub-models.target
 Wants=kokoro.service
 Wants=prerender-greetings.service
+Wants=whisper-stt.service
 Wants=wake-word.service
+Wants=voice-loop.service
 Wants=hub.service
 Wants=admin.service
 
@@ -27,9 +31,11 @@ Wants=admin.service
 After=hub-models.target
 After=kokoro.service
 After=prerender-greetings.service
+After=whisper-stt.service
 After=hub.service
 After=admin.service
 After=wake-word.service
+After=voice-loop.service
 
 [Install]
 WantedBy=multi-user.target

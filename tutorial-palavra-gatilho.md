@@ -14,7 +14,13 @@ Se você chegou aqui porque "chamo e nada acontece", leia a
 
 A palavra-gatilho é o som que **acorda** o assistente. Nos aparelhos comerciais
 é "Alexa", "Ok Google", "Hey Siri". Aqui é o que você escrever em
-`/config/wake_word.yaml` — por padrão, `assistente`.
+`/config/wake_word.yaml` — por padrão, **`james`** (`sensitivity: 0.3`).
+
+`James` é uma palavra inglesa (o nome do mordomo), e o modelo acústico que vem
+no projeto é treinado em inglês. Foi uma escolha prática: como o seu cérebro
+reconhece o nome, ele funciona com a pronúncia em português também — nesta
+máquina a sua voz real dizendo "James" foi medida e detectada. Uma palavra
+portuguesa como "assistente" **não** funciona com esse modelo (seção 6).
 
 Sem ela, o microfone teria que estar sempre transmitindo áudio para o modelo de
 linguagem, o que gastaria GPU o tempo todo e enviaria tudo o que se fala na casa
@@ -25,11 +31,28 @@ silêncio / conversa normal
         │
         │  (CPU, um modelo minúsculo de 5 MB)
         ▼
-   "assistente" detectado
+   "james" detectado
         │
+        │  captura o comando no mesmo microfone (5 s de espera + 1 s de silêncio)
         ▼
-   SÓ AQUI o resto do sistema acorda
+   FIFO /run/wake-word/event.pipe (JSON + audio_path)
+        │
+        │  voice-loop.service
+        ▼
+   Hub /v1/ask (Whisper STT -> LLM -> Kokoro TTS) -> aplay/pw-play
+        │
+        │  janela de conversa: escuta o proximo comando sem "james"
+        │  ate silencio (silence_timeout_s) ou despedida (goodbye_words)
+        ▼
+   volta a esperar "james"
 ```
+
+Com a **janela de conversa contínua** (padrão), você diz “james” uma vez para
+abrir a conversa; depois de cada resposta o detector grava e envia o próximo
+comando sozinho, todos na mesma janela do Hub (com histórico). A janela fecha
+após `silence_timeout_s` (padrão 60 s) sem fala ou quando você diz uma
+`goodbye_words` — e então o detector volta a exigir “james”. Detalhes na
+seção 2 e no [tutorial-ubuntu.md](tutorial-ubuntu.md#11-conversa-por-voz-local-whisper-stt--voice-loop).
 
 Duas consequências práticas dessa arquitetura:
 
@@ -49,7 +72,7 @@ Cinco peças, cada uma com um papel:
 ```
  microfone (/dev/snd)
         │
-        │  arecord  (pacote "audio")
+        │  arecord  (alsa-utils no Ubuntu)
         ▼
  PCM 16 kHz mono, em pedaços de 100 ms
         │
@@ -59,9 +82,13 @@ Cinco peças, cada uma com um papel:
  modelo acústico em /models/wakeword/
  + palavras em token BPE
         │
-        │  quando detecta
+        │  quando detecta: captura o comando (mesmo arecord)
         ▼
- FIFO /run/wake-word/event.pipe   →   uma linha JSON
+ FIFO /run/wake-word/event.pipe   →   uma linha JSON (com audio_path)
+        │
+        │  voice-loop.service (lê o FIFO)
+        ▼
+ Hub /v1/ask (Whisper STT -> LLM -> Kokoro TTS)   →   aplay / pw-play
 ```
 
 ### O que é cada arquivo
@@ -70,26 +97,51 @@ Cinco peças, cada uma com um papel:
 |---|---|
 | `/usr/local/bin/james-wake-word` | o programa que junta tudo (era `sherpa-onnx-wake`) |
 | `/models/wakeword/` | o modelo acústico e o vocabulário |
-| `/config/wake_word.yaml` | a palavra, a sensibilidade, o microfone |
+| `/config/wake_word.yaml` | a palavra, a sensibilidade, o microfone (e a captura do comando) |
 | `/usr/local/lib/james-wakeword/` | bibliotecas do sherpa-onnx e do onnxruntime |
-| `/usr/local/bin/arecord` | gravador do microfone (vem do pacote `audio`) |
+| `arecord` | gravador do microfone (Ubuntu: `/usr/bin/arecord` do `alsa-utils`; Alpine: `/usr/local/bin/arecord` do pacote `audio`) |
 | `/run/wake-word/event.pipe` | por onde o evento de detecção sai |
-| `/var/log/wake-word.log` | o log do serviço |
+| `/run/wake-word/command-*.wav` | o comando falado gravado em RAM (`tmpfs`) pelo detector |
+| `/run/voice/ready` | marcador do `voice-loop.service` ativo (habilita a captura do comando) |
+| `/run/voice/request` | marcador enquanto o `voice-loop` pergunta ao Hub e toca a resposta |
+| `/run/voice/close` | marcador criado pelo `voice-loop` quando a resposta é uma despedida (`window_closed: true`); o `wake-word` o consome e fecha a janela |
+| `/var/log/wake-word.log` | o log do serviço (no systemd: `journalctl -u wake-word`) |
 
 ### O evento que ele publica
 
-Cada detecção escreve **uma linha JSON** no FIFO:
+Cada detecção escreve **uma linha JSON** no FIFO. O primeiro comando (após a
+palavra-gatilho) leva `"conversation": "start"` e `window_ttl_s`; os comandos
+seguintes da janela de conversa levam `"conversation": "continue"` e não têm
+`detected`:
 
 ```json
-{"event": "wake_word", "word": "light up", "detected": "light_up",
- "ts": 1765000000.123, "source": "sherpa-onnx"}
+{"event": "wake_word", "word": "james", "detected": "james",
+ "ts": 1765000000.123, "source": "sherpa-onnx", "conversation": "start",
+ "audio_path": "/run/wake-word/command-1797785313322.wav",
+ "audio_format": "wav", "sample_rate": 16000, "window_ttl_s": 60.0}
 ```
 
-> **Importante, e é fácil se decepcionar aqui:** na versão atual o Hub **ainda
-> não lê esse FIFO**. O detector detecta, publica o evento, e a conversa não
-> abre sozinha. A detecção é real e verificável (`--input-wav` prova); a
-> ligação detecção → janela de conversa é o próximo passo. O microfone e o
-> detector, essa parte está pronta e testada.
+```json
+{"event": "wake_word", "word": "james",
+ "ts": 1765000060.456, "source": "sherpa-onnx", "conversation": "continue",
+ "audio_path": "/run/wake-word/command-1797785370456.wav",
+ "audio_format": "wav", "sample_rate": 16000, "window_ttl_s": 60.0}
+```
+
+Sem comando falado (só “James” e silêncio), o evento sai **sem** `audio_path` e
+o `voice-loop` apenas ignora.
+
+> **Quem lê o FIFO é o `voice-loop.service`**, não o Hub diretamente: ele pega
+> o `audio_path`, autentica com a chave do aparelho `local` e chama
+> `POST /v1/ask` com `input_mode=audio` + `response_mode=audio`, depois toca o
+> WAV devolvido com `aplay` (ALSA) ou `pw-play` (PipeWire). No primeiro turno
+> (`conversation=start`, ou ausente) ele acrescenta `new_window: true`; nos
+> turnos `conversation=continue` **não** acrescenta, então a conversa segue na
+> mesma janela do Hub. Sem o `voice-loop.service` ativo (`/run/voice/ready` não
+> existe), o detector apenas detecta e publica o evento como antes, sem capturar
+> o comando. O fluxo completo (instalar Whisper STT, aparelho `local`, saída de
+> áudio por placa) está na **seção 11 do
+> [tutorial-ubuntu.md](tutorial-ubuntu.md#11-conversa-por-voz-local-whisper-stt--voice-loop)**.
 
 ---
 
@@ -103,9 +155,14 @@ Isso instala, de uma vez:
 
 - o programa e as bibliotecas (de `/opt/james-assistant/packages/wakeword/`,
   **sem baixar nada**);
-- o modelo acústico em `/models/wakeword/`;
-- o pacote de áudio, se ainda não estiver (`arecord`, `libasound`);
+- o modelo acústico padrão em `/models/wakeword/` (o `kws-zipformer-gigaspeech-3.3M`,
+  treinado em **inglês**);
+- o pacote de áudio, se ainda não estiver (no Ubuntu, `arecord` vem do
+  `alsa-utils` do sistema; no Alpine, do pacote `audio`);
 - o serviço no gerenciador (`rc-service` no Alpine, `systemctl` no Ubuntu).
+
+A configuração padrão que acompanha o projeto já usa a palavra **`james`** com
+`sensitivity: 0.3`.
 
 Conferir:
 
@@ -137,11 +194,21 @@ Ele volta sozinho no próximo boot (já está habilitado).
 `/config/wake_word.yaml`:
 
 ```yaml
-word: "assistente"
+word: "james"
 model_dir: "/models/wakeword"
-sensitivity: 0.6
+sensitivity: 0.3
 tokens: ""
 device: ""
+command_capture: true
+# command_lead_s: 5.0      # espera a fala comecar depois do wake word
+# command_silence_s: 1.0   # silencio que encerra o comando
+# command_max_s: 12.0      # teto absoluto da gravacao
+conversation_window: true
+silence_timeout_s: 60
+goodbye_words:
+  - "tchau"
+  - "pode parar"
+  - "obrigado, era isso"
 ```
 
 | Campo | O que faz |
@@ -151,6 +218,13 @@ device: ""
 | `sensitivity` | de `0.01` a `0.99`: quanto maior, mais fácil disparar (e mais falso positivo) |
 | `tokens` | opcional: escreve a pronúncia à mão, em vez de derivar de `word` |
 | `device` | opcional: qual microfone usar (`plughw:0,0`, `hw:1,0`, `default`) |
+| `command_capture` | `true` (padrão): se o `voice-loop` estiver ativo, grava o comando após a palavra e publica `audio_path`; `false` volta ao comportamento só-detector |
+| `command_lead_s` | segundos que espera a fala começar após o wake (padrão 5) — vale para o primeiro comando |
+| `command_silence_s` | silêncio que encerra o comando (padrão 1 s) |
+| `command_max_s` | teto da gravação do comando (padrão 12 s de gravação; não limita a espera pela fala) |
+| `conversation_window` | `true` (padrão): depois da primeira resposta, escuta o próximo comando sem exigir a palavra-gatilho, até `silence_timeout_s` de silêncio ou uma `goodbye_words`; `false` volta a exigir “james” a cada comando |
+| `silence_timeout_s` | 1 a 600 s (padrão 60): silêncio que encerra a janela de conversa depois de cada resposta (e `window_ttl_s` enviado ao Hub); no modo janela também é a espera máxima pelo próximo comando |
+| `goodbye_words` | lista de frases que encerram a janela na hora; lida pelo **Hub** no mesmo arquivo (`tchau`, `pode parar`, `obrigado, era isso`) — comparação sem caixa/acento/pontuação; lista vazia desliga; reinicie `hub.service` depois de mudar |
 
 ### Sobre a sensibilidade
 
@@ -160,8 +234,9 @@ parecido o som é com a palavra; se passar do limiar, dispara.
 | Valor | Comportamento |
 |---|---|
 | `0.9` | quase nunca dispara; só com pronúncia perfeita |
-| `0.6` | padrão conservador — bom para uso real |
-| `0.25` | sensível; bom para testar, mas a TV pode disparar |
+| `0.6` | conservador — bom para ambiente ruidoso |
+| `0.3` | padrão do `james` com o modelo em inglês; medido com a sua voz real e sem falsos positivos |
+| `0.2` | sensível; use se a sua voz estiver mais longe do microfone |
 | `0.05` | dispara com qualquer coisa parecida |
 
 Se você está **testando se o modelo ouve**, use `0.1` ou menos. Se está usando
@@ -184,14 +259,12 @@ james-wake-word --check-only
 ```
 
 ```
-INFO sherpa_wake: palavra 'assistente' segmentada em 5 token(s): ▁AS S IST ENT E
-INFO sherpa_wake: palavra-gatilho: 'assistente' (palavra do yaml) | familia: zipformer2 | limiar: 0.60
+INFO sherpa_wake: palavra 'james' segmentada em 3 token(s): ▁JA ME S
+INFO sherpa_wake: palavra-gatilho: 'james' (palavra do yaml) | familia: zipformer2 | limiar: 0.30
 INFO sherpa_wake: configuracao valida (--check-only)
 INFO sherpa_wake: detector: zipformer2 (biblioteca /usr/local/lib/james-wakeword/libsherpa-onnx-c-api.so)
 INFO sherpa_wake: vocabulario: so maiusculas (ingles, ou corpus em caixa alta)
-WARNING sherpa_wake: o modelo tem vocabulario em ingles e a palavra
-        'assistente' nao e' inglesa: ela foi escrita letra a letra, e o detector
-        provavelmente nao vai disparar (...)
+WARNING sherpa_wake: o modelo tem vocabulario em ingles e a palavra 'james' foi montada com os tokens desse vocabulario. ...
 INFO sherpa_wake: microfones: pipewire=0, alsa=2
 INFO sherpa_wake:   alsa: card 0: PCH [HDA Intel PCH], device 0: ALC662 rev1 Analog [...]
 INFO sherpa_wake:   alsa: card 0: PCH [HDA Intel PCH], device 2: ALC662 rev1 Alt Analog [...]
@@ -199,10 +272,18 @@ INFO sherpa_wake:   alsa: card 0: PCH [HDA Intel PCH], device 2: ALC662 rev1 Alt
 
 Note a ordem: `vocabulario:` e o `WARNING` vêm **depois** de `configuracao valida`.
 
-Esse `WARNING` **é o diagnóstico pronto**. Se ele aparece, o detector está
-instalado e configurado corretamente — o problema é só a língua (seção 6). Se
-ele **não** aparecer, o vocabulário do modelo combina com a palavra, o que é bom
-sinal: siga para o passo 2.
+O `WARNING` sobre vocabulário em inglês é **genérico**: aparece para qualquer
+palavra com este modelo, e diz que se a palavra não for inglesa provavelmente
+não vai disparar. Com `james` **é esperado** — a palavra é inglesa, está no
+repertório do modelo e foi medida como detectável (voz real e sintetizada). O
+que importa é a linha `segmentada em 3 token(s): ▁JA ME S` e o limiar
+`0.30`. Se a palavra fosse `assistente`, o mesmo aviso seria o diagnóstico de
+que ela foi montada letra a letra (`▁AS S IST ENT E`) e não vai disparar
+(seção 6).
+
+Se o vocabulário do modelo for em português, ele mostra
+`vocabulario: com acentos (nao-ingles)` (ou `minusculas` para os modelos FLA) e
+o aviso se cala ou muda.
 
 > **A leitura do vocabulário é um palpite, e agora ela diz onde está chutando.**
 > Acento é prova: `Ã` e `Ç` não existem em vocabulário inglês, então um único
@@ -234,6 +315,28 @@ arecord -l          # lista as placas de captura
 ls /dev/snd/        # precisa ter pcmC*D*c
 ```
 
+### Passo 1.5 — ganho do microfone (painel frontal)
+
+Um microfone de painel frontal (jack rosa; o verde é o fone) costuma chegar
+baixo demais com o ganho padrão do ALSA. Nesta máquina (`Realtek ALC662`,
+`card 0`), o que funcionou com voz real foi:
+
+```bash
+amixer -c 0 sget "Front Mic Boost"       # pré-amplificador (0-3)
+amixer -c 0 sget Capture                 # volume de captura (0-31) + [on]
+sudo amixer -c 0 sset "Front Mic Boost" 1   # +10 dB
+sudo amixer -c 0 sset Capture 20 cap        # ~16,5 dB, captura ligada
+sudo alsactl store                          # persiste no próximo boot
+```
+
+Se a sua gravação ficar fraca (pico de poucas dezenas), suba `Front Mic Boost`
+para 2 ou `Capture` para 24–28; se ficar saturada ou ruidosa, reduza. O driver
+e o codec podem ser testados sem falar nada: toque um tom de 440 Hz no fone
+(`aplay -D plughw:0,0 /tmp/tom.wav`) enquanto grava pelo microfone; se o tom
+aparecer no áudio, captura e reprodução estão funcionando. Nesta máquina o tom
+ficou 500× acima do ruído de fundo. O `alsactl store` grava o ajuste em
+`/var/lib/alsa/asound.state`, restaurado pelo `alsa-restore.service` no boot.
+
 ### Passo 2 — grave 3 segundos dizendo a palavra
 
 ```bash
@@ -261,7 +364,7 @@ james-wake-word --input-wav /tmp/teste.wav
 Saída quando **detecta**:
 
 ```
-INFO sherpa_wake: palavra detectada aos 1.42 s ('assistente')
+INFO sherpa_wake: palavra detectada aos 1.42 s ('james')
 INFO sherpa_wake: /tmp/teste.wav: 3.00 s de audio, 1 deteccao(oes),
      0.09 s de CPU, RTF 0.030
 ```
@@ -276,6 +379,16 @@ INFO sherpa_wake: /tmp/teste.wav: 3.00 s de audio, 0 deteccao(oes),
 O `RTF` (real-time factor) é quanto de CPU foi gasto por segundo de áudio.
 `0.030` significa 3% — 33× mais rápido que tempo real. Verificado nesta
 instalação: **6,62 s de áudio processados em 0,24 s (RTF 0,037)**.
+
+> **Gravações longas e ruído:** o sherpa-onnx só reinicia o decodificador
+> depois de 1,5 s de tokens em branco seguidos. Com ruído ambiente, tokens
+> espúrios impedem esse reset e o estado acumula; medido nesta máquina, "James"
+> em uma gravação de 90 s não disparava na primeira versão, enquanto o trecho
+> isolado de 6 s disparava. O `james-wake-word` atual tem um `SilenceReset`:
+> estima o piso de ruído de forma adaptativa e reinicia o fluxo após 1,5 s
+> abaixo de `max(ruído × 2,5; 0,0015)`. Com ele, a gravação completa de 90 s
+> detectou "james" aos 57,1 s e não houve falso positivo em silêncio, ruído ou
+> fala em português. Não remova essa lógica ao atualizar o script.
 
 ### Passo 4 — se não detectar, isole a causa
 
@@ -303,7 +416,7 @@ import sys; sys.path.insert(0,'/opt/james-assistant')
 from pathlib import Path
 from scripts.sherpa_wake import build_keyword_line
 try:
-    print('tokens:', build_keyword_line('assistente',
+    print('tokens:', build_keyword_line('james',
           Path('/models/wakeword/tokens.txt')))
 except Exception as exc:
     print('erro:', exc)
@@ -313,7 +426,7 @@ except Exception as exc:
 Saída esperada, com o modelo que acompanha o projeto:
 
 ```
-tokens: ▁AS S IST ENT E
+tokens: ▁JA ME S
 ```
 
 Se o erro for `nao permite escrever`, alguma letra da palavra não existe no
@@ -355,25 +468,30 @@ corresponde ao que ele aprendeu, e a confiança nunca passa do limiar.
 
 ### O que eu medi
 
-Com áudio sintetizado (voz do Kokoro) e o modelo padrão:
+Com o modelo padrão (`kws-zipformer-gigaspeech-3.3M`) nesta máquina:
 
-| Palavra | Idioma do áudio | Resultado |
+| Palavra / áudio | Idioma do áudio | Resultado |
 |---|---|---|
-| `light up` | inglês | **detectado** aos 3,04 s de 6,62 s |
+| `james` (voz real, gravação de 90 s) | português do Brasil | **detectado** aos 57,1 s, limiar 0.30 |
+| `james` / `Hey James` (sintetizado) | inglês | **detectado** com limiar 0.10–0.35 |
+| `light up` (áudio oficial `0.wav`) | inglês | **detectado** aos 3,60 s de 6,62 s |
 | `hello world` | inglês | **detectado** |
 | `assistant` | inglês | **detectado** |
 | `assistente` | português | **não detectado** com limiar 0,25 / 0,10 / 0,05 / 0,02 |
+| silêncio, ruído ambiente, fala em português | — | **nenhum falso positivo** no limiar 0.30 |
 
-Quatro limiares, do mais exigente ao mais permissivo. Nenhum disparo. Isso
-prova que **não é calibração** — é repertório.
+Quatro limiares, do mais exigente ao mais permissivo. Nenhum disparo para
+`assistente`. Isso prova que **não é calibração** — é repertório. Já `james`
+funciona porque é uma palavra inglesa (mesmo dita com sotaque brasileiro).
+Escolher um nome inglês curto foi a solução prática adotada neste projeto.
 
 ### As três saídas
 
 | Caminho | Quando faz sentido | Dificuldade |
 |---|---|---|
-| **Usar uma palavra inglesa** | você aceita dizer "hey assistant" | fácil, funciona hoje |
+| **Usar uma palavra inglesa** | você aceita dizer "james" (ou "hey james") | fácil, funciona hoje |
 | **Escrever os tokens à mão** | você quer aproximar a pronúncia com o modelo atual | médio, tentativa e erro |
-| **Instalar um modelo na língua** | você quer "assistente" de verdade em pt-BR | precisa achar/treinar o modelo |
+| **Instalar um modelo na língua** | você quer uma palavra em pt-BR de verdade | precisa achar/treinar o modelo |
 
 ---
 
@@ -381,11 +499,11 @@ prova que **não é calibração** — é repertório.
 
 ### Solução A — palavra inglesa com o modelo que já vem
 
-Edite `/config/wake_word.yaml`:
+O padrão do projeto já é assim. Confira `/config/wake_word.yaml`:
 
 ```yaml
-word: "hey assistant"
-sensitivity: 0.5
+word: "james"
+sensitivity: 0.3
 ```
 
 Reinicie:
@@ -402,9 +520,12 @@ arecord -D plughw:0,0 -f S16_LE -r 16000 -c 1 -d 3 -t wav /tmp/teste.wav
 james-wake-word --input-wav /tmp/teste.wav
 ```
 
-Palavras seguras com este modelo (medidas): `light up`, `hello world`,
-`assistant`, `play music`, `go home`, `alexa`. Frases de duas palavras
-funcionam — o detector trata cada palavra separadamente e as junta.
+Palavras seguras com este modelo (medidas): `james`, `light up`,
+`hello world`, `assistant`, `play music`, `go home`, `alexa`. Frases de duas
+palavras funcionam — o detector trata cada palavra separadamente e as junta. A
+vantagem de `james` é ser um nome próprio curto: você reconhece e pronuncia com
+naturalidade em português, e o modelo inglês reconhece o som. Se a sua voz
+estiver mais longe do microfone, use `sensitivity: 0.2`–`0.25`.
 
 ### Solução B — ajustar a pronúncia com `tokens:`
 
@@ -413,8 +534,8 @@ sequência de sons mais próxima do que o modelo conhece. Em vez de deixar o
 programa derivar de `word`, preencha `tokens`:
 
 ```yaml
-word: "assistente"                       # é o nome que aparece no log/evento
-tokens: "▁AS S IST ENT E"                # é o que o detector realmente procura
+word: "james"                             # é o nome que aparece no log/evento
+tokens: "▁JA ME S"                        # é o que o detector realmente procura
 ```
 
 Regras para escrever os tokens:
@@ -523,7 +644,7 @@ sudo chmod -R g+rX /models/wakeword-novo
 Aponte a configuração para a pasta nova:
 
 ```yaml
-word: "assistente"
+word: "esquerda"                     # a palavra que o modelo novo reconhece
 model_dir: "/models/wakeword-novo"
 sensitivity: 0.25
 ```
@@ -541,15 +662,21 @@ Ele copia `encoder`/`decoder`/`joiner`/`tokens.txt`/`bpe.model` para
 **Opção 3 — pelo painel, enviando o `.zip` do treino** (não precisa de shell):
 
 Painel → aba **Voz e componentes** → **Enviar um arquivo do seu computador** →
-escolha o `.zip` do modelo (ex.: `james_kws_assistente.zip`). O painel reconhece
-o destino pelo nome do arquivo e manda o `.zip` para a palavra-gatilho.
+escolha o `.zip` de um modelo KWS. O painel reconhece o destino pelo nome do
+arquivo e manda o `.zip` para a palavra-gatilho.
+
+> **Evite o `james_kws_assistente.zip`** (o zip com modelo pt-BR antigo treinado
+> só com TTS): medido nesta máquina, ele não discrimina — detalhes na seção
+> “Modelo sintético pt-BR” abaixo. Para voltar ao padrão, use
+> `sudo james-install-component --component wakeword`.
 
 O instalador então:
 
 1. extrai só os arquivos (sem as pastas internas do zip) na RAM (`/tmp`);
 2. apaga os `.onnx` do modelo anterior e copia os novos para `/models/wakeword`;
-3. lê o `keywords.txt` do pacote e ajusta `/config/wake_word.yaml` — `word`
-   (a frase depois do `@`), `sensitivity` (o `#0.25`) e `score` (o `:2.0`);
+3. lê o `keywords.txt` do pacote (se houver) e ajusta `/config/wake_word.yaml` —
+   `word` (a frase depois do `@`), `sensitivity` (o `#0.25`) e `score` (o
+   `:2.0`);
 4. reinicia o `wake-word.service`.
 
 Também funciona mandar os arquivos soltos (`encoder*.onnx`, `decoder*.onnx`,
@@ -623,15 +750,42 @@ INFO sherpa_wake: vocabulario: minusculas
 INFO sherpa_wake: palavra-gatilho: 'direita' (palavra do yaml) | familia: zipformer2 | limiar: 0.25
 ```
 
-> **Nota honesta:** o vocabulário é minúsculo (40 tokens, treino de 15 épocas
-> num dataset acadêmico). Não há medição de falso positivo/negativo com voz
-> real ainda — teste na sua voz e ajuste `sensitivity` (0,20–0,35 é o intervalo
-> típico). O modelo **não** traz `assistente`; para essa palavra é preciso
-> treinar (seção 7, Solução C).
+> **Nota honesta (medida nesta máquina):** o vocabulário é minúsculo (40
+> tokens, treino de 15 épocas num dataset acadêmico). A palavra `esquerda`
+> sintetizada pelo Kokoro foi detectada com limiar 0,25–0,50 e não houve falso
+> positivo em silêncio, ruído ambiente ou fala em português — porém a sua voz
+> real dizendo "esquerda" **não** foi detectada em limiar nenhum nesta
+> instalação. Ou seja: o modelo é limpo, mas tem baixa taxa de acerto com voz
+> real. Teste sempre com a sua voz (`--input-wav`) antes de adotar; o padrão do
+> projeto continua sendo `james` com o modelo em inglês. O modelo **não** traz
+> `assistente`; para essa palavra é preciso treinar (seção 7, Solução C).
 
 O `bpe.model` deste modelo é do tipo *unigram*; o wrapper usa a segmentação
 gulosa do `tokens.txt` (o aviso `model_type=2 ... usando segmentacao gulosa`
 é esperado e não impede o funcionamento).
+
+#### Modelo sintético pt-BR (`james_kws_assistente.zip`) — não usar
+
+Este zip foi o primeiro modelo pt-BR do projeto, treinado com áudio
+**sintético** (TTS) para a palavra `assistente`. Medido nesta máquina (placa
+`ALC662`, microfone frontal):
+
+| `sensitivity` | silêncio/ruído do mic (5 s) | “assistente” sintetizado |
+|---|---|---|
+| `<= 0.35` | **15 detecções em 5 s** (dispara sem parar) | detecta |
+| `0.40` | dispara com qualquer fala ou ruído | detecta |
+| `>= 0.41` | 0 | **0 detecções** |
+
+Ou seja, ele é basicamente um detector de energia: não separa a palavra de
+outros sons. Também não reconhece `james`. Se ele estiver instalado em
+`/models/wakeword`, reinstale o modelo padrão e restaure a configuração:
+
+```bash
+sudo james-install-component --component wakeword
+sudo sed -i -E 's/^word:.*/word: "james"/; s/^sensitivity:.*/sensitivity: 0.3/' \
+     /config/wake_word.yaml
+sudo systemctl restart wake-word
+```
 
 #### Nomes de palavra para modelos de português
 
@@ -639,13 +793,14 @@ Se o vocabulário do modelo novo for em minúsculas (o normal para pt-BR),
 escreva a palavra normalmente:
 
 ```yaml
-word: "assistente"
+word: "esquerda"
 tokens: ""
 ```
 
 E teste variações. Uma palavra de 4 sílabas é mais difícil que uma de 2:
-`oi casa`, `ei james`, `olá` tendem a funcionar melhor que `assistente`. Não é
-regra do código — é o quanto o modelo aprendeu.
+`oi casa`, `olá`, `casa` tendem a funcionar melhor que `assistente`. Não é
+regra do código — é o quanto o modelo aprendeu. E lembre: `james` só funciona
+com o modelo em inglês (ou com um modelo treinado que inclua esse som).
 
 ---
 
@@ -667,6 +822,33 @@ Deve aparecer o `arecord` **e** o `james-wake-word`. Se só o segundo:
 sudo james-install-component --component audio
 sudo rc-service wake-word restart
 ```
+
+### O microfone frontal funciona, mas a voz chega fraca (ou nada)
+
+Primeiro separe **hardware/driver** de **ganho**:
+
+```bash
+arecord -l                              # a placa aparece? (ex.: card 0: PCH ... ALC662)
+ls /dev/snd/                            # pcmC0D0c etc.
+amixer -c 0 scontrols | grep -i -E "mic|capture"
+amixer -c 0 sget "Front Mic Boost"
+amixer -c 0 sget Capture
+```
+
+Se a placa aparece mas o volume de captura está baixo/zerado ou a captura está
+`[off]`, ajuste (valores medidos nesta máquina com `ALC662`, painel frontal):
+
+```bash
+sudo amixer -c 0 sset "Front Mic Boost" 1   # +10 dB
+sudo amixer -c 0 sset Capture 20 cap        # ~16,5 dB, ligado
+sudo alsactl store                          # persiste no próximo boot
+```
+
+O jack **rosa** é o microfone e o **verde** o fone. Para confirmar que captura e
+reprodução funcionam, toque um tom pelo fone enquanto grava pelo microfone
+(sem falar): nesta máquina o tom de 440 Hz ficou 517× acima do ruído de fundo.
+Se a gravação tiver pico 0, verifique o jack/dispositivo (`device` no yaml) ou
+se o `wake-word.service` está segurando o microfone (`Device or resource busy`).
 
 ### `nem pw-cat nem arecord estao instalados`
 
@@ -707,18 +889,24 @@ sudo rc-service wake-word restart
 
 ### Detecta, mas com muito falso positivo (dispara com a TV)
 
-Suba o limiar:
+Com `james` e `sensitivity: 0.3` não houve falso positivo em silêncio, ruído ou
+fala em português. Se o seu ambiente disparar:
 
 ```yaml
-sensitivity: 0.75
+sensitivity: 0.45    # ou 0.5–0.6 em ambiente muito ruidoso
 ```
 
-E prefira uma palavra de 2 sílabas ou uma frase (`hey assistant` é mais
-discriminativo que `assistant`).
+Reinicie o `wake-word`, teste com a sua voz via `--input-wav` e, se o ruído for
+alto, reduza também o ganho de captura (`sudo amixer -c 0 sset Capture 15 &&
+sudo alsactl store`). Se estiver rodando o `.zip` sintético
+`james_kws_assistente.zip`, **troque o modelo**: ele dispara com qualquer ruído
+no limiar baixo e não detecta nada no alto (seção 7, “Modelo sintético pt-BR”).
+Prefira também uma palavra/frase de 2 sílabas (`james`, `hey james`).
 
 ### O detector não vê a palavra nem com limiar 0,05
 
-Vá para a seção 6. É língua/vocabulário.
+Vá para a seção 6. É língua/vocabulário (para `james`, confirme que o modelo em
+`/models/wakeword` é o padrão em inglês, não o zip sintético).
 
 ### A palavra dispara no teste mas não no uso real
 
@@ -727,8 +915,50 @@ Diferenças comuns entre o WAV de teste e a vida real:
 - **distância e ruído** — teste falando a 2 metros do microfone;
 - **velocidade** — fale devagar, como faria em casa;
 - **começo cortado** — espere 1 segundo após iniciar a gravação para falar;
-- **microfone diferente** — o `device` do yaml pode estar apontando para outra
-  entrada que não a que você usa.
+- **microfone diferente / ganho baixo** — veja “O microfone frontal funciona,
+  mas a voz chega fraca” acima e ajuste `Front Mic Boost`/`Capture`;
+- **gravação longa e ruído** — o `SilenceReset` do wrapper reinicia o fluxo
+  após 1,5 s de silêncio abaixo do piso de ruído adaptativo; se a sua versão do
+  `scripts/sherpa_wake.py` for antiga, atualize (sem isso o estado do
+  decodificador acumula e a palavra no meio de uma gravação longa não dispara:
+  medido em 90 s, “james” só passou a ser detectado aos 57,1 s depois do fix).
+
+### Tenho que repetir “James” a cada pergunta
+
+A janela de conversa contínua é o padrão (`conversation_window: true`). Se cada
+comando estiver exigindo a palavra-gatilho de novo:
+
+1. confirme no yaml: `grep -E '^(conversation_window|silence_timeout_s):'
+   /config/wake_word.yaml` deve mostrar `conversation_window: true` e
+   `silence_timeout_s: 60` (ou outro valor de 1 a 600);
+2. reinicie `wake-word.service` depois de mudar o arquivo;
+3. confirme que `voice-loop.service` está ativo (`/run/voice/ready` existe) —
+   sem ele o detector só publica o primeiro evento, sem capturar comando;
+4. no log do `wake-word` deve aparecer
+   `janela de conversa aberta: sem palavra-gatilho por ate' 60 s de silencio`
+   depois da primeira resposta; cada fala seguinte vira
+   `comando da janela capturado` (sem nova detecção de “james”) e o
+   `voice-loop` registra `conversa=continue`.
+
+Se o log mostrar `janela de conversa encerrada por silencio` antes de você
+falar, aumente `silence_timeout_s` ou verifique o microfone (ganho/dispositivo).
+
+### A conversa não fecha (ou fecha sozinha)
+
+- **Encerrar por voz:** diga uma das `goodbye_words` (`tchau`, `pode parar`,
+  `obrigado, era isso`) — a frase inteira, sem outras palavras na mesma fala. O
+  Hub responde, fecha a janela (`window_closed: true`) e o `voice-loop` cria
+  `/run/voice/close`; o `wake-word` registra
+  `conversa encerrada por palavra de despedida` e volta a exigir “james”.
+- **Encerrar por silêncio:** fique em silêncio por `silence_timeout_s` (padrão
+  60 s) depois de uma resposta.
+- **Fechou sozinha logo depois da resposta:** provavelmente uma fala/ruído foi
+  transcrita como uma `goodbye_words`; ajuste a lista e reinicie o
+  `hub.service` (é o Hub que lê `goodbye_words` no `/config/wake_word.yaml`).
+- **Nunca fecha (mesmo em silêncio):** confira se o `wake-word` está reiniciando
+  o `arecord` e se `silence_timeout_s` não foi para um valor muito alto
+  (máximo 600 s). Para desligar a janela de vez, use
+  `conversation_window: false` e reinicie `wake-word.service`.
 
 ### Quero ver o que o detector está ouvindo
 
@@ -748,7 +978,9 @@ james-wake-word --model /models/wakeword --output-pipe /tmp/e.pipe \
                 --input-wav /tmp/teste.wav
 ```
 
-O `cat` deve imprimir a linha JSON do evento.
+O `cat` deve imprimir a linha JSON do evento. Esse modo (`--input-wav`) testa
+apenas a detecção: ele não captura o comando nem abre a janela de conversa
+(para o ciclo completo, veja a seção 11 do tutorial Ubuntu).
 
 ---
 
@@ -799,10 +1031,22 @@ james-wake-word --check-only                                   # 2. config váli
 arecord -l | head -3                                           # 3. microfone existe
 ps -o args | grep [a]record                                    # 4. captura rodando
 james-wake-word --input-wav /tmp/teste.wav                     # 5. detecta o WAV
-sudo tail -5 /var/log/wake-word.log                            # 6. sem erro
+sudo journalctl -u wake-word.service -n 5 --no-pager           # 6. sem erro
 ```
 
-Se as seis passarem, o detector está funcionando.
+Se as seis passarem, o detector está funcionando. Para a conversa falada de
+ponta a ponta, verifique também os serviços do ciclo de voz (Ubuntu) e a janela
+de conversa:
+
+```bash
+systemctl is-active wake-word.service whisper-stt.service voice-loop.service
+ls -la /run/voice/ready
+sudo -u hub james-voice --check
+grep -E "^(conversation_window|silence_timeout_s):|goodbye_words:" /config/wake_word.yaml
+```
+
+O `grep` deve mostrar `conversation_window: true`, `silence_timeout_s: 60` e as
+`goodbye_words` (`tchau`, `pode parar`, `obrigado, era isso`).
 
 ---
 
@@ -811,12 +1055,22 @@ Se as seis passarem, o detector está funcionando.
 | Pergunta | Resposta |
 |---|---|
 | Onde troco a palavra? | `/config/wake_word.yaml`, campo `word` |
+| Qual é a palavra padrão? | `james` (`sensitivity: 0.3`) com o modelo em inglês |
 | Preciso reiniciar a máquina? | Não. Só o serviço `wake-word` |
 | Isso usa a GPU? | Não. Roda na CPU, ~27× tempo real |
 | Por que `assistente` não dispara? | O modelo que vem é de inglês (seção 6) |
-| Qual palavra usar com o modelo padrão? | `light up`, `hello world`, `assistant`, `play music` |
-| Como testo sem falar na máquina? | `--input-wav` com um WAV gravado |
+| Qual palavra usar com o modelo padrão? | `james`, `light up`, `hello world`, `assistant`, `play music` |
+| Por que `james` funciona em português? | É uma palavra inglesa; a sua voz dizendo "James" foi medida e detectada |
+| O `james_kws_assistente.zip` serve? | Não — dispara com qualquer ruído; use o modelo padrão |
+| E o modelo pt-BR de 4 palavras? | Detecta `esquerda` sintetizado, mas não a sua voz real nos testes |
+| Como testo sem falar na máquina? | `--input-wav` com um WAV gravado (ou sintetizado pelo Kokoro) |
 | Como ajusto a sensibilidade? | `sensitivity` no yaml, ou `--sensitivity` no teste |
+| O microfone frontal está fraco? | `Front Mic Boost` 1 e `Capture` 20, depois `alsactl store` |
 | E o `bpe.model`? | Copie sempre; sem ele a segmentação pode errar |
-| Preciso de internet? | Não. O modelo vai no pacote `packages/wakeword/` |
-| Dispara e o assistente responde? | Ainda não — o Hub não lê o FIFO (seção 2) |
+| Preciso de internet? | Não. O modelo vai no pacote `packages/wakeword/` (o Whisper do STT é baixado uma vez, seção 11 do tutorial Ubuntu) |
+| Dispara e o assistente responde? | **Sim**, com `whisper-stt.service` e `voice-loop.service` ativos: ele captura o comando, pergunta ao Hub e toca a resposta |
+| Preciso falar “James” a cada pergunta? | **Não**: `conversation_window: true` (padrão) escuta o próximo comando sozinho depois de cada resposta, até `silence_timeout_s` de silêncio |
+| Como encerro a conversa? | Silêncio de `silence_timeout_s` (padrão 60 s) ou uma `goodbye_words` (`tchau`, `pode parar`, `obrigado, era isso`) |
+| Onde desligo a janela de conversa? | `conversation_window: false` em `/config/wake_word.yaml` e reinicie `wake-word.service` |
+| Onde mudo as frases de despedida? | `goodbye_words` em `/config/wake_word.yaml` e reinicie `hub.service` (é o Hub que as lê; o `voice-loop` recebe `window_closed: true`) |
+| Onde configuro o alto-falante? | Aparelho `local` em `/config/devices.json` (`output_type`/`output_target`) ou `output_device` em `/config/voice.yaml` |

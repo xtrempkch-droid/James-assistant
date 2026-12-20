@@ -65,6 +65,9 @@ class Component:
     purpose: str
     binary: str
     unit: str
+    # Outros binarios aceitos como equivalentes (ex.: o arecord do
+    # alsa-utils do sistema, em /usr/bin/arecord).
+    alternate_binaries: tuple[str, ...] = ()
     required_paths: tuple[str, ...] = ()
     health_url: str | None = None
     # O que vai dentro de ``packages/<id>/``. Mostrado ao usuario quando falta.
@@ -117,9 +120,11 @@ COMPONENTS: tuple[Component, ...] = (
                 "pacote porque a maquina pode nao ter como instalar alsa-utils.",
         # O shim que o instalador escreve; o binario real fica em lib/james-audio.
         binary="/usr/local/bin/arecord",
+        # No Ubuntu o alsa-utils do sistema ja' fornece o arecord (glibc); o
+        # pacote offline de packages/audio e' musl e nao roda ali.
+        alternate_binaries=("/usr/bin/arecord", "/bin/arecord"),
         # Sem unit: nao e' um servico, e' uma dependencia da palavra-gatilho.
         unit="",
-        required_paths=("/usr/local/lib/james-audio",),
         bundle_hint="Copie o pacote de audio para "
                     "/opt/james-assistant/packages/audio/",
         bundle_files=("arecord", "libasound.so.2.0.0"),
@@ -221,6 +226,19 @@ def _is_file(path: Path) -> bool:
     """``Path.is_file()`` que trata falta de permissao como "nao e' arquivo"."""
     try:
         return path.is_file()
+    except OSError:
+        return False
+
+
+def _path_present(path: Path) -> bool:
+    """``True`` para arquivo ou diretorio; ``False`` em erro de permissao.
+
+    ``required_paths`` aceita diretorios (``/models/kokoro``, ``/models/wakeword``,
+    ``/usr/local/lib/james-audio``): usar ``is_file()`` fazia o componente
+    aparecer como "parcial" para sempre mesmo com tudo instalado.
+    """
+    try:
+        return path.is_file() or path.is_dir()
     except OSError:
         return False
 
@@ -357,9 +375,15 @@ class ComponentManager:
 
     def status(self, component: Component, check_health: bool = True) -> ComponentStatus:
         """Estado atual de um componente."""
-        missing = [path for path in component.required_paths
-                   if not _is_file(Path(path))]
-        binary_ok = _is_file(Path(component.binary))
+        primary_ok = _is_file(Path(component.binary))
+        binary_ok = primary_ok or any(_is_file(Path(path)) for path in
+                                      component.alternate_binaries)
+        # Quando o binario vem de um caminho alternativo do sistema (ex.:
+        # /usr/bin/arecord do alsa-utils), os arquivos do pacote offline nao
+        # sao necessarios.
+        missing = ([] if binary_ok and not primary_ok else
+                   [path for path in component.required_paths
+                    if not _path_present(Path(path))])
         bundle = self.find_bundle(component)
         result = ComponentStatus(component_id=component.component_id,
                                  name=component.name, purpose=component.purpose,

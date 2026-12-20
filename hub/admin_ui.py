@@ -30,7 +30,7 @@ TABS_COMMON = (
 TABS_ADMIN = (
     ("modelo", "Modelo", "Baixar o arquivo que faz o assistente responder"),
     ("contas", "Contas", "Quem pode entrar no painel e com qual poder"),
-    ("sistema", "Sistema", "Modelos, prioridades e rede"),
+    ("sistema", "Sistema", "Modelos, prioridades, rede e busca"),
 )
 
 _CSS = """
@@ -978,6 +978,43 @@ async function saveSettings() {
   } catch (err) { msg('settings-status', String(err.message || err), false); }
 }
 
+// ---------------------------- busca pela internet -----------------------
+function renderInternet(info) {
+  const stateEl = document.getElementById('internet-state');
+  const btn = document.getElementById('internet-toggle');
+  if (!stateEl || !btn) return;
+  info = info || {};
+  const enabled = info.enabled === true;
+  let text = enabled
+    ? 'Ligada — o assistente pode consultar clima, câmbio, Wikipédia e obras '
+      + 'literárias (Biblioteca Nacional, Wikisource, Gutenberg, Open Library, '
+      + 'Internet Archive).'
+    : 'Desligada — o assistente responde só com o que sabe; nenhuma consulta '
+      + 'sai da casa.';
+  if (info.valid === false) {
+    text += ' Atenção: internet.yaml inválido (' + (info.error || 'sem detalhe')
+      + '). O Hub está tratando como desligada; use o botão para gravar uma '
+      + 'configuração válida.';
+  }
+  stateEl.textContent = text;
+  stateEl.className = 'msg ' + (enabled ? 'ok' : (info.valid === false ? 'err' : ''));
+  btn.textContent = enabled ? 'Desativar busca pela internet'
+                            : 'Ativar busca pela internet';
+  btn.className = enabled ? 'danger' : 'primary';
+}
+
+async function toggleInternet() {
+  const want = !(BOOT.internet && BOOT.internet.enabled === true);
+  try {
+    const data = await api('PUT', '/admin/api/internet', {enabled: want});
+    BOOT.internet = data;
+    renderInternet(data);
+    msg('internet-status', want
+      ? 'Busca pela internet ativada (vale na hora, sem reiniciar).'
+      : 'Busca pela internet desativada (vale na hora, sem reiniciar).', true);
+  } catch (err) { msg('internet-status', String(err.message || err), false); }
+}
+
 async function saveJson(kind, areaId) {
   const raw = document.getElementById(areaId).value;
   let payload;
@@ -1019,6 +1056,7 @@ document.addEventListener('DOMContentLoaded', () => {
   renderDevices(BOOT.devices || []);
   if (BOOT.greetings) renderGreetings(BOOT.greetings);
   if (document.getElementById('accounts-body')) renderAccounts(BOOT.accounts || []);
+  if (document.getElementById('internet-card')) renderInternet(BOOT.internet || {});
   if (document.getElementById('components-body')) renderComponents(BOOT.components || []);
   if (document.getElementById('model-choice')) renderModels();
   if (document.getElementById('model-download')) renderModelDownload();
@@ -1244,6 +1282,17 @@ def _html_tab_panels(data: dict, role: str) -> str:
             "<h2>Sistema</h2>"
             '<p class="hint">Ajustes que mudam o funcionamento do servidor. '
             "Use com calma: um erro aqui pode deixar o assistente sem resposta.</p>"
+            '<div class="card" id="internet-card"><h3>Busca pela internet</h3>'
+            '<p class="hint">Com a busca ligada, o assistente pode consultar '
+            "clima, câmbio, Wikipédia e obras literárias (Biblioteca Nacional, "
+            "Wikisource, Project Gutenberg, Open Library, Internet Archive). "
+            "Só o termo da consulta sai da casa — nunca o histórico nem o nome "
+            "do aparelho. Desligada, o assistente responde só com o que sabe e "
+            "nenhuma conexão é feita.</p>"
+            '<p id="internet-state" class="msg" style="margin:0 0 0.7rem"></p>'
+            '<button id="internet-toggle" class="primary" '
+            'onclick="toggleInternet()">Ativar busca pela internet</button>'
+            '<span id="internet-status" class="msg"></span></div>'
             '<div class="card"><h3>Onde o painel escuta</h3>'
             '<p class="hint">Aceita apenas endereço da rede local ('
             "127.0.0.1, 0.0.0.0, 192.168.x.x, 10.x.x.x, 172.16-31.x.x).</p>"
